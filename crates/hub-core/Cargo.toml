@@ -17,6 +17,7 @@ futures-util = { workspace = true }
 hex = { workspace = true }
 hub-adapters = { workspace = true }
 hub-proto = { workspace = true }
+hub-texthelper = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }

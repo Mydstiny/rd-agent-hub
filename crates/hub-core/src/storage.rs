@@ -1570,6 +1570,242 @@ impl Database {
         }
         Ok(counts)
     }
+
+    // --- text_bindings (M7 Text Input Helper) ---
+
+    pub fn upsert_text_binding(&self, binding: &hub_texthelper::ApprovedBinding) -> HubResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO text_bindings (
+                id, device_id, protocol, connection_key, display_id,
+                frame_width, frame_height, desktop_binding, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                desktop_binding = excluded.desktop_binding",
+            params![
+                binding.id,
+                binding.device_id,
+                encode_text_protocol(binding.protocol),
+                binding.connection_key,
+                i64::from(binding.display_id),
+                i64::from(binding.frame_width),
+                i64::from(binding.frame_height),
+                binding.desktop_binding,
+                binding.created_at,
+            ],
+        )?;
+        let meta_key = format!("text_binding_meta:{}", binding.id);
+        let meta_json = serde_json::to_string(binding)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![meta_key, meta_json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn find_text_binding(
+        &self,
+        device_id: &str,
+        protocol: hub_proto::TextHelperProtocol,
+        connection_key: &str,
+        display_id: u32,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> HubResult<Option<hub_texthelper::ApprovedBinding>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT id, desktop_binding, created_at FROM text_bindings
+                 WHERE device_id = ?1 AND protocol = ?2 AND connection_key = ?3
+                   AND display_id = ?4 AND frame_width = ?5 AND frame_height = ?6
+                 ORDER BY created_at DESC LIMIT 1",
+                params![
+                    device_id,
+                    encode_text_protocol(protocol),
+                    connection_key,
+                    i64::from(display_id),
+                    i64::from(frame_width),
+                    i64::from(frame_height),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((id, desktop_binding, created_at)) = row else {
+            return Ok(None);
+        };
+        let meta_key = format!("text_binding_meta:{id}");
+        let meta_json: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [&meta_key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(raw) = meta_json
+            && let Ok(parsed) = serde_json::from_str::<hub_texthelper::ApprovedBinding>(&raw)
+        {
+            return Ok(Some(parsed));
+        }
+        Ok(Some(hub_texthelper::ApprovedBinding {
+            id,
+            device_id: device_id.to_string(),
+            protocol,
+            connection_key: connection_key.to_string(),
+            display_id,
+            frame_width,
+            frame_height,
+            desktop_binding,
+            capture_kind: hub_texthelper::CaptureKind::Monitor,
+            physical_frame: hub_proto::TextHelperRect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(frame_width),
+                height: f64::from(frame_height),
+            },
+            bound_display_id: Some(display_id),
+            label: format!("Display ({frame_width}×{frame_height})"),
+            created_at,
+        }))
+    }
+
+    pub fn list_text_bindings(
+        &self,
+        device_id: Option<&str>,
+    ) -> HubResult<Vec<hub_texthelper::ApprovedBinding>> {
+        struct TextBindingDbRow {
+            id: String,
+            device_id: String,
+            protocol: String,
+            connection_key: String,
+            display_id: u32,
+            frame_width: u32,
+            frame_height: u32,
+            desktop_binding: String,
+            created_at: i64,
+        }
+        fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TextBindingDbRow> {
+            Ok(TextBindingDbRow {
+                id: r.get(0)?,
+                device_id: r.get(1)?,
+                protocol: r.get(2)?,
+                connection_key: r.get(3)?,
+                display_id: r.get::<_, i64>(4)? as u32,
+                frame_width: r.get::<_, i64>(5)? as u32,
+                frame_height: r.get::<_, i64>(6)? as u32,
+                desktop_binding: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<TextBindingDbRow> = if let Some(dev) = device_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, device_id, protocol, connection_key, display_id,
+                        frame_width, frame_height, desktop_binding, created_at
+                 FROM text_bindings WHERE device_id = ?1 ORDER BY created_at DESC",
+            )?;
+            let mapped = stmt.query_map([dev], map_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, device_id, protocol, connection_key, display_id,
+                        frame_width, frame_height, desktop_binding, created_at
+                 FROM text_bindings ORDER BY created_at DESC",
+            )?;
+            let mapped = stmt.query_map([], map_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let meta_key = format!("text_binding_meta:{}", row.id);
+            let meta_json: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [&meta_key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(raw) = meta_json
+                && let Ok(parsed) = serde_json::from_str::<hub_texthelper::ApprovedBinding>(&raw)
+            {
+                out.push(parsed);
+                continue;
+            }
+            out.push(hub_texthelper::ApprovedBinding {
+                id: row.id,
+                device_id: row.device_id,
+                protocol: decode_text_protocol(&row.protocol),
+                connection_key: row.connection_key,
+                display_id: row.display_id,
+                frame_width: row.frame_width,
+                frame_height: row.frame_height,
+                desktop_binding: row.desktop_binding,
+                capture_kind: hub_texthelper::CaptureKind::Monitor,
+                physical_frame: hub_proto::TextHelperRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: f64::from(row.frame_width),
+                    height: f64::from(row.frame_height),
+                },
+                bound_display_id: Some(row.display_id),
+                label: format!("Display ({}×{})", row.frame_width, row.frame_height),
+                created_at: row.created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_text_binding(&self, binding_id: &str) -> HubResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let affected = tx.execute("DELETE FROM text_bindings WHERE id = ?1", [binding_id])?;
+        let meta_key = format!("text_binding_meta:{binding_id}");
+        tx.execute("DELETE FROM meta WHERE key = ?1", [&meta_key])?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_device_text_bindings(&self, device_id: &str) -> HubResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut ids = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT id FROM text_bindings WHERE device_id = ?1")?;
+            let rows = stmt.query_map([device_id], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                ids.push(r?);
+            }
+        }
+        for id in &ids {
+            let meta_key = format!("text_binding_meta:{id}");
+            tx.execute("DELETE FROM meta WHERE key = ?1", [&meta_key])?;
+        }
+        let affected = tx.execute(
+            "DELETE FROM text_bindings WHERE device_id = ?1",
+            [device_id],
+        )?;
+        tx.commit()?;
+        Ok(affected)
+    }
+}
+
+fn encode_text_protocol(p: hub_proto::TextHelperProtocol) -> &'static str {
+    match p {
+        hub_proto::TextHelperProtocol::Rdp => "rdp",
+        hub_proto::TextHelperProtocol::Rustdesk => "rustdesk",
+        hub_proto::TextHelperProtocol::Vnc => "vnc",
+        hub_proto::TextHelperProtocol::Moonlight => "moonlight",
+    }
+}
+
+fn decode_text_protocol(s: &str) -> hub_proto::TextHelperProtocol {
+    match s {
+        "rdp" => hub_proto::TextHelperProtocol::Rdp,
+        "vnc" => hub_proto::TextHelperProtocol::Vnc,
+        "moonlight" => hub_proto::TextHelperProtocol::Moonlight,
+        _ => hub_proto::TextHelperProtocol::Rustdesk,
+    }
 }
 
 /// Idempotent v1 schema migration creating all 16 tables from 03-hub.md section 5.

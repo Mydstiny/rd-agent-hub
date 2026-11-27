@@ -59,4 +59,5 @@ zstd = "0.13"
 
 hub-proto = { path = "crates/hub-proto" }
 hub-adapters = { path = "crates/hub-adapters" }
+hub-texthelper = { path = "crates/hub-texthelper" }
 hub-core = { path = "crates/hub-core" }

@@ -227,6 +227,7 @@ pub struct HubRuntime {
     pub(crate) inflight_ops: Mutex<HashMap<(String, String), Arc<Notify>>>,
     pub(crate) sessions: SessionManager,
     pub(crate) spectate: SpectateManager,
+    pub texthelper: Arc<hub_texthelper::TextHelperManager>,
     pub rejected_connections: AtomicU64,
     pub tuning: RuntimeTuning,
     pub(crate) bound_port: AtomicU64,
@@ -242,6 +243,18 @@ impl HubRuntime {
         paths: HubPaths,
         tuning: RuntimeTuning,
         extra_adapters: Vec<Arc<dyn HarnessAdapter>>,
+    ) -> HubResult<Arc<Self>> {
+        let texthelper = Arc::new(hub_texthelper::TextHelperManager::new(
+            hub_texthelper::default_backend(),
+        ));
+        Self::start_with_adapters_and_texthelper(paths, tuning, extra_adapters, texthelper).await
+    }
+
+    pub async fn start_with_adapters_and_texthelper(
+        paths: HubPaths,
+        tuning: RuntimeTuning,
+        extra_adapters: Vec<Arc<dyn HarnessAdapter>>,
+        texthelper: Arc<hub_texthelper::TextHelperManager>,
     ) -> HubResult<Arc<Self>> {
         paths.ensure_and_validate()?;
         let config = HubConfig::load_or_create(&paths)?;
@@ -326,6 +339,7 @@ impl HubRuntime {
             inflight_ops: Mutex::new(HashMap::new()),
             sessions: SessionManager::new(),
             spectate: SpectateManager::new(spectate_grace),
+            texthelper,
             rejected_connections: AtomicU64::new(0),
             tuning,
             bound_port: AtomicU64::new(u64::from(bound_port)),
@@ -480,8 +494,53 @@ impl HubRuntime {
             guard.clone()
         };
         cfg.save(&self.paths)?;
+        if !enabled {
+            self.texthelper.release_all_leases();
+        }
         let _ = self.publish_hub_updated();
         Ok(())
+    }
+
+    pub fn texthelper_status(&self) -> hub_texthelper::TextHelperStatus {
+        self.texthelper.status()
+    }
+
+    pub fn list_pending_text_bindings(&self) -> Vec<hub_texthelper::PendingTextBinding> {
+        self.texthelper.list_pending_bindings()
+    }
+
+    pub fn approve_text_binding(
+        &self,
+        binding_id: &str,
+        candidate_index: Option<usize>,
+    ) -> HubResult<hub_texthelper::ApprovedBinding> {
+        let approved = self
+            .texthelper
+            .take_approved_binding(binding_id, candidate_index)
+            .map_err(map_texthelper_error)?;
+        self.db.upsert_text_binding(&approved)?;
+        Ok(approved)
+    }
+
+    pub fn deny_text_binding(&self, binding_id: &str) -> HubResult<bool> {
+        Ok(self.texthelper.deny_pending_binding(binding_id))
+    }
+
+    pub fn list_text_bindings(
+        &self,
+        device_id: Option<&str>,
+    ) -> HubResult<Vec<hub_texthelper::ApprovedBinding>> {
+        self.db.list_text_bindings(device_id)
+    }
+
+    pub fn revoke_text_binding(&self, binding_id: &str) -> HubResult<bool> {
+        self.texthelper.release_for_binding(binding_id);
+        self.db.delete_text_binding(binding_id)
+    }
+
+    pub fn open_accessibility_settings(&self) -> HubResult<()> {
+        hub_texthelper::open_accessibility_settings()
+            .map_err(|msg| HubError::protocol(ErrorCode::CapabilityUnavailable, msg))
     }
 
     pub fn set_worktree_dir(&self, dir: impl Into<String>) -> HubResult<()> {
@@ -644,6 +703,8 @@ impl HubRuntime {
     /// Revokes a device, immediately emits `device.revoked`, and closes all its active WS connections with code `4003`.
     pub fn revoke_device(&self, device_id: &str) -> HubResult<bool> {
         let changed = self.db.revoke_device(device_id)?;
+        self.texthelper.release_for_device(device_id);
+        let _ = self.db.delete_device_text_bindings(device_id);
         let ts = now_ms();
         let revoked_frame = ServerFrame::Event {
             t: EventTag::Ev,
@@ -692,6 +753,7 @@ impl HubRuntime {
     }
 
     pub fn unregister_connection(&self, device_id: &str, scope: ConnectionScope, conn_id: &str) {
+        self.texthelper.release_for_connection(conn_id);
         let mut map = self.connections.write().unwrap();
         let key = ConnKey::new(device_id, scope);
         if map.get(&key).is_some_and(|c| c.conn_id == conn_id) {
@@ -1454,20 +1516,52 @@ impl HubRuntime {
                     self.handle_question_answer(ctx, p).await?,
                 )?)
             }
-            MethodName::TexthelperBind
-            | MethodName::TexthelperSnapshot
-            | MethodName::TexthelperRelease => {
+            MethodName::TexthelperBind => {
                 if !self.config.read().unwrap().modules.text_helper {
                     return Err(HubError::protocol(
                         ErrorCode::ModuleDisabled,
                         "texthelper module is disabled on host",
                     ));
                 }
-                Err(HubError::protocol_with_data(
-                    ErrorCode::CapabilityUnavailable,
-                    "texthelper module activates in milestone M7",
-                    json!({ "cap": "textHelper" }),
-                ))
+                let p: hub_proto::TextHelperBindParams = parse_params(params)?;
+                let approved = self.db.find_text_binding(
+                    &ctx.device.id,
+                    p.protocol,
+                    &p.connection_key,
+                    p.display_id,
+                    p.frame_width,
+                    p.frame_height,
+                )?;
+                let res = self
+                    .texthelper
+                    .bind(&ctx.device.id, &ctx.device.name, &ctx.conn_id, &p, approved)
+                    .map_err(map_texthelper_error)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            MethodName::TexthelperSnapshot => {
+                if !self.config.read().unwrap().modules.text_helper {
+                    return Err(HubError::protocol(
+                        ErrorCode::ModuleDisabled,
+                        "texthelper module is disabled on host",
+                    ));
+                }
+                let p: hub_proto::TextHelperSnapshotParams = parse_params(params)?;
+                let res = self
+                    .texthelper
+                    .snapshot(&ctx.device.id, &p)
+                    .map_err(map_texthelper_error)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            MethodName::TexthelperRelease => {
+                if !self.config.read().unwrap().modules.text_helper {
+                    return Err(HubError::protocol(
+                        ErrorCode::ModuleDisabled,
+                        "texthelper module is disabled on host",
+                    ));
+                }
+                let p: hub_proto::TextHelperReleaseParams = parse_params(params)?;
+                let _ = self.texthelper.release(&ctx.device.id, &p.lease);
+                Ok(json!({}))
             }
             MethodName::FsList => {
                 let p: hub_proto::FsListParams = parse_params(params)?;
@@ -1519,6 +1613,38 @@ impl HubRuntime {
                     self.handle_checkpoint_restore(p).await?,
                 )?)
             }
+        }
+    }
+}
+
+fn map_texthelper_error(err: hub_texthelper::TextHelperError) -> HubError {
+    match err {
+        hub_texthelper::TextHelperError::BadRequest(msg) => {
+            HubError::protocol(ErrorCode::BadRequest, msg)
+        }
+        hub_texthelper::TextHelperError::CaptureBindingMismatch(msg) => {
+            HubError::protocol(ErrorCode::CaptureBindingMismatch, msg)
+        }
+        hub_texthelper::TextHelperError::BindingPending { pending } => {
+            HubError::protocol_with_data(
+                ErrorCode::TextBindingPending,
+                "device texthelper binding awaits confirmation on host",
+                json!({
+                    "bindingId": pending.binding_id,
+                    "expiresAt": pending.expires_at,
+                    "candidates": pending.candidates.len(),
+                }),
+            )
+        }
+        hub_texthelper::TextHelperError::LeaseLimit => {
+            HubError::protocol(ErrorCode::LeaseLimit, "texthelper lease limit reached")
+        }
+        hub_texthelper::TextHelperError::LeaseExpired => HubError::protocol(
+            ErrorCode::LeaseExpired,
+            "texthelper lease expired or invalid",
+        ),
+        hub_texthelper::TextHelperError::NotFound(id) => {
+            HubError::protocol(ErrorCode::NotFound, format!("text binding not found: {id}"))
         }
     }
 }
