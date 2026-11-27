@@ -2,6 +2,7 @@ use crate::blobs::BlobStore;
 use crate::config::{CompatMatrix, HubConfig};
 use crate::env::capture_login_env;
 use crate::error::{HubError, HubResult};
+use crate::git::probe_project_git;
 use crate::network::{current_host_os, discover_local_addresses, local_host_name};
 use crate::pairing::{GeneratedInvite, PairingManager, PendingPairView, validate_device_name};
 use crate::paths::{
@@ -11,6 +12,7 @@ use crate::paths::{
 use crate::pki::{PkiManager, cert_is_time_valid, sha256_hex};
 use crate::probe::{DoctorHarnessReport, has_gh_cli, probe_all_harnesses};
 use crate::sessions::SessionManager;
+use crate::spectate::SpectateManager;
 use crate::storage::{
     Database, DeviceRecord, EVENT_RETENTION_MAX_AGE_MS, EVENT_RETENTION_MAX_BYTES,
     EVENT_RETENTION_MAX_ROWS, RECEIPT_RETENTION_MAX_AGE_MS, RECEIPT_RETENTION_MAX_PER_DEVICE,
@@ -21,11 +23,11 @@ use hub_proto::{
     BlobBeginParams, ConnectionScope, DEVICE_CERT_RENEW_WINDOW_DAYS, DeviceAuthErrorCode,
     DeviceRenameParams, DeviceRenewParams, DeviceRenewResult, DeviceRole, ErrorBody, ErrorCode,
     EventKind, EventTag, HarnessId, HarnessInfo, HarnessModelsParams, HarnessModelsResult,
-    HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures, HubHelloParams,
-    HubHelloResult, HubInfo, HubStateResult, HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName,
-    NormMode, OpReadParams, OpReadResult, OpState, PROTOCOL_VERSION, PairAddress,
+    HarnessUpdatedEvent, HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures,
+    HubHelloParams, HubHelloResult, HubInfo, HubStateResult, HubUpdatedEvent, MAX_WATCHED_SESSIONS,
+    MethodName, NormMode, OpReadParams, OpReadResult, OpState, PROTOCOL_VERSION, PairAddress,
     ProjectBrowseEntry, ProjectBrowseParams, ProjectBrowseResult, ProjectListResult, ProtocolRange,
-    Quota, QuotaReadParams, QuotaReadResult, ServerFrame, SessionSummary, SessionUpsertedEvent,
+    QueueMode, QuotaReadParams, ServerFrame, SessionSummary, SessionUpsertedEvent,
     SessionWatchParams, WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED,
     WS_HUB_IDLE_TIMEOUT_SECS, WS_PING_INTERVAL_SECS,
 };
@@ -48,6 +50,7 @@ pub struct RuntimeTuning {
     pub ws_idle_timeout: Duration,
     pub outbound_queue_cap: usize,
     pub pair_finish_poll_timeout: Duration,
+    pub spectate_stop_grace: Duration,
     pub skip_login_env_capture: bool,
 }
 
@@ -61,6 +64,7 @@ impl Default for RuntimeTuning {
             pair_finish_poll_timeout: Duration::from_secs(
                 crate::pairing::PAIR_FINISH_LONG_POLL_SECS,
             ),
+            spectate_stop_grace: Duration::from_secs(30),
             skip_login_env_capture: false,
         }
     }
@@ -222,6 +226,7 @@ pub struct HubRuntime {
     pub(crate) connections: RwLock<HashMap<ConnKey, Arc<ConnectionHandle>>>,
     pub(crate) inflight_ops: Mutex<HashMap<(String, String), Arc<Notify>>>,
     pub(crate) sessions: SessionManager,
+    pub(crate) spectate: SpectateManager,
     pub rejected_connections: AtomicU64,
     pub tuning: RuntimeTuning,
     pub(crate) bound_port: AtomicU64,
@@ -263,6 +268,7 @@ impl HubRuntime {
         }
 
         let bound_port = config.port;
+        let spectate_grace = tuning.spectate_stop_grace;
         let rt = Arc::new(Self {
             paths,
             config: RwLock::new(config),
@@ -279,6 +285,7 @@ impl HubRuntime {
             connections: RwLock::new(HashMap::new()),
             inflight_ops: Mutex::new(HashMap::new()),
             sessions: SessionManager::new(),
+            spectate: SpectateManager::new(spectate_grace),
             rejected_connections: AtomicU64::new(0),
             tuning,
             bound_port: AtomicU64::new(u64::from(bound_port)),
@@ -334,6 +341,12 @@ impl HubRuntime {
         self.doctor_cache.read().unwrap().clone()
     }
 
+    // --- Host-Local Management APIs (Tauri panel & hub-cli ONLY; never remote WS RPCs) ---
+
+    pub fn list_roots(&self) -> HubResult<Vec<String>> {
+        self.db.list_roots()
+    }
+
     pub fn add_root(&self, path: &std::path::Path) -> HubResult<PathBuf> {
         let canon = fs::canonicalize(path)?;
         if !canon.is_dir() {
@@ -342,12 +355,157 @@ impl HubRuntime {
             ));
         }
         self.db.add_root(&canon.to_string_lossy(), now_ms())?;
+        let _ = self.publish_hub_updated();
         Ok(canon)
     }
 
     pub fn remove_root(&self, path: &std::path::Path) -> HubResult<bool> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.db.remove_root(&canon.to_string_lossy())
+        let removed = self.db.remove_root(&canon.to_string_lossy())?;
+        if removed {
+            let _ = self.publish_hub_updated();
+        }
+        Ok(removed)
+    }
+
+    pub fn list_devices(&self) -> HubResult<Vec<DeviceRecord>> {
+        self.db.list_devices()
+    }
+
+    pub fn update_device_role_and_cap(
+        &self,
+        device_id: &str,
+        role: DeviceRole,
+        cap: Option<NormMode>,
+    ) -> HubResult<bool> {
+        let updated = self.db.set_device_role_and_cap(device_id, role, cap)?;
+        if updated {
+            let _ = self.publish_hub_updated();
+        }
+        Ok(updated)
+    }
+
+    pub fn get_config(&self) -> HubConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn set_global_cap(&self, cap: NormMode) -> HubResult<()> {
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.cap = cap;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
+    pub fn set_discovery_pairing(&self, enabled: bool) -> HubResult<()> {
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.discovery_pairing = enabled;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
+    pub fn set_paused(&self, paused: bool) -> HubResult<()> {
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.paused = paused;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
+    pub fn set_queue_mode(&self, queue_mode: QueueMode) -> HubResult<()> {
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.queue_mode = queue_mode;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
+    pub fn set_text_helper_enabled(&self, enabled: bool) -> HubResult<()> {
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.modules.text_helper = enabled;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
+    pub fn set_worktree_dir(&self, dir: impl Into<String>) -> HubResult<()> {
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.worktree_dir = dir.into();
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
+    pub fn set_harness_enabled(&self, id: HarnessId, enabled: bool) -> HubResult<()> {
+        let key = HubConfig::harness_key(id).to_string();
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            let entry = guard.harness.entry(key).or_default();
+            entry.enabled = enabled;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+
+        let updated_info = {
+            let mut cache = self.harness_cache.write().unwrap();
+            let mut found = None;
+            for h in cache.iter_mut() {
+                if h.id == id {
+                    h.enabled = enabled;
+                    found = Some(h.clone());
+                }
+            }
+            found
+        };
+        if let Some(harness) = updated_info {
+            let val = serde_json::to_value(HarnessUpdatedEvent { harness })?;
+            let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
+        }
+        Ok(())
+    }
+
+    pub async fn set_harness_path(&self, id: HarnessId, path: String) -> HubResult<()> {
+        let key = HubConfig::harness_key(id).to_string();
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            let entry = guard.harness.entry(key).or_default();
+            entry.path = path;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        self.refresh_probes().await;
+        if let Ok(harness) = self.get_harness_info(id).await {
+            let val = serde_json::to_value(HarnessUpdatedEvent { harness })?;
+            let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
+        }
+        Ok(())
+    }
+
+    pub async fn active_spectate_count(&self) -> usize {
+        self.spectate.active_count().await
+    }
+
+    pub async fn is_spectating(&self, sid: &str) -> bool {
+        self.spectate.is_active(sid).await
     }
 
     pub fn create_pair_invite(&self) -> HubResult<GeneratedInvite> {
@@ -1051,43 +1209,8 @@ impl HubRuntime {
                 Ok(serde_json::to_value(HarnessModelsResult { models })?)
             }
             MethodName::QuotaRead => {
-                let p: QuotaReadParams = parse_params(params)?;
-                if p.refresh.unwrap_or(false) {
-                    let targets: Vec<HarnessId> = match p.harness {
-                        Some(h) => vec![h],
-                        None => self.adapters.keys().copied().collect(),
-                    };
-                    for h in targets {
-                        let should_refresh = {
-                            let mut map = self.quota_refresh_at.lock().unwrap();
-                            let now = std::time::Instant::now();
-                            match map.get(&h) {
-                                Some(&prev)
-                                    if now.duration_since(prev) < Duration::from_secs(60) =>
-                                {
-                                    false
-                                }
-                                _ => {
-                                    map.insert(h, now);
-                                    true
-                                }
-                            }
-                        };
-                        if should_refresh
-                            && let Some(adapter) = self.adapters.get(&h)
-                            && let Ok(snap) = adapter.quota().await
-                        {
-                            let _ = self.db.upsert_quota(&snap.quota);
-                        }
-                    }
-                }
-                let quotas: Vec<Quota> = self
-                    .db
-                    .list_quotas()?
-                    .into_iter()
-                    .filter(|q| p.harness.is_none_or(|h| q.harness == h))
-                    .collect();
-                Ok(serde_json::to_value(QuotaReadResult { quotas })?)
+                let p: QuotaReadParams = parse_params_or_default(params)?;
+                Ok(serde_json::to_value(self.handle_quota_read(p).await?)?)
             }
             MethodName::ProjectList => {
                 let allowed_roots: Vec<PathBuf> = self
@@ -1098,6 +1221,7 @@ impl HubRuntime {
                     .collect();
                 let sessions = self.db.list_sessions()?;
                 let rows = self.db.list_projects()?;
+                let env = self.login_env.read().unwrap().clone();
                 let mut projects = Vec::new();
                 for row in rows {
                     let Ok(canon) = fs::canonicalize(&row.path) else {
@@ -1113,7 +1237,9 @@ impl HubRuntime {
                         .collect();
                     harnesses.sort_by_key(|h| format!("{h:?}"));
                     harnesses.dedup();
-                    projects.push(row.to_proto(display_path_with_tilde(&canon), harnesses));
+                    let mut proj = row.to_proto(display_path_with_tilde(&canon), harnesses);
+                    proj.git = probe_project_git(&canon, &env).await;
+                    projects.push(proj);
                 }
                 Ok(serde_json::to_value(ProjectListResult { projects })?)
             }
@@ -1183,6 +1309,7 @@ impl HubRuntime {
             MethodName::SessionWatch => {
                 let p: SessionWatchParams = parse_params(params)?;
                 self.set_watched_sids(&ctx.device.id, ctx.scope, &ctx.conn_id, p.sids)?;
+                self.sync_spectate_watchers().await;
                 Ok(json!({}))
             }
             MethodName::SessionCreate => {
@@ -1302,22 +1429,56 @@ impl HubRuntime {
                     json!({ "cap": "textHelper" }),
                 ))
             }
-            MethodName::FsList
-            | MethodName::FsRead
-            | MethodName::FsSearch
-            | MethodName::GitState
-            | MethodName::GitDiff
-            | MethodName::GitDraft
-            | MethodName::GitCommit
-            | MethodName::GitPush
-            | MethodName::GitPr
-            | MethodName::WorktreeRemove
-            | MethodName::CheckpointList
-            | MethodName::CheckpointRestore => Err(HubError::protocol_with_data(
-                ErrorCode::CapabilityUnavailable,
-                "repository/file method activates in milestone M4",
-                json!({ "cap": "repo" }),
-            )),
+            MethodName::FsList => {
+                let p: hub_proto::FsListParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_fs_list(p).await?)?)
+            }
+            MethodName::FsRead => {
+                let p: hub_proto::FsReadParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_fs_read(p).await?)?)
+            }
+            MethodName::FsSearch => {
+                let p: hub_proto::FsSearchParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_fs_search(p).await?)?)
+            }
+            MethodName::GitState => {
+                let p: hub_proto::SidParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_git_state(p).await?)?)
+            }
+            MethodName::GitDiff => {
+                let p: hub_proto::GitDiffParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_git_diff(p).await?)?)
+            }
+            MethodName::GitDraft => {
+                let p: hub_proto::SidParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_git_draft(p).await?)?)
+            }
+            MethodName::GitCommit => {
+                let p: hub_proto::GitCommitParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_git_commit(p).await?)?)
+            }
+            MethodName::GitPush => {
+                let p: hub_proto::SidParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_git_push(p).await?)?)
+            }
+            MethodName::GitPr => {
+                let p: hub_proto::GitPrParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_git_pr(p).await?)?)
+            }
+            MethodName::WorktreeRemove => {
+                let p: hub_proto::WorktreeRemoveParams = parse_params(params)?;
+                self.handle_worktree_remove(p).await
+            }
+            MethodName::CheckpointList => {
+                let p: hub_proto::SidParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_checkpoint_list(p).await?)?)
+            }
+            MethodName::CheckpointRestore => {
+                let p: hub_proto::CheckpointRestoreParams = parse_params(params)?;
+                Ok(serde_json::to_value(
+                    self.handle_checkpoint_restore(p).await?,
+                )?)
+            }
         }
     }
 }

@@ -1,20 +1,29 @@
 pub mod blobs;
+pub mod checkpoints;
 pub mod config;
+pub mod diagnostics;
 pub mod env;
 pub mod error;
+pub mod fs_service;
+pub mod git;
 pub mod mdns;
 pub mod network;
 pub mod pairing;
 pub mod paths;
 pub mod pki;
 pub mod probe;
+pub mod quota;
+pub mod rpc_services;
 pub mod runtime;
 pub mod server;
 pub mod sessions;
+pub mod spectate;
 pub mod storage;
+pub mod worktree;
 pub mod ws_session;
 
 pub use config::{CompatMatrix, HarnessConfigEntry, HubConfig, ModulesConfig};
+pub use diagnostics::{DiagnosticBundle, StorageStats};
 pub use error::{HubError, HubResult};
 pub use hub_adapters::HarnessAdapter;
 pub use mdns::MdnsAdvertiser;
@@ -22,6 +31,8 @@ pub use paths::HubPaths;
 pub use pki::{PkiManager, compute_sas};
 pub use runtime::{HubRuntime, RuntimeTuning};
 pub use server::{RunningServer, start_server};
+pub use spectate::{LogTailChunk, LogTailWatcher};
+pub use worktree::{StoredWorktree, WorktreeDiskUsage};
 
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;

@@ -62,12 +62,14 @@ pub(crate) struct ManagedSessionState {
     pub summary: SessionSummary,
     pub last_activity: Instant,
     pub current_turn_id: Option<String>,
+    pub pending_checkpoint_id: Option<String>,
     pub pending_approvals: HashMap<String, PendingApprovalRecord>,
     pub pending_questions: HashMap<String, PendingQuestionRecord>,
     pub running_item_texts: HashMap<String, String>,
     pub last_upserted_at: Option<Instant>,
     pub interrupted_preserves_queue: bool,
     pub pending_via_override: Option<(UserVia, Option<String>)>,
+    pub item_via_overrides: HashMap<String, (UserVia, Option<String>)>,
 }
 
 pub struct SessionManager {
@@ -242,6 +244,31 @@ impl HubRuntime {
         // Enforce managed session limit (evicting oldest idle if possible)
         self.ensure_managed_capacity().await?;
 
+        // Create managed git worktree when requested (03-hub.md section 9.1)
+        let stored_worktree = if let Some(ref wt_opt) = params.worktree
+            && wt_opt.enabled
+        {
+            let wt_base = self.config.read().unwrap().worktree_dir.clone();
+            let env = self.login_env.read().unwrap().clone();
+            let wt = crate::worktree::create_session_worktree(
+                std::path::Path::new(&project_row.path),
+                &wt_base,
+                params.harness,
+                wt_opt.branch.as_deref(),
+                wt_opt.base.as_deref(),
+                &env,
+            )
+            .await?;
+            Some(wt)
+        } else {
+            None
+        };
+
+        let effective_cwd = stored_worktree
+            .as_ref()
+            .map(|w| PathBuf::from(&w.path))
+            .unwrap_or_else(|| PathBuf::from(&project_row.path));
+
         let (tx, rx) = mpsc::unbounded_channel();
         let open_patch = ConfigPatch {
             model: params.config.as_ref().and_then(|c| c.model.clone()),
@@ -252,7 +279,7 @@ impl HubRuntime {
         let live = adapter
             .open(
                 OpenSpec {
-                    cwd: PathBuf::from(&project_row.path),
+                    cwd: effective_cwd.clone(),
                     native_id: None,
                     fork: false,
                     title: params.title.clone(),
@@ -312,7 +339,7 @@ impl HubRuntime {
             created_at: now,
             updated_at: now,
             turn_count: 0,
-            worktree: None,
+            worktree: stored_worktree.as_ref().map(|w| w.to_summary()),
             config,
             usage: None,
             pending: SessionPending::default(),
@@ -322,23 +349,28 @@ impl HubRuntime {
         };
 
         self.db.upsert_session(&native_id, &summary, false)?;
+        if let Some(ref wt) = stored_worktree {
+            self.db.set_session_worktree_info(&sid, Some(wt))?;
+        }
 
         let managed = Arc::new(ManagedSession {
             sid: sid.clone(),
             harness: params.harness,
             native_id,
-            cwd: PathBuf::from(&project_row.path),
+            cwd: effective_cwd,
             live: AsyncMutex::new(live),
             state: std::sync::Mutex::new(ManagedSessionState {
                 summary: summary.clone(),
                 last_activity: Instant::now(),
                 current_turn_id: None,
+                pending_checkpoint_id: None,
                 pending_approvals: HashMap::new(),
                 pending_questions: HashMap::new(),
                 running_item_texts: HashMap::new(),
                 last_upserted_at: Some(Instant::now()),
                 interrupted_preserves_queue: false,
                 pending_via_override: None,
+                item_via_overrides: HashMap::new(),
             }),
         });
 
@@ -417,17 +449,13 @@ impl HubRuntime {
             validate_mode_against_cap(&harness_info, &target_mode_id, effective_cap)?;
 
         self.ensure_managed_capacity().await?;
-        let project = self
-            .db
-            .get_project(&row.project_id)?
-            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "project not found"))?;
-
+        let (effective_cwd, _, _) = self.resolve_session_paths(&row.sid)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let is_fork = params.fork.unwrap_or(false);
         let live = adapter
             .open(
                 OpenSpec {
-                    cwd: PathBuf::from(&project.path),
+                    cwd: effective_cwd.clone(),
                     native_id: Some(row.native_id.clone()),
                     fork: is_fork,
                     title: Some(row.summary.title.clone()),
@@ -486,18 +514,20 @@ impl HubRuntime {
             sid: sid.clone(),
             harness: row.harness,
             native_id,
-            cwd: PathBuf::from(&project.path),
+            cwd: effective_cwd,
             live: AsyncMutex::new(live),
             state: std::sync::Mutex::new(ManagedSessionState {
                 summary: summary.clone(),
                 last_activity: Instant::now(),
                 current_turn_id: None,
+                pending_checkpoint_id: None,
                 pending_approvals: HashMap::new(),
                 pending_questions: HashMap::new(),
                 running_item_texts: HashMap::new(),
                 last_upserted_at: Some(Instant::now()),
                 interrupted_preserves_queue: false,
                 pending_via_override: None,
+                item_via_overrides: HashMap::new(),
             }),
         });
 
@@ -759,39 +789,69 @@ impl HubRuntime {
             ));
         }
 
+        let (src_cwd, _, src_wt) = self.resolve_session_paths(&params.sid)?;
+        let items = self.db.list_all_items(&params.sid)?;
         let mut parts = Vec::new();
+
+        // Pure local structured handoff summary builder — zero extra LLM call / zero quota spend!
         if params.carry.summary {
-            let items = self.db.list_all_items(&params.sid)?;
-            let last_assistant: Vec<String> = items
+            let mut recent_exchanges: Vec<String> = items
                 .iter()
                 .rev()
                 .filter_map(|it| match &it.payload {
-                    ItemPayload::Assistant { text } => Some(text.clone()),
+                    ItemPayload::User { text, .. } => {
+                        Some(format!("User: {}", truncate_chars(text.trim(), 240)))
+                    }
+                    ItemPayload::Assistant { text } => {
+                        Some(format!("Assistant: {}", truncate_chars(text.trim(), 400)))
+                    }
                     _ => None,
                 })
-                .take(3)
+                .take(6)
                 .collect();
-            if !last_assistant.is_empty() {
+            recent_exchanges.reverse();
+            if !recent_exchanges.is_empty() {
                 parts.push(format!(
-                    "Handoff summary:\n{}",
-                    last_assistant.join("\n---\n")
+                    "Handoff summary from '{}' ({:?}):\n{}",
+                    src.summary.title,
+                    src.harness,
+                    recent_exchanges.join("\n---\n")
                 ));
             }
-        }
-        if params.carry.todos {
-            let items = self.db.list_all_items(&params.sid)?;
-            if let Some(todos) = items.iter().rev().find_map(|it| match &it.payload {
-                ItemPayload::Todo { items } => Some(items),
+            if let Some(plan_md) = items.iter().rev().find_map(|it| match &it.payload {
+                ItemPayload::Plan { markdown, .. } => Some(markdown.clone()),
                 _ => None,
             }) {
-                let open: Vec<String> = todos
-                    .iter()
-                    .filter(|t| t.state != hub_proto::TodoItemState::Done)
-                    .map(|t| format!("- {}", t.text))
-                    .collect();
-                if !open.is_empty() {
-                    parts.push(format!("Open todos:\n{}", open.join("\n")));
+                parts.push(format!("Active plan:\n{}", truncate_chars(&plan_md, 600)));
+            }
+            let env = self.login_env.read().unwrap().clone();
+            if let Ok(git) = crate::git::collect_git_state(&src_cwd, &env, src_wt.as_ref()).await {
+                let mut git_block = format!("Git branch: {}", git.branch);
+                if !git.files.is_empty() {
+                    git_block.push_str("\nChanged files:");
+                    for f in git.files.iter().take(20) {
+                        git_block.push_str(&format!(
+                            "\n- [{}] {} (+{}/-{})",
+                            f.op, f.path, f.added, f.removed
+                        ));
+                    }
                 }
+                parts.push(git_block);
+            }
+        }
+        if params.carry.todos
+            && let Some(todos) = items.iter().rev().find_map(|it| match &it.payload {
+                ItemPayload::Todo { items } => Some(items),
+                _ => None,
+            })
+        {
+            let open: Vec<String> = todos
+                .iter()
+                .filter(|t| t.state != hub_proto::TodoItemState::Done)
+                .map(|t| format!("- {}", t.text))
+                .collect();
+            if !open.is_empty() {
+                parts.push(format!("Open todos:\n{}", open.join("\n")));
             }
         }
 
@@ -801,6 +861,7 @@ impl HubRuntime {
             parts.join("\n\n")
         };
 
+        // Create target session without auto-sending `first` yet so we can attach carried worktree & UserVia::Handoff
         let created = self
             .handle_session_create(
                 ctx,
@@ -812,15 +873,26 @@ impl HubRuntime {
                     title: Some(format!("{} (handoff)", src.summary.title)),
                     worktree: None,
                     config: params.config,
-                    first: Some(SendInput {
-                        text: first_text,
-                        attachments: None,
-                        refs: None,
-                        comments: None,
-                    }),
+                    first: None,
                 },
             )
             .await?;
+
+        if params.carry.worktree
+            && let Some(ref wt) = src_wt
+        {
+            self.db.set_session_worktree_info(&created.sid, Some(wt))?;
+            if let Some(managed) = self.sessions.get(&created.sid).await {
+                let summary = {
+                    let mut st = managed.state.lock().unwrap();
+                    st.summary.worktree = Some(wt.to_summary());
+                    st.summary.clone()
+                };
+                self.db
+                    .upsert_session(&managed.native_id, &summary, false)?;
+                self.publish_session_upserted(&summary)?;
+            }
+        }
 
         self.emit_notice_item(
             &params.sid,
@@ -834,8 +906,25 @@ impl HubRuntime {
             "",
             NoticeLevel::Info,
             NoticeCode::HandoffFrom,
-            Some(json!({ "sid": params.sid })),
+            Some(json!({ "sid": params.sid, "harness": src.harness })),
         )?;
+
+        if let Some(managed) = self.sessions.get(&created.sid).await {
+            let user_input = UserInput {
+                text: first_text,
+                attachment_paths: Vec::new(),
+                refs: Vec::new(),
+            };
+            let _ = self
+                .dispatch_turn_to_managed(
+                    &managed,
+                    user_input,
+                    SendMode::New,
+                    UserVia::Handoff,
+                    Some(ctx.device.name.clone()),
+                )
+                .await?;
+        }
 
         Ok(created)
     }
@@ -1467,10 +1556,31 @@ impl HubRuntime {
         via: UserVia,
         device_name: Option<String>,
     ) -> HubResult<String> {
+        // Save automatic pre-turn git checkpoint without touching HEAD or user index (03-hub.md section 7.3)
+        let pre_turn_cp = if mode == SendMode::New {
+            let env = self.login_env.read().unwrap().clone();
+            crate::checkpoints::create_checkpoint(
+                &self.db,
+                &managed.cwd,
+                &env,
+                &managed.sid,
+                "pending",
+                "turn",
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
         {
             let mut st = managed.state.lock().unwrap();
             st.interrupted_preserves_queue = false;
             st.pending_via_override = Some((via, device_name));
+            if let Some(ref cp) = pre_turn_cp {
+                st.pending_checkpoint_id = Some(cp.id.clone());
+            }
             st.last_activity = Instant::now();
             // Mark running eagerly so concurrent `turn.send(Now)` sees SESSION_BUSY immediately.
             if mode == SendMode::New && st.summary.status == SessionStatus::Idle {
@@ -1481,10 +1591,16 @@ impl HubRuntime {
         let mut live = managed.live.lock().await;
         let res = live.send(input, mode).await;
         match res {
-            Ok(turn_ref) => Ok(turn_ref.turn_id),
+            Ok(turn_ref) => {
+                if let Some(ref cp) = pre_turn_cp {
+                    let _ = self.db.update_checkpoint_turn(&cp.id, &turn_ref.turn_id);
+                }
+                Ok(turn_ref.turn_id)
+            }
             Err(e) => {
                 let mut st = managed.state.lock().unwrap();
                 st.pending_via_override = None;
+                st.pending_checkpoint_id = None;
                 if st.current_turn_id.is_none() {
                     st.summary.status = SessionStatus::Idle;
                     st.summary.status_since = now_ms();
@@ -1636,18 +1752,22 @@ impl HubRuntime {
                 index,
                 started_at,
             } => {
+                let cp_id = managed.state.lock().unwrap().pending_checkpoint_id.take();
+                if let Some(ref cid) = cp_id {
+                    let _ = self.db.update_checkpoint_turn(cid, &turn_id);
+                }
                 let turn = Turn {
                     id: turn_id.clone(),
                     index,
                     started_at,
                     ended_at: None,
                     status: TurnStatus::Running,
-                    checkpoint: None,
+                    checkpoint: cp_id.clone(),
                 };
                 let _ = self.db.upsert_turn(&sid, &turn);
                 let summary = {
                     let mut st = managed.state.lock().unwrap();
-                    st.current_turn_id = Some(turn_id);
+                    st.current_turn_id = Some(turn_id.clone());
                     st.summary.turn_count = st.summary.turn_count.max(index);
                     st.summary.status = SessionStatus::Running;
                     st.summary.status_since = started_at;
@@ -1659,6 +1779,22 @@ impl HubRuntime {
                 if let Ok(val) = serde_json::to_value(TurnEvent { turn }) {
                     let _ = self.publish_event(EventKind::TurnStarted, Some(&sid), val);
                 }
+                if let Some(cid) = cp_id {
+                    let seq = self.db.next_item_seq(&sid).unwrap_or(1);
+                    let cp_item = Item {
+                        id: format!("it_{}", Ulid::new()),
+                        turn: turn_id,
+                        seq,
+                        ts: started_at,
+                        status: ItemStatus::Done,
+                        agent: None,
+                        payload: ItemPayload::Checkpoint { cp_id: cid },
+                    };
+                    let _ = self.db.upsert_item(&sid, &cp_item);
+                    if let Ok(val) = serde_json::to_value(ItemEvent { item: cp_item }) {
+                        let _ = self.publish_event(EventKind::ItemCompleted, Some(&sid), val);
+                    }
+                }
                 let _ = self.publish_session_upserted(&summary);
             }
             AdapterEvent::TurnCompleted {
@@ -1666,6 +1802,22 @@ impl HubRuntime {
                 status,
                 ended_at,
             } => {
+                // Record internal `turn_end` checkpoint & refresh Git state (03-hub.md section 7.3)
+                let env = self.login_env.read().unwrap().clone();
+                let _ = crate::checkpoints::create_checkpoint(
+                    &self.db,
+                    &managed.cwd,
+                    &env,
+                    &sid,
+                    &turn_id,
+                    "turn_end",
+                )
+                .await;
+                let wt = self.db.get_session_worktree_info(&sid).ok().flatten();
+                let refreshed_git = crate::git::collect_git_state(&managed.cwd, &env, wt.as_ref())
+                    .await
+                    .ok();
+
                 let existing_turns = self.db.list_turns(&sid).unwrap_or_default();
                 let prev = existing_turns.into_iter().find(|t| t.id == turn_id);
                 let turn = Turn {
@@ -1683,6 +1835,9 @@ impl HubRuntime {
                     st.current_turn_id = None;
                     st.summary.live = None;
                     st.summary.updated_at = ended_at;
+                    if let Some(ref g) = refreshed_git {
+                        st.summary.change = crate::git::compute_session_change(g);
+                    }
                     st.last_activity = Instant::now();
                     let new_status = match status {
                         TurnStatus::Failed => SessionStatus::Error,
@@ -1697,6 +1852,11 @@ impl HubRuntime {
                     (st.summary.clone(), interrupted)
                 };
                 let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                if let Some(git) = refreshed_git
+                    && let Ok(val) = serde_json::to_value(hub_proto::GitUpdatedEvent { git })
+                {
+                    let _ = self.publish_event(EventKind::GitUpdated, Some(&sid), val);
+                }
                 if let Ok(val) = serde_json::to_value(TurnEvent { turn }) {
                     let _ = self.publish_event(EventKind::TurnCompleted, Some(&sid), val);
                 }
@@ -1719,7 +1879,7 @@ impl HubRuntime {
                 }
             }
             AdapterEvent::ItemStarted { mut item } => {
-                apply_item_overrides(managed, &mut item);
+                apply_item_overrides(managed, &mut item, false);
                 let _ = self.db.upsert_item(&sid, &item);
                 let maybe_summary = update_live_from_item(managed, &item);
                 if let Ok(val) = serde_json::to_value(ItemEvent { item }) {
@@ -1736,7 +1896,7 @@ impl HubRuntime {
                 }
             }
             AdapterEvent::ItemCompleted { mut item } => {
-                apply_item_overrides(managed, &mut item);
+                apply_item_overrides(managed, &mut item, true);
                 {
                     let mut st = managed.state.lock().unwrap();
                     st.running_item_texts.remove(&item.id);
@@ -2268,7 +2428,7 @@ impl HubRuntime {
     }
 }
 
-fn apply_item_overrides(managed: &ManagedSession, item: &mut Item) {
+fn apply_item_overrides(managed: &ManagedSession, item: &mut Item, is_completed: bool) {
     if let ItemPayload::User {
         ref mut via,
         ref mut device,
@@ -2276,7 +2436,17 @@ fn apply_item_overrides(managed: &ManagedSession, item: &mut Item) {
     } = item.payload
     {
         let mut st = managed.state.lock().unwrap();
-        if let Some((override_via, override_dev)) = st.pending_via_override.take() {
+        let ov = if is_completed {
+            st.item_via_overrides
+                .remove(&item.id)
+                .or_else(|| st.pending_via_override.take())
+        } else if let Some(val) = st.pending_via_override.take() {
+            st.item_via_overrides.insert(item.id.clone(), val.clone());
+            Some(val)
+        } else {
+            st.item_via_overrides.get(&item.id).cloned()
+        };
+        if let Some((override_via, override_dev)) = ov {
             *via = override_via;
             *device = override_dev;
         }

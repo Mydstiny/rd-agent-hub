@@ -26,7 +26,10 @@ hex = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 if-addrs = "0.13"
+ignore = "0.4"
 mdns-sd = "0.13"
+notify = "8"
+nucleo-matcher = "0.3"
 qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 rcgen = { version = "0.13", features = ["ring", "pem", "x509-parser"] }

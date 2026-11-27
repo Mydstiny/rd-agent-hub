@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct CliArgs {
     cmd: Option<String>,
+    positional: Vec<String>,
     data_dir: Option<PathBuf>,
     port: Option<u16>,
     roots: Vec<PathBuf>,
@@ -17,6 +18,7 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs> {
     let mut raw = env::args().skip(1).peekable();
     let mut cmd = None;
+    let mut positional = Vec::new();
     let mut data_dir = None;
     let mut port = None;
     let mut roots = Vec::new();
@@ -45,12 +47,16 @@ fn parse_args() -> Result<CliArgs> {
             other if !other.starts_with('-') && cmd.is_none() => {
                 cmd = Some(other.to_string());
             }
+            other if !other.starts_with('-') => {
+                positional.push(other.to_string());
+            }
             other => bail!("unknown argument: {other}"),
         }
     }
 
     Ok(CliArgs {
         cmd,
+        positional,
         data_dir,
         port,
         roots,
@@ -74,6 +80,8 @@ async fn main() -> Result<()> {
         Some("status") => cmd_status(args).await,
         Some("pair") => cmd_pair(args).await,
         Some("serve") => cmd_serve(args).await,
+        Some("storage") => cmd_storage(args).await,
+        Some("export-diagnostics") => cmd_export_diagnostics(args).await,
         Some("help") | None => {
             print_usage();
             Ok(())
@@ -88,9 +96,55 @@ async fn main() -> Result<()> {
 
 fn print_usage() {
     println!(
-        "RD Agent Hub CLI v{}\n\nUsage:\n  hub-cli doctor [--data-dir <dir>] [--json]\n  hub-cli status [--data-dir <dir>] [--json]\n  hub-cli pair   [--data-dir <dir>] [--port <port>]\n  hub-cli serve  [--data-dir <dir>] [--port <port>] [--root <dir>...] [--no-mdns]",
+        "RD Agent Hub CLI v{}\n\nUsage:\n  hub-cli doctor [--data-dir <dir>] [--json]\n  hub-cli status [--data-dir <dir>] [--json]\n  hub-cli pair   [--data-dir <dir>] [--port <port>]\n  hub-cli serve  [--data-dir <dir>] [--port <port>] [--root <dir>...] [--no-mdns]\n  hub-cli storage [--data-dir <dir>] [--json]\n  hub-cli export-diagnostics <output-path> [--data-dir <dir>]",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+async fn cmd_storage(args: CliArgs) -> Result<()> {
+    let paths = resolve_paths(args.data_dir)?;
+    let tuning = RuntimeTuning {
+        skip_login_env_capture: true,
+        ..RuntimeTuning::default()
+    };
+    let rt = HubRuntime::start(paths, tuning).await?;
+    let stats = rt.storage_stats()?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else {
+        println!("RD Agent Hub storage");
+        println!(
+            "  SQLite DB : {} bytes (+ {} WAL)",
+            stats.db_bytes, stats.wal_bytes
+        );
+        println!(
+            "  Blobs     : {} files ({} bytes)",
+            stats.blobs_count, stats.blobs_bytes
+        );
+        println!(
+            "  Worktrees : {} dirs ({} bytes)",
+            stats.worktrees.len(),
+            stats.worktrees_bytes
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_export_diagnostics(args: CliArgs) -> Result<()> {
+    let out_path = args
+        .positional
+        .first()
+        .context("export-diagnostics requires an <output-path> argument")?;
+    let paths = resolve_paths(args.data_dir)?;
+    let rt = HubRuntime::start(paths, RuntimeTuning::default()).await?;
+    let bundle = rt.export_diagnostics(std::path::Path::new(out_path))?;
+    println!(
+        "Exported redacted diagnostics ({} log excerpts, {} tables) to {}",
+        bundle.logs.len(),
+        bundle.storage.table_counts.len(),
+        out_path
+    );
+    Ok(())
 }
 
 async fn cmd_doctor(args: CliArgs) -> Result<()> {

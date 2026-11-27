@@ -107,6 +107,17 @@ pub struct BlobRow {
     pub upload_state: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CheckpointRow {
+    pub id: String,
+    pub sid: String,
+    pub turn: String,
+    pub commit_sha: String,
+    pub created_at: i64,
+    pub files: u32,
+    pub kind: String,
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -554,7 +565,11 @@ impl Database {
                 turn_count = excluded.turn_count,
                 config_json = excluded.config_json,
                 usage_json = excluded.usage_json,
-                worktree_json = excluded.worktree_json,
+                worktree_json = CASE
+                    WHEN excluded.worktree_json IS NULL THEN NULL
+                    WHEN sessions.worktree_json IS NOT NULL THEN sessions.worktree_json
+                    ELSE excluded.worktree_json
+                END,
                 archived = excluded.archived,
                 summary_json = excluded.summary_json",
             params![
@@ -1306,6 +1321,254 @@ impl Database {
             params![encode_harness_id(harness), day, tokens as i64, cost],
         )?;
         Ok(())
+    }
+
+    pub fn list_daily_usage(
+        &self,
+        harness: HarnessId,
+        since_day: &str,
+    ) -> HubResult<Vec<(String, u64, f64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT day, tokens, cost FROM usage_daily
+             WHERE harness = ?1 AND day >= ?2 ORDER BY day ASC",
+        )?;
+        let rows = stmt.query_map(params![encode_harness_id(harness), since_day], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, f64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- session worktree path metadata ---
+
+    pub fn set_session_worktree_info(
+        &self,
+        sid: &str,
+        wt: Option<&crate::worktree::StoredWorktree>,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = wt.map(serde_json::to_string).transpose()?;
+        conn.execute(
+            "UPDATE sessions SET worktree_json = ?1 WHERE sid = ?2",
+            params![json, sid],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session_worktree_info(
+        &self,
+        sid: &str,
+    ) -> HubResult<Option<crate::worktree::StoredWorktree>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT worktree_json FROM sessions WHERE sid = ?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(Some(text)) = raw else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&text).ok())
+    }
+
+    // --- checkpoints ---
+
+    pub fn insert_checkpoint(&self, cp: &CheckpointRow) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints (id, sid, turn, commit_sha, created_at, files, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                cp.id,
+                cp.sid,
+                cp.turn,
+                cp.commit_sha,
+                cp.created_at,
+                cp.files as i64,
+                cp.kind,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_checkpoint_turn(&self, cp_id: &str, turn_id: &str) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE checkpoints SET turn = ?1 WHERE id = ?2",
+            params![turn_id, cp_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_checkpoint(&self, id: &str) -> HubResult<Option<CheckpointRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, sid, turn, commit_sha, created_at, files, kind
+                 FROM checkpoints WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(CheckpointRow {
+                        id: r.get(0)?,
+                        sid: r.get(1)?,
+                        turn: r.get(2)?,
+                        commit_sha: r.get(3)?,
+                        created_at: r.get(4)?,
+                        files: r.get::<_, i64>(5)? as u32,
+                        kind: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_checkpoints(
+        &self,
+        sid: &str,
+        include_turn_end: bool,
+    ) -> HubResult<Vec<CheckpointRow>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_turn_end {
+            "SELECT id, sid, turn, commit_sha, created_at, files, kind
+             FROM checkpoints WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC"
+        } else {
+            "SELECT id, sid, turn, commit_sha, created_at, files, kind
+             FROM checkpoints WHERE sid = ?1 AND kind != 'turn_end'
+             ORDER BY created_at ASC, rowid ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([sid], |r| {
+            Ok(CheckpointRow {
+                id: r.get(0)?,
+                sid: r.get(1)?,
+                turn: r.get(2)?,
+                commit_sha: r.get(3)?,
+                created_at: r.get(4)?,
+                files: r.get::<_, i64>(5)? as u32,
+                kind: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_checkpoints_all(&self, sid: &str) -> HubResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM checkpoints WHERE sid = ?1",
+            [sid],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    pub fn find_turn_checkpoints(
+        &self,
+        sid: &str,
+        turn_id: &str,
+    ) -> HubResult<(Option<CheckpointRow>, Option<CheckpointRow>)> {
+        let all = self.list_checkpoints(sid, true)?;
+        let start = all
+            .iter()
+            .find(|c| c.turn == turn_id && c.kind == "turn")
+            .cloned();
+        let end = all
+            .iter()
+            .rev()
+            .find(|c| c.turn == turn_id && c.kind == "turn_end")
+            .cloned();
+        Ok((start, end))
+    }
+
+    pub fn prune_checkpoints(&self, sid: &str, max_keep: usize) -> HubResult<Vec<CheckpointRow>> {
+        let all = self.list_checkpoints(sid, true)?;
+        if all.len() <= max_keep {
+            return Ok(Vec::new());
+        }
+        let excess = all.len() - max_keep;
+        let to_delete: Vec<CheckpointRow> = all.into_iter().take(excess).collect();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for cp in &to_delete {
+            tx.execute("DELETE FROM checkpoints WHERE id = ?1", [&cp.id])?;
+        }
+        tx.commit()?;
+        Ok(to_delete)
+    }
+
+    /// Removes turns and items from `turn_id` onward when rewinding conversation in-place.
+    pub fn delete_turns_and_items_from(&self, sid: &str, turn_id: &str) -> HubResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target_idx: Option<i64> = tx
+            .query_row(
+                "SELECT idx FROM turns WHERE sid = ?1 AND id = ?2",
+                params![sid, turn_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(idx) = target_idx {
+            tx.execute(
+                "DELETE FROM items WHERE sid = ?1 AND turn IN (
+                    SELECT id FROM turns WHERE sid = ?1 AND idx >= ?2
+                 )",
+                params![sid, idx],
+            )?;
+            tx.execute(
+                "DELETE FROM turns WHERE sid = ?1 AND idx >= ?2",
+                params![sid, idx],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --- blob cleanup & diagnostics ---
+
+    pub fn delete_stale_unreferenced_blobs(&self, older_than_ms: i64) -> HubResult<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut ids = Vec::new();
+        {
+            let mut stmt =
+                tx.prepare("SELECT id FROM blobs WHERE ref_count <= 0 AND created_at < ?1")?;
+            let rows = stmt.query_map([older_than_ms], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                ids.push(r?);
+            }
+        }
+        for id in &ids {
+            tx.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub fn table_row_counts(&self) -> HubResult<std::collections::BTreeMap<String, usize>> {
+        let tables = self.table_names()?;
+        let conn = self.conn.lock().unwrap();
+        let mut counts = std::collections::BTreeMap::new();
+        for tbl in tables {
+            let sql = format!("SELECT COUNT(*) FROM \"{tbl}\"");
+            if let Ok(n) = conn.query_row(&sql, [], |r| r.get::<_, i64>(0)) {
+                counts.insert(tbl, n as usize);
+            }
+        }
+        Ok(counts)
     }
 }
 

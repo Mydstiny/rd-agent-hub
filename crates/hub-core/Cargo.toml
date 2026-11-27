@@ -20,7 +20,10 @@ hub-proto = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
+ignore = { workspace = true }
 mdns-sd = { workspace = true }
+notify = { workspace = true }
+nucleo-matcher = { workspace = true }
 qrcode = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
