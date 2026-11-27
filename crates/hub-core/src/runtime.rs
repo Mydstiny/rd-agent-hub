@@ -1995,11 +1995,28 @@ impl HubRuntime {
                         .into_iter()
                         .next()
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| self.paths.root().to_path_buf())
+                        .unwrap_or_else(std::env::temp_dir)
                 };
-                let models = adapter.models(&cwd).await.map_err(|_| {
-                    HubError::protocol(ErrorCode::HarnessNotReady, "failed to load models")
+                let models = adapter.models(&cwd).await.map_err(|e| match e {
+                    hub_adapters::AdapterError::NotLoggedIn => HubError::protocol(
+                        ErrorCode::HarnessNotLoggedIn,
+                        "harness is not logged in",
+                    ),
+                    hub_adapters::AdapterError::Missing => HubError::protocol(
+                        ErrorCode::HarnessMissing,
+                        "harness binary is not installed",
+                    ),
+                    other => HubError::protocol(
+                        ErrorCode::HarnessNotReady,
+                        format!("failed to load models: {other}"),
+                    ),
                 })?;
+                if !models.is_empty() {
+                    let mut cache = self.harness_cache.write().unwrap();
+                    if let Some(info) = cache.iter_mut().find(|h| h.id == p.harness) {
+                        info.models = Some(models.clone());
+                    }
+                }
                 Ok(serde_json::to_value(HarnessModelsResult { models })?)
             }
             MethodName::QuotaRead => {

@@ -1,12 +1,15 @@
-use crate::agy::{AcpSessionRoute, handle_acp_permission_request, handle_acp_session_update};
+use crate::agy::{
+    AcpSessionRoute, extract_acp_config_defaults, handle_acp_permission_request,
+    handle_acp_session_update, parse_acp_config_options_models, parse_acp_prompt_usage,
+};
 use crate::classify::classify_tool;
 use crate::common::{
-    EXTERNAL_ACTIVITY_WINDOW, IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient,
-    ProcessSpawner, RealProcessSpawner, SPECTATE_FALLBACK_POLL, SpawnRequest,
-    VERSION_PROBE_TIMEOUT, classify_harness_error, encode_dash_cwd_dir, encode_dsh_project_key,
-    file_mtime_ms, file_signature_changed, global_downgrade_cache, is_file_recently_modified,
-    locate_binary, make_id, now_ms, probe_binary_version, read_jsonl_or_zstd,
-    read_jsonl_or_zstd_head, run_cli_oneshot, stable_id, watch_path_changes,
+    IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
+    RecentlyClosedTracker, SPECTATE_FALLBACK_POLL, SpawnRequest, VERSION_PROBE_TIMEOUT,
+    classify_harness_error, encode_dash_cwd_dir, encode_dsh_project_key, file_mtime_ms,
+    file_signature_changed, global_downgrade_cache, locate_binary, make_id, now_ms,
+    probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
+    watch_path_changes,
 };
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
@@ -309,6 +312,9 @@ pub struct DshAdapter {
     probed_modes: Mutex<Vec<ModeInfo>>,
     daemons: Arc<AsyncMutex<HashMap<String, Arc<DshDaemon>>>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
+    cached_models: Arc<Mutex<Vec<ModelInfo>>>,
+    last_env_snapshot: Arc<Mutex<EnvState>>,
 }
 
 impl DshAdapter {
@@ -329,6 +335,9 @@ impl DshAdapter {
             probed_modes: Mutex::new(default_dsh_modes()),
             daemons: Arc::new(AsyncMutex::new(HashMap::new())),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
         }
     }
 
@@ -346,6 +355,9 @@ impl DshAdapter {
             probed_modes: Mutex::new(default_dsh_modes()),
             daemons: Arc::new(AsyncMutex::new(HashMap::new())),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
         }
     }
 
@@ -594,7 +606,7 @@ impl HarnessAdapter for DshAdapter {
             state: HarnessState::Ready,
             error: None,
             caps,
-            models: Vec::new(),
+            models: self.cached_models.lock().unwrap().clone(),
         }
     }
 
@@ -663,7 +675,7 @@ impl HarnessAdapter for DshAdapter {
         }
         if let Some(ref sid) = spec.native_id
             && let Some(path) = self.find_session_file(sid)
-            && is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
+            && self.recently_closed.is_externally_modified(sid, &path)
             && !self.active_sessions.lock().unwrap().contains(sid)
         {
             return Err(AdapterError::SessionBusyElsewhere);
@@ -701,6 +713,18 @@ impl HarnessAdapter for DshAdapter {
                 .await?
         };
 
+        let mut default_model = None;
+        let mut default_effort = None;
+        if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+            let parsed = parse_acp_config_options_models(opts);
+            if !parsed.is_empty() {
+                *self.cached_models.lock().unwrap() = parsed;
+            }
+            let (m, e, _) = extract_acp_config_defaults(opts);
+            default_model = m;
+            default_effort = e;
+        }
+
         let session_id = res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -708,14 +732,19 @@ impl HarnessAdapter for DshAdapter {
             .map(ToString::to_string)
             .ok_or_else(|| AdapterError::Protocol("dsh session/new missing sessionId".into()))?;
 
-        let initial_config = SessionConfig {
-            model: spec.config.model.clone(),
-            effort: spec.config.effort.clone(),
+        let mut initial_config = SessionConfig {
+            model: spec.config.model.clone().or(default_model),
+            effort: spec.config.effort.clone().or(default_effort),
             mode: preset.clone(),
             norm,
             fast: None,
         };
-        let route = Arc::new(AcpSessionRoute::new(sink, initial_config.clone()));
+        let route = Arc::new(
+            AcpSessionRoute::new(sink, initial_config.clone()).with_shared_caches(
+                Arc::clone(&self.cached_models),
+                Arc::clone(&self.last_env_snapshot),
+            ),
+        );
         daemon
             .routes
             .lock()
@@ -724,23 +753,37 @@ impl HarnessAdapter for DshAdapter {
 
         if let Some(ref model) = spec.config.model {
             let encoded = encode_dsh_model_value(model);
-            let _ = daemon
+            if let Ok(v) = daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": session_id, "configId": "model", "value": encoded }),
                 )
-                .await;
+                .await
+                && let Some(opts) = v.get("configOptions").and_then(Value::as_array)
+            {
+                let (cm, _, _) = extract_acp_config_defaults(opts);
+                if let Some(m) = cm {
+                    initial_config.model = Some(m);
+                }
+            }
         }
-        if let Some(ref effort) = spec.config.effort {
-            let _ = daemon
+        if let Some(ref effort) = spec.config.effort
+            && let Ok(v) = daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": session_id, "configId": "reasoning_effort", "value": effort }),
                 )
-                .await;
+                .await
+            && let Some(opts) = v.get("configOptions").and_then(Value::as_array)
+        {
+            let (_, ce, _) = extract_acp_config_defaults(opts);
+            if let Some(e) = ce {
+                initial_config.effort = Some(e);
+            }
         }
+        *route.current_config.lock().unwrap() = initial_config.clone();
 
         self.active_sessions
             .lock()
@@ -752,6 +795,7 @@ impl HarnessAdapter for DshAdapter {
             daemon,
             route,
             active_sessions: Arc::clone(&self.active_sessions),
+            recently_closed: Arc::clone(&self.recently_closed),
             config: initial_config,
         }))
     }
@@ -760,8 +804,8 @@ impl HarnessAdapter for DshAdapter {
         let active_set = self.active_sessions.lock().unwrap().clone();
         let mut out = Vec::new();
         for (sid, path) in self.discover_session_files(None) {
-            if is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
-                && !active_set.contains(&sid)
+            if !active_set.contains(&sid)
+                && self.recently_closed.is_externally_modified(&sid, &path)
             {
                 out.push(ExternalActivity {
                     native_id: sid,
@@ -843,7 +887,36 @@ impl HarnessAdapter for DshAdapter {
         Ok(SpectateHandle::new(tx))
     }
 
-    async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
+    async fn models(&self, cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
+        let cached = self.cached_models.lock().unwrap().clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+        // Discover real models & reasoning_effort options from a zero-quota ACP `session/new` probe.
+        let daemon = self.ensure_preset_daemon("workspace-write", cwd).await?;
+        let res = daemon
+            .rpc
+            .request(
+                "session/new",
+                json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "mcpServers": [],
+                }),
+            )
+            .await?;
+        if let Some(sid) = res.get("sessionId").and_then(Value::as_str) {
+            let _ = daemon
+                .rpc
+                .request("session/close", json!({ "sessionId": sid }))
+                .await;
+        }
+        if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+            let parsed = parse_acp_config_options_models(opts);
+            if !parsed.is_empty() {
+                *self.cached_models.lock().unwrap() = parsed.clone();
+                return Ok(parsed);
+            }
+        }
         Ok(Vec::new())
     }
 
@@ -899,6 +972,7 @@ struct DshSession {
     daemon: Arc<DshDaemon>,
     route: Arc<AcpSessionRoute>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     config: SessionConfig,
 }
 
@@ -991,11 +1065,16 @@ impl LiveSession for DshSession {
                 .await;
             route.flush_streams();
             let status = match res {
-                Ok(v) => match v.get("stopReason").and_then(Value::as_str) {
-                    Some("cancelled") => TurnStatus::Interrupted,
-                    Some("error") => TurnStatus::Failed,
-                    _ => TurnStatus::Completed,
-                },
+                Ok(v) => {
+                    if let Some(usage) = parse_acp_prompt_usage(&v) {
+                        let _ = route.sink.send(AdapterEvent::UsageUpdated { usage });
+                    }
+                    match v.get("stopReason").and_then(Value::as_str) {
+                        Some("cancelled") => TurnStatus::Interrupted,
+                        Some("error") => TurnStatus::Failed,
+                        _ => TurnStatus::Completed,
+                    }
+                }
                 Err(_) => TurnStatus::Failed,
             };
             let _ = route.sink.send(AdapterEvent::TurnCompleted {
@@ -1073,26 +1152,38 @@ impl LiveSession for DshSession {
         }
         if let Some(model) = patch.model {
             let encoded = encode_dsh_model_value(&model);
-            let _ = self
+            let resp = self
                 .daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": self.native_id, "configId": "model", "value": encoded }),
                 )
-                .await;
-            self.config.model = Some(model);
+                .await?;
+            self.config.model = Some(encoded);
+            if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
+                let (cm, _, _) = extract_acp_config_defaults(opts);
+                if let Some(m) = cm {
+                    self.config.model = Some(m);
+                }
+            }
         }
         if let Some(effort) = patch.effort {
-            let _ = self
+            let resp = self
                 .daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": self.native_id, "configId": "reasoning_effort", "value": effort }),
                 )
-                .await;
+                .await?;
             self.config.effort = Some(effort);
+            if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
+                let (_, ce, _) = extract_acp_config_defaults(opts);
+                if let Some(e) = ce {
+                    self.config.effort = Some(e);
+                }
+            }
         }
         *self.route.current_config.lock().unwrap() = self.config.clone();
         let _ = self.route.sink.send(AdapterEvent::ConfigChanged {
@@ -1140,6 +1231,7 @@ impl LiveSession for DshSession {
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.recently_closed.record(&self.native_id);
         let _ = self
             .daemon
             .rpc

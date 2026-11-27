@@ -432,3 +432,180 @@ pub trait LiveSession: Send {
     async fn stop_background(&mut self, task_id: &str) -> AdapterResult<()>;
     async fn close(self: Box<Self>) -> AdapterResult<()>;
 }
+
+#[cfg(test)]
+mod parser_tests {
+    use crate::agy::{
+        extract_acp_config_defaults, parse_acp_config_options_models, parse_acp_prompt_usage,
+        parse_agy_session_models,
+    };
+    use crate::claude::{extract_claude_context_window, parse_claude_usage_tokens};
+    use crate::pi::{PiCliModelsResult, parse_pi_list_models_output};
+    use serde_json::json;
+
+    #[test]
+    fn dsh_grouped_config_options_and_defaults_parse_cleanly() {
+        let opts = json!([
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                "options": [
+                    {
+                        "group": "deepseek-official",
+                        "name": "DeepSeek",
+                        "options": [
+                            { "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "name": "DeepSeek-V4-Flash" },
+                            { "value": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "name": "DeepSeek-V4-Pro" }
+                        ]
+                    }
+                ]
+            },
+            {
+                "id": "reasoning_effort",
+                "category": "thought_level",
+                "currentValue": "high",
+                "options": [
+                    { "value": "off", "name": "Off" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" },
+                    { "value": "max", "name": "Max" }
+                ]
+            }
+        ]);
+        let arr = opts.as_array().unwrap();
+        let models = parse_acp_config_options_models(arr);
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            models[0].id,
+            "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+        );
+        assert_eq!(models[0].label, "DeepSeek-V4-Flash");
+        assert_eq!(models[0].efforts, vec!["off", "low", "high", "max"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+
+        let (m, e, mode) = extract_acp_config_defaults(arr);
+        assert_eq!(
+            m.as_deref(),
+            Some("[\"deepseek-official\",\"deepseek-v4-flash\"]")
+        );
+        assert_eq!(e.as_deref(), Some("high"));
+        assert_eq!(mode, None);
+    }
+
+    #[test]
+    fn agy_session_models_combines_config_options_and_per_model_efforts() {
+        let res = json!({
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                    { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
+                    { "modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)" },
+                    { "modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)" },
+                    { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" },
+                        { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ]
+                }
+            ]
+        });
+        let models = parse_agy_session_models(&res);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].efforts, vec!["low", "high", "xhigh"]);
+        assert_eq!(models[1].id, "gemini-4-carbon");
+        assert_eq!(models[1].efforts, vec!["low", "high"]);
+        assert_eq!(models[2].id, "gemini-pro-orchestrator-neon");
+        assert!(models[2].efforts.is_empty());
+
+        let u = parse_acp_prompt_usage(&json!({
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 1200, "cachedReadTokens": 800, "outputTokens": 50, "contextWindow": 1000000 }
+        }))
+        .unwrap();
+        assert_eq!(u.context_used, 2050);
+        assert_eq!(u.context_window, 1_000_000);
+    }
+
+    #[test]
+    fn claude_usage_includes_cache_creation_and_model_context_window() {
+        let usage = json!({
+            "input_tokens": 3,
+            "cache_creation_input_tokens": 24800,
+            "cache_read_input_tokens": 5100,
+            "output_tokens": 4
+        });
+        assert_eq!(parse_claude_usage_tokens(&usage), 29907);
+
+        let result_msg = json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-opus-5-5": { "contextWindow": 1000000 }
+            }
+        });
+        assert_eq!(extract_claude_context_window(&result_msg), 1_000_000);
+        assert_eq!(extract_claude_context_window(&json!({})), 200_000);
+    }
+
+    #[test]
+    fn pi_list_models_parses_logged_out_and_logged_in_tables() {
+        let out_unauth =
+            "No models available. Use /login to log into a provider via OAuth or API key.\n";
+        assert_eq!(
+            parse_pi_list_models_output(out_unauth),
+            PiCliModelsResult::NotLoggedIn
+        );
+
+        let out_table = "\
+provider    model                  context  max-out  thinking  images
+anthropic   claude-sonnet-4-6      200K     64K      yes       yes
+openai      gpt-5.2                1M       128K     yes       no
+";
+        match parse_pi_list_models_output(out_table) {
+            PiCliModelsResult::Models {
+                models,
+                providers,
+                context_windows,
+            } => {
+                assert_eq!(models.len(), 2);
+                assert_eq!(models[0].id, "anthropic/claude-sonnet-4-6");
+                assert_eq!(
+                    models[0].efforts,
+                    vec!["off", "minimal", "low", "medium", "high", "xhigh"]
+                );
+                assert_eq!(models[0].images, Some(true));
+                assert_eq!(models[1].id, "openai/gpt-5.2");
+                assert_eq!(models[1].images, Some(false));
+                assert_eq!(providers.get("gpt-5.2").map(String::as_str), Some("openai"));
+                assert_eq!(
+                    context_windows.get("anthropic/claude-sonnet-4-6"),
+                    Some(&200_000)
+                );
+                assert_eq!(context_windows.get("openai/gpt-5.2"), Some(&1_000_000));
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
+    }
+}

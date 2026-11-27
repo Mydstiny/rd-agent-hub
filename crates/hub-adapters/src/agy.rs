@@ -704,7 +704,7 @@ pub(crate) fn handle_acp_permission_request(
     });
 }
 
-fn parse_acp_config_options_models(opts: &[Value]) -> Vec<ModelInfo> {
+pub(crate) fn parse_acp_config_options_models(opts: &[Value]) -> Vec<ModelInfo> {
     let mut efforts: Vec<String> = Vec::new();
     let mut default_effort: Option<String> = None;
     for opt in opts {
@@ -728,6 +728,35 @@ fn parse_acp_config_options_models(opts: &[Value]) -> Vec<ModelInfo> {
         }
     }
 
+    fn push_model_opt(
+        o: &Value,
+        efforts: &[String],
+        default_effort: &Option<String>,
+        models: &mut Vec<ModelInfo>,
+    ) {
+        if let Some(nested) = o.get("options").and_then(Value::as_array) {
+            for child in nested {
+                push_model_opt(child, efforts, default_effort, models);
+            }
+            return;
+        }
+        if let Some(val) = o.get("value").and_then(Value::as_str) {
+            let label = o
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(val)
+                .to_string();
+            models.push(ModelInfo {
+                id: val.to_string(),
+                label,
+                efforts: efforts.to_vec(),
+                default_effort: default_effort.clone(),
+                fast: None,
+                images: Some(true),
+            });
+        }
+    }
+
     let mut models = Vec::new();
     for opt in opts {
         let cat = opt
@@ -739,25 +768,245 @@ fn parse_acp_config_options_models(opts: &[Value]) -> Vec<ModelInfo> {
             && let Some(arr) = opt.get("options").and_then(Value::as_array)
         {
             for o in arr {
-                if let Some(val) = o.get("value").and_then(Value::as_str) {
-                    let label = o
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(val)
-                        .to_string();
-                    models.push(ModelInfo {
-                        id: val.to_string(),
-                        label,
-                        efforts: efforts.clone(),
-                        default_effort: default_effort.clone(),
-                        fast: None,
-                        images: Some(true),
-                    });
-                }
+                push_model_opt(o, &efforts, &default_effort, &mut models);
             }
         }
     }
     models
+}
+
+pub(crate) fn extract_acp_config_defaults(
+    opts: &[Value],
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut model = None;
+    let mut effort = None;
+    let mut mode = None;
+    for opt in opts {
+        let cat = opt
+            .get("category")
+            .or_else(|| opt.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(val) = opt
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        match cat {
+            "model" => model = Some(val.to_string()),
+            "thought_level" | "reasoning_effort" => effort = Some(val.to_string()),
+            "mode" => mode = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    (model, effort, mode)
+}
+
+pub(crate) fn parse_acp_prompt_usage(res: &Value) -> Option<SessionUsage> {
+    let u = res
+        .get("usage")
+        .or_else(|| res.get("_meta").and_then(|m| m.get("usage")))?;
+    let input = u
+        .get("inputTokens")
+        .or_else(|| u.get("input_tokens"))
+        .or_else(|| u.get("promptTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = u
+        .get("cachedReadTokens")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cachedWriteTokens")
+        .or_else(|| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = u
+        .get("outputTokens")
+        .or_else(|| u.get("output_tokens"))
+        .or_else(|| u.get("completionTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = u
+        .get("totalTokens")
+        .or_else(|| u.get("total_tokens"))
+        .or_else(|| u.get("used"))
+        .and_then(Value::as_u64)
+        .unwrap_or(input + cached + cache_create + output);
+    if total == 0 {
+        return None;
+    }
+    let window = u
+        .get("contextWindow")
+        .or_else(|| u.get("size"))
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+        .unwrap_or(200_000);
+    let cost = u
+        .get("costUsd")
+        .or_else(|| u.get("cost").and_then(|c| c.get("amount")))
+        .and_then(Value::as_f64);
+    Some(SessionUsage {
+        context_used: total,
+        context_window: window,
+        cost_usd: cost,
+        tokens: Some(total),
+    })
+}
+
+const AGY_EFFORT_ORDER: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn split_agy_effort_suffix(id: &str) -> Option<(&str, &str)> {
+    for &eff in AGY_EFFORT_ORDER {
+        if let Some(base) = id.strip_suffix(&format!("-{eff}"))
+            && !base.is_empty()
+        {
+            return Some((base, eff));
+        }
+    }
+    None
+}
+
+fn strip_effort_paren_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind(" (")
+        && trimmed.ends_with(')')
+    {
+        let inner = &trimmed[open + 2..trimmed.len() - 1];
+        if matches!(
+            inner.to_ascii_lowercase().as_str(),
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "extra" | "max"
+        ) {
+            return trimmed[..open].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn order_efforts(efforts: &mut Vec<String>) {
+    efforts.sort_by_key(|e| {
+        AGY_EFFORT_ORDER
+            .iter()
+            .position(|&x| x == e.as_str())
+            .unwrap_or(AGY_EFFORT_ORDER.len())
+    });
+    efforts.dedup();
+}
+
+/// Combines `configOptions` (authoritative base models + default thought level) with
+/// `models.availableModels` (exact per-model supported efforts) from `agy` `session/new`.
+pub(crate) fn parse_agy_session_models(res: &Value) -> Vec<ModelInfo> {
+    let mut variant_efforts: HashMap<String, Vec<String>> = HashMap::new();
+    let mut raw_variants: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = res
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+    {
+        for m in arr {
+            let Some(id) = m.get("modelId").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+            raw_variants.push((id.to_string(), name.to_string()));
+            if let Some((base, eff)) = split_agy_effort_suffix(id) {
+                variant_efforts
+                    .entry(base.to_string())
+                    .or_default()
+                    .push(eff.to_string());
+            }
+        }
+    }
+    for effs in variant_efforts.values_mut() {
+        order_efforts(effs);
+    }
+
+    if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+        let mut models = parse_acp_config_options_models(opts);
+        if !models.is_empty() {
+            if !raw_variants.is_empty() {
+                for m in &mut models {
+                    if let Some(effs) = variant_efforts.get(&m.id) {
+                        m.efforts = effs.clone();
+                        if let Some(ref def) = m.default_effort
+                            && !effs.contains(def)
+                        {
+                            m.default_effort = effs.first().cloned();
+                        }
+                    } else if raw_variants.iter().any(|(vid, _)| vid == &m.id) {
+                        // Standalone model with no effort variants (e.g. Orchestrator or GPT-OSS 120B)
+                        m.efforts.clear();
+                        m.default_effort = None;
+                    }
+                }
+            }
+            return models;
+        }
+    }
+
+    group_agy_model_variants(&raw_variants)
+}
+
+fn group_agy_model_variants(entries: &[(String, String)]) -> Vec<ModelInfo> {
+    let mut base_efforts: HashMap<String, Vec<String>> = HashMap::new();
+    let mut base_labels: HashMap<String, String> = HashMap::new();
+    for (id, label) in entries {
+        if let Some((base, eff)) = split_agy_effort_suffix(id) {
+            base_efforts
+                .entry(base.to_string())
+                .or_default()
+                .push(eff.to_string());
+            base_labels
+                .entry(base.to_string())
+                .or_insert_with(|| strip_effort_paren_label(label));
+        }
+    }
+    for effs in base_efforts.values_mut() {
+        order_efforts(effs);
+    }
+
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (id, label) in entries {
+        if let Some((base, _)) = split_agy_effort_suffix(id)
+            && let Some(effs) = base_efforts.get(base)
+            && effs.len() >= 2
+        {
+            if seen.insert(base.to_string()) {
+                let default_effort = if effs.iter().any(|e| e == "high") {
+                    Some("high".to_string())
+                } else {
+                    effs.first().cloned()
+                };
+                out.push(ModelInfo {
+                    id: base.to_string(),
+                    label: base_labels
+                        .get(base)
+                        .cloned()
+                        .unwrap_or_else(|| base.to_string()),
+                    efforts: effs.clone(),
+                    default_effort,
+                    fast: None,
+                    images: Some(true),
+                });
+            }
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            out.push(ModelInfo {
+                id: id.clone(),
+                label: label.clone(),
+                efforts: Vec::new(),
+                default_effort: None,
+                fast: None,
+                images: Some(true),
+            });
+        }
+    }
+    out
 }
 
 fn extract_acp_content_text(val: Option<&Value>) -> Option<String> {
@@ -1173,12 +1422,16 @@ impl HarnessAdapter for AgyAdapter {
                 .await?
         };
 
-        if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
-            let parsed = parse_acp_config_options_models(opts);
-            if !parsed.is_empty() {
-                *self.cached_models.lock().unwrap() = parsed;
-            }
+        let parsed_models = parse_agy_session_models(&res);
+        if !parsed_models.is_empty() {
+            *self.cached_models.lock().unwrap() = parsed_models;
         }
+
+        let (default_model, default_effort, default_mode) = res
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .map(|opts| extract_acp_config_defaults(opts))
+            .unwrap_or((None, None, None));
 
         let session_id = res
             .get("sessionId")
@@ -1187,11 +1440,23 @@ impl HarnessAdapter for AgyAdapter {
             .map(ToString::to_string)
             .ok_or_else(|| AdapterError::Protocol("agy session/new missing sessionId".into()))?;
 
-        let initial_config = SessionConfig {
-            model: spec.config.model.clone(),
-            effort: spec.config.effort.clone(),
+        let mut initial_config = SessionConfig {
+            model: spec.config.model.clone().or(default_model).or_else(|| {
+                res.get("models")
+                    .and_then(|m| m.get("currentModelId"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            }),
+            effort: spec.config.effort.clone().or(default_effort),
             mode: if requested_native {
-                "native".to_string()
+                default_mode
+                    .or_else(|| {
+                        res.get("modes")
+                            .and_then(|m| m.get("currentModeId"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "native".to_string())
             } else {
                 mode_id.to_string()
             },
@@ -1222,23 +1487,54 @@ impl HarnessAdapter for AgyAdapter {
         }
 
         if let Some(ref model) = spec.config.model {
-            let _ = daemon
+            let resp = match daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": session_id, "configId": "model", "value": model }),
                 )
-                .await;
+                .await
+            {
+                Ok(v) => Some(v),
+                Err(_) => daemon
+                    .rpc
+                    .request(
+                        "session/set_model",
+                        json!({ "sessionId": session_id, "modelId": model }),
+                    )
+                    .await
+                    .ok(),
+            };
+            if let Some(v) = resp
+                && let Some(opts) = v.get("configOptions").and_then(Value::as_array)
+            {
+                let (m, e, _) = extract_acp_config_defaults(opts);
+                if let Some(cm) = m {
+                    initial_config.model = Some(cm);
+                }
+                if spec.config.effort.is_none()
+                    && let Some(ce) = e
+                {
+                    initial_config.effort = Some(ce);
+                }
+            }
         }
-        if let Some(ref effort) = spec.config.effort {
-            let _ = daemon
+        if let Some(ref effort) = spec.config.effort
+            && let Ok(v) = daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": session_id, "configId": "thought_level", "value": effort }),
                 )
-                .await;
+                .await
+            && let Some(opts) = v.get("configOptions").and_then(Value::as_array)
+        {
+            let (_, e, _) = extract_acp_config_defaults(opts);
+            if let Some(ce) = e {
+                initial_config.effort = Some(ce);
+            }
         }
+        *route.current_config.lock().unwrap() = initial_config.clone();
 
         Ok(Box::new(AgySession {
             native_id: session_id,
@@ -1372,53 +1668,52 @@ impl HarnessAdapter for AgyAdapter {
 fn parse_agy_models_cli_output(stdout: &str) -> Vec<ModelInfo> {
     let trimmed = stdout.trim();
     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
-        return arr
+        let entries: Vec<(String, String)> = arr
             .iter()
             .filter_map(|v| {
                 let id = v
                     .as_str()
                     .or_else(|| v.get("id").and_then(Value::as_str))
+                    .or_else(|| v.get("modelId").and_then(Value::as_str))
                     .or_else(|| v.get("name").and_then(Value::as_str))?;
                 let label = v
                     .get("displayName")
                     .or_else(|| v.get("label"))
+                    .or_else(|| v.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or(id);
-                Some(ModelInfo {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                    efforts: Vec::new(),
-                    default_effort: None,
-                    fast: None,
-                    images: Some(true),
-                })
+                Some((id.to_string(), label.to_string()))
             })
             .collect();
+        return group_agy_model_variants(&entries);
     }
-    let mut out = Vec::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
     for line in trimmed.lines() {
         let l = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        let lower = l.to_ascii_lowercase();
         if l.is_empty()
-            || l.to_ascii_lowercase().starts_with("available")
-            || l.to_ascii_lowercase().starts_with("model")
+            || lower.starts_with("fetching")
+            || lower.starts_with("available")
+            || lower.starts_with("model")
+            || lower.starts_with("loading")
         {
             continue;
         }
-        if let Some(id) = l.split_whitespace().next()
-            && !id.is_empty()
-            && !out.iter().any(|m: &ModelInfo| m.id == id)
-        {
-            out.push(ModelInfo {
-                id: id.to_string(),
-                label: l.to_string(),
-                efforts: Vec::new(),
-                default_effort: None,
-                fast: None,
-                images: Some(true),
-            });
+        let (id, label) = if let Some((left, right)) = l.split_once('\t') {
+            let id = left.trim();
+            let lbl = right.trim();
+            (id, if lbl.is_empty() { id } else { lbl })
+        } else {
+            let mut parts = l.split_whitespace();
+            let Some(id) = parts.next() else { continue };
+            let rest = l[id.len()..].trim();
+            (id, if rest.is_empty() { id } else { rest })
+        };
+        if !id.is_empty() && !entries.iter().any(|(existing, _)| existing == id) {
+            entries.push((id.to_string(), label.to_string()));
         }
     }
-    out
+    group_agy_model_variants(&entries)
 }
 
 struct AgySession {
@@ -1510,11 +1805,16 @@ impl LiveSession for AgySession {
                 .await;
             route.flush_streams();
             let status = match res {
-                Ok(v) => match v.get("stopReason").and_then(Value::as_str) {
-                    Some("cancelled") => TurnStatus::Interrupted,
-                    Some("error") => TurnStatus::Failed,
-                    _ => TurnStatus::Completed,
-                },
+                Ok(v) => {
+                    if let Some(usage) = parse_acp_prompt_usage(&v) {
+                        let _ = route.sink.send(AdapterEvent::UsageUpdated { usage });
+                    }
+                    match v.get("stopReason").and_then(Value::as_str) {
+                        Some("cancelled") => TurnStatus::Interrupted,
+                        Some("error") => TurnStatus::Failed,
+                        _ => TurnStatus::Completed,
+                    }
+                }
                 Err(_) => TurnStatus::Failed,
             };
             let _ = route.sink.send(AdapterEvent::TurnCompleted {
@@ -1599,27 +1899,57 @@ impl LiveSession for AgySession {
             self.config.mode = mode_id.to_string();
             self.config.norm = norm;
         }
+        let requested_effort = patch.effort.clone();
         if let Some(model) = patch.model {
-            let _ = self
+            let resp = match self
                 .daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": self.native_id, "configId": "model", "value": model }),
                 )
-                .await;
+                .await
+            {
+                Ok(v) => v,
+                Err(first_err) => self
+                    .daemon
+                    .rpc
+                    .request(
+                        "session/set_model",
+                        json!({ "sessionId": self.native_id, "modelId": model }),
+                    )
+                    .await
+                    .map_err(|_| first_err)?,
+            };
             self.config.model = Some(model);
+            if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
+                let (cm, ce, _) = extract_acp_config_defaults(opts);
+                if let Some(m) = cm {
+                    self.config.model = Some(m);
+                }
+                if requested_effort.is_none()
+                    && let Some(e) = ce
+                {
+                    self.config.effort = Some(e);
+                }
+            }
         }
-        if let Some(effort) = patch.effort {
-            let _ = self
+        if let Some(effort) = requested_effort {
+            let resp = self
                 .daemon
                 .rpc
                 .request(
                     "session/set_config_option",
                     json!({ "sessionId": self.native_id, "configId": "thought_level", "value": effort }),
                 )
-                .await;
+                .await?;
             self.config.effort = Some(effort);
+            if let Some(opts) = resp.get("configOptions").and_then(Value::as_array) {
+                let (_, ce, _) = extract_acp_config_defaults(opts);
+                if let Some(e) = ce {
+                    self.config.effort = Some(e);
+                }
+            }
         }
         *self.route.current_config.lock().unwrap() = self.config.clone();
         let _ = self.route.sink.send(AdapterEvent::ConfigChanged {

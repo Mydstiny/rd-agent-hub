@@ -1063,13 +1063,7 @@ async fn m2_handoff_quota_spectate_host_controls_and_diagnostics() {
     )));
 
     // 2. Quota & 7-day daily usage ledger
-    let today = time::OffsetDateTime::now_utc();
-    let day_str = format!(
-        "{:04}-{:02}-{:02}",
-        today.year(),
-        today.month() as u8,
-        today.day()
-    );
+    let day_str = hub_core::quota::local_day_string();
     rt.db
         .add_daily_usage(HarnessId::Pi, &day_str, 12_500, 0.42)
         .unwrap();

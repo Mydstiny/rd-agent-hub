@@ -255,6 +255,46 @@ pub fn is_file_recently_modified(path: &Path, within: Duration) -> bool {
         .is_ok_and(|age| age <= within)
 }
 
+/// Tracks sessions recently released/closed by Hub so Hub's own writes right before
+/// `session.release` are not falsely flagged as external desktop activity within `EXTERNAL_ACTIVITY_WINDOW`.
+#[derive(Default)]
+pub struct RecentlyClosedTracker {
+    closed_at: Mutex<HashMap<String, SystemTime>>,
+}
+
+impl RecentlyClosedTracker {
+    pub fn record(&self, native_id: &str) {
+        let mut g = self.closed_at.lock().unwrap();
+        let now = SystemTime::now();
+        g.retain(|_, t| {
+            now.duration_since(*t).unwrap_or_default()
+                <= EXTERNAL_ACTIVITY_WINDOW + Duration::from_secs(5)
+        });
+        g.insert(native_id.to_string(), now);
+    }
+
+    pub fn is_externally_modified(&self, native_id: &str, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let Ok(mtime) = meta.modified() else {
+            return false;
+        };
+        let Ok(age) = SystemTime::now().duration_since(mtime) else {
+            return false;
+        };
+        if age > EXTERNAL_ACTIVITY_WINDOW {
+            return false;
+        }
+        if let Some(&closed) = self.closed_at.lock().unwrap().get(native_id)
+            && mtime <= closed + Duration::from_secs(1)
+        {
+            return false;
+        }
+        true
+    }
+}
+
 pub fn file_mtime_ms(path: &Path) -> i64 {
     std::fs::metadata(path)
         .ok()

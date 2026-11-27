@@ -1,11 +1,11 @@
 use crate::classify::classify_tool;
 use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, ProcessSpawner, ProcessTerminator, RPC_REQUEST_TIMEOUT,
-    RealProcessSpawner, SPECTATE_FALLBACK_POLL, SpawnRequest, classify_harness_error,
-    encode_dash_cwd_dir, file_mtime_ms, file_signature_changed, global_downgrade_cache,
-    is_file_recently_modified, locate_binary, make_id, now_ms, probe_binary_version,
-    read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id, watch_path_changes,
-    write_ndjson_line,
+    RealProcessSpawner, RecentlyClosedTracker, SPECTATE_FALLBACK_POLL, SpawnRequest,
+    VERSION_PROBE_TIMEOUT, classify_harness_error, encode_dash_cwd_dir, file_mtime_ms,
+    file_signature_changed, global_downgrade_cache, is_file_recently_modified, locate_binary,
+    make_id, now_ms, probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head,
+    run_cli_oneshot, stable_id, watch_path_changes, write_ndjson_line,
 };
 use crate::line_reader::LineReader;
 use crate::{
@@ -19,19 +19,21 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgQueueItem, BgState, Capabilities,
-    ChangeOp, ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvState, HarnessId,
-    HarnessState, ImageCap, Item, ItemPayload, ItemStatus, ModelInfo, NativeQueueCap, NormMode,
-    NoticeCode, NoticeLevel, QuestionOption, QuestionPrompt, QuestionState, Quota, QuotaState,
-    ReadCap, RewindCap, SessionConfig, SessionUsage, StreamingCap, ToolOutput, TurnStatus,
-    UsageCap, UserVia,
+    ChangeOp, ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvState,
+    HarnessErrorCode, HarnessId, HarnessState, ImageCap, Item, ItemPayload, ItemStatus, ModelInfo,
+    NativeQueueCap, NormMode, NoticeCode, NoticeLevel, QuestionOption, QuestionPrompt,
+    QuestionState, Quota, QuotaState, ReadCap, RewindCap, SessionConfig, SessionUsage,
+    StreamingCap, ToolOutput, TurnStatus, UsageCap, UserVia,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWrite;
+use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 pub fn pi_capabilities() -> Capabilities {
@@ -96,8 +98,10 @@ pub struct PiAdapter {
     sessions_dir_override: Option<PathBuf>,
     last_env: Mutex<LoginEnv>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
     model_providers: Arc<Mutex<HashMap<String, String>>>,
+    model_context_windows: Arc<Mutex<HashMap<String, u64>>>,
     cached_env: Arc<Mutex<EnvState>>,
 }
 
@@ -114,8 +118,10 @@ impl PiAdapter {
             sessions_dir_override: None,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
             cached_models: Arc::new(Mutex::new(Vec::new())),
             model_providers: Arc::new(Mutex::new(HashMap::new())),
+            model_context_windows: Arc::new(Mutex::new(HashMap::new())),
             cached_env: Arc::new(Mutex::new(EnvState::default())),
         }
     }
@@ -132,8 +138,10 @@ impl PiAdapter {
             sessions_dir_override,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
             cached_models: Arc::new(Mutex::new(Vec::new())),
             model_providers: Arc::new(Mutex::new(HashMap::new())),
+            model_context_windows: Arc::new(Mutex::new(HashMap::new())),
             cached_env: Arc::new(Mutex::new(EnvState::default())),
         }
     }
@@ -203,6 +211,136 @@ fn collect_pi_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum PiCliModelsResult {
+    NotLoggedIn,
+    Models {
+        models: Vec<ModelInfo>,
+        providers: HashMap<String, String>,
+        context_windows: HashMap<String, u64>,
+    },
+    Unknown,
+}
+
+fn parse_pi_token_size(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_uppercase();
+    if let Some(num) = s.strip_suffix('M') {
+        let f: f64 = num.parse().ok()?;
+        return Some((f * 1_000_000.0).round() as u64);
+    }
+    if let Some(num) = s.strip_suffix('K') {
+        let f: f64 = num.parse().ok()?;
+        return Some((f * 1_000.0).round() as u64);
+    }
+    s.replace(',', "").parse::<u64>().ok()
+}
+
+pub(crate) fn parse_pi_list_models_output(output: &str) -> PiCliModelsResult {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("no models available") || lower.contains("use /login") {
+        return PiCliModelsResult::NotLoggedIn;
+    }
+
+    let mut models = Vec::new();
+    let mut providers = HashMap::new();
+    let mut context_windows = HashMap::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('─') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("provider") && cols[1].eq_ignore_ascii_case("model") {
+            continue;
+        }
+        let provider = cols[0];
+        let model_id = cols[1];
+        if provider.contains(':') || model_id.starts_with('[') {
+            continue;
+        }
+        let full_id = if model_id.contains('/') {
+            model_id.to_string()
+        } else {
+            providers.insert(model_id.to_string(), provider.to_string());
+            format!("{provider}/{model_id}")
+        };
+        let ctx_win = cols.get(2).and_then(|c| parse_pi_token_size(c));
+        if let Some(cw) = ctx_win
+            && cw > 0
+        {
+            context_windows.insert(full_id.clone(), cw);
+            context_windows.insert(model_id.to_string(), cw);
+        }
+        let thinking = cols
+            .get(4)
+            .is_some_and(|c| c.eq_ignore_ascii_case("yes") || c.eq_ignore_ascii_case("true"));
+        let images = cols
+            .get(5)
+            .map(|c| c.eq_ignore_ascii_case("yes") || c.eq_ignore_ascii_case("true"));
+        models.push(ModelInfo {
+            id: full_id.clone(),
+            label: format!("{model_id} ({provider})"),
+            efforts: if thinking {
+                vec![
+                    "off".into(),
+                    "minimal".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ]
+            } else {
+                Vec::new()
+            },
+            default_effort: if thinking {
+                Some("medium".into())
+            } else {
+                None
+            },
+            fast: None,
+            images,
+        });
+    }
+
+    if models.is_empty() {
+        PiCliModelsResult::Unknown
+    } else {
+        PiCliModelsResult::Models {
+            models,
+            providers,
+            context_windows,
+        }
+    }
+}
+
+async fn run_pi_list_models(exe: &Path, env: &LoginEnv) -> PiCliModelsResult {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--list-models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+    let Ok(Ok(out)) = tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output()).await else {
+        return PiCliModelsResult::Unknown;
+    };
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    parse_pi_list_models_output(&combined)
+}
+
 #[async_trait]
 impl HarnessAdapter for PiAdapter {
     fn id(&self) -> HarnessId {
@@ -245,14 +383,36 @@ impl HarnessAdapter for PiAdapter {
             global_downgrade_cache().clear_for_version_change(HarnessId::Pi, v);
             global_downgrade_cache().apply_to_capabilities(HarnessId::Pi, v, &mut caps);
         }
+
+        let (state, error) = match run_pi_list_models(&exe, env).await {
+            PiCliModelsResult::NotLoggedIn => (
+                HarnessState::Error,
+                Some(HarnessErrorCode::HarnessNotLoggedIn),
+            ),
+            PiCliModelsResult::Models {
+                models,
+                providers,
+                context_windows,
+            } => {
+                *self.cached_models.lock().unwrap() = models;
+                self.model_providers.lock().unwrap().extend(providers);
+                self.model_context_windows
+                    .lock()
+                    .unwrap()
+                    .extend(context_windows);
+                (HarnessState::Ready, None)
+            }
+            PiCliModelsResult::Unknown => (HarnessState::Ready, None),
+        };
+
         ProbeResult {
             id: HarnessId::Pi,
             installed: true,
             executable: Some(exe),
             version,
             untested: false,
-            state: HarnessState::Ready,
-            error: None,
+            state,
+            error,
             caps,
             models: self.cached_models.lock().unwrap().clone(),
         }
@@ -329,7 +489,7 @@ impl HarnessAdapter for PiAdapter {
         if let Some(ref sid) = spec.native_id
             && !spec.fork
             && let Some(path) = self.find_session_file(sid)
-            && is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
+            && self.recently_closed.is_externally_modified(sid, &path)
             && !self.active_sessions.lock().unwrap().contains(sid)
         {
             return Err(AdapterError::SessionBusyElsewhere);
@@ -427,6 +587,8 @@ impl HarnessAdapter for PiAdapter {
             });
         }
 
+        let current_model_id: Arc<Mutex<Option<String>>> =
+            Arc::new(Mutex::new(spec.config.model.clone()));
         let last_user_item_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let reader_ctx = PiReaderCtx {
             sink: sink.clone(),
@@ -443,6 +605,8 @@ impl HarnessAdapter for PiAdapter {
             latest_user_entry_id: Arc::clone(&latest_user_entry_id),
             cached_models: Arc::clone(&self.cached_models),
             model_providers: Arc::clone(&self.model_providers),
+            model_context_windows: Arc::clone(&self.model_context_windows),
+            current_model_id: Arc::clone(&current_model_id),
             cached_env: Arc::clone(&self.cached_env),
             stderr_buf,
         };
@@ -463,12 +627,14 @@ impl HarnessAdapter for PiAdapter {
             pending_approvals,
             pending_questions,
             active_sessions: Arc::clone(&self.active_sessions),
+            recently_closed: Arc::clone(&self.recently_closed),
             native_queue,
             entry_ids,
             known_entry_ids,
             latest_user_entry_id,
             model_providers: Arc::clone(&self.model_providers),
             current_provider,
+            current_model_id,
             config: SessionConfig {
                 model: spec.config.model,
                 effort: spec.config.effort,
@@ -498,7 +664,12 @@ impl HarnessAdapter for PiAdapter {
                 {
                     *session.current_provider.lock().unwrap() = Some(p.to_string());
                 }
-                if let Some(m) = m_obj.get("id").or(Some(m_obj)).and_then(Value::as_str) {
+                if let Some(m) = m_obj
+                    .get("id")
+                    .or(Some(m_obj))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+                {
                     if let Some((prov, bare)) = m.split_once('/') {
                         *session.current_provider.lock().unwrap() = Some(prov.to_string());
                         session
@@ -514,6 +685,7 @@ impl HarnessAdapter for PiAdapter {
                             .insert(m.to_string(), prov.to_string());
                     }
                     session.config.model = Some(m.to_string());
+                    *session.current_model_id.lock().unwrap() = Some(m.to_string());
                 }
             }
             if let Some(t) = state.get("thinkingLevel").and_then(Value::as_str) {
@@ -540,19 +712,29 @@ impl HarnessAdapter for PiAdapter {
 
     async fn external_activity(&self) -> AdapterResult<Vec<ExternalActivity>> {
         let active_set = self.active_sessions.lock().unwrap().clone();
-        let mut out = Vec::new();
-        for path in self.discover_session_files(None) {
-            if is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
-                && let Some(meta) = parse_pi_session_meta(&path)
-                && !active_set.contains(&meta.native_id)
-            {
-                out.push(ExternalActivity {
-                    native_id: meta.native_id,
-                    pid: None,
-                    busy: true,
-                });
+        let paths = self.discover_session_files(None);
+        let recently_closed = Arc::clone(&self.recently_closed);
+        let out = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for path in paths {
+                if !is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW) {
+                    continue;
+                }
+                if let Some(meta) = parse_pi_session_meta(&path)
+                    && !active_set.contains(&meta.native_id)
+                    && recently_closed.is_externally_modified(&meta.native_id, &path)
+                {
+                    out.push(ExternalActivity {
+                        native_id: meta.native_id,
+                        pid: None,
+                        busy: true,
+                    });
+                }
             }
-        }
+            out
+        })
+        .await
+        .unwrap_or_default();
         Ok(out)
     }
 
@@ -591,7 +773,33 @@ impl HarnessAdapter for PiAdapter {
     }
 
     async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
-        Ok(self.cached_models.lock().unwrap().clone())
+        let cached = self.cached_models.lock().unwrap().clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+        if self.fake_exe.is_none() {
+            let env = self.last_env.lock().unwrap().clone();
+            if let Some(exe) = self.resolve_exe(&env) {
+                match run_pi_list_models(&exe, &env).await {
+                    PiCliModelsResult::NotLoggedIn => return Err(AdapterError::NotLoggedIn),
+                    PiCliModelsResult::Models {
+                        models,
+                        providers,
+                        context_windows,
+                    } => {
+                        *self.cached_models.lock().unwrap() = models.clone();
+                        self.model_providers.lock().unwrap().extend(providers);
+                        self.model_context_windows
+                            .lock()
+                            .unwrap()
+                            .extend(context_windows);
+                        return Ok(models);
+                    }
+                    PiCliModelsResult::Unknown => {}
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
@@ -691,12 +899,14 @@ struct PiSession {
     pending_approvals: Arc<Mutex<HashMap<String, PendingPiUi>>>,
     pending_questions: Arc<Mutex<HashMap<String, PendingPiUi>>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     native_queue: Arc<Mutex<Vec<QueuedMessage>>>,
     entry_ids: Arc<Mutex<HashMap<String, String>>>,
     known_entry_ids: Arc<Mutex<HashSet<String>>>,
     latest_user_entry_id: Arc<Mutex<Option<String>>>,
     model_providers: Arc<Mutex<HashMap<String, String>>>,
     current_provider: Arc<Mutex<Option<String>>>,
+    current_model_id: Arc<Mutex<Option<String>>>,
     config: SessionConfig,
 }
 
@@ -1048,7 +1258,9 @@ impl LiveSession for PiSession {
             )
             .await?;
             *self.current_provider.lock().unwrap() = Some(provider.clone());
-            self.config.model = Some(format!("{provider}/{model_id}"));
+            let full = format!("{provider}/{model_id}");
+            *self.current_model_id.lock().unwrap() = Some(full.clone());
+            self.config.model = Some(full);
         }
         if let Some(effort) = patch.effort {
             self.call_cmd("set_thinking_level", json!({ "level": effort }))
@@ -1137,6 +1349,7 @@ impl LiveSession for PiSession {
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.recently_closed.record(&self.native_id);
         self.active_sessions.lock().unwrap().remove(&self.native_id);
         if let Some(mut term) = self.terminator.lock().await.take() {
             term.terminate().await;
@@ -1160,6 +1373,8 @@ struct PiReaderCtx {
     latest_user_entry_id: Arc<Mutex<Option<String>>>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
     model_providers: Arc<Mutex<HashMap<String, String>>>,
+    model_context_windows: Arc<Mutex<HashMap<String, u64>>>,
+    current_model_id: Arc<Mutex<Option<String>>>,
     cached_env: Arc<Mutex<EnvState>>,
     stderr_buf: Arc<Mutex<String>>,
 }
@@ -1253,6 +1468,16 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                                 .to_string();
                             let reasoning =
                                 m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
+                            if let Some(cw) = m
+                                .get("contextWindow")
+                                .or_else(|| m.get("context_window"))
+                                .and_then(Value::as_u64)
+                                .filter(|&w| w > 0)
+                            {
+                                let mut cw_map = ctx.model_context_windows.lock().unwrap();
+                                cw_map.insert(full_id.clone(), cw);
+                                cw_map.insert(id.to_string(), cw);
+                            }
                             let images = m
                                 .get("input")
                                 .and_then(Value::as_array)
@@ -1263,6 +1488,7 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                                 efforts: if reasoning {
                                     vec![
                                         "off".into(),
+                                        "minimal".into(),
                                         "low".into(),
                                         "medium".into(),
                                         "high".into(),
@@ -1544,16 +1770,38 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                         .and_then(Value::as_u64)
                         .unwrap_or_else(|| {
                             usage.get("input").and_then(Value::as_u64).unwrap_or(0)
+                                + usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
+                                + usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0)
                                 + usage.get("output").and_then(Value::as_u64).unwrap_or(0)
                         });
                     let cost = usage
                         .get("cost")
                         .and_then(|c| c.get("total"))
                         .and_then(Value::as_f64);
+                    let active_model = msg
+                        .get("message")
+                        .and_then(|m| m.get("model"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| ctx.current_model_id.lock().unwrap().clone());
+                    let context_window = usage
+                        .get("contextWindow")
+                        .and_then(Value::as_u64)
+                        .filter(|&w| w > 0)
+                        .or_else(|| {
+                            active_model.as_deref().and_then(|mid| {
+                                let cw_map = ctx.model_context_windows.lock().unwrap();
+                                cw_map.get(mid).copied().or_else(|| {
+                                    mid.split_once('/')
+                                        .and_then(|(_, bare)| cw_map.get(bare).copied())
+                                })
+                            })
+                        })
+                        .unwrap_or(200_000);
                     let _ = ctx.sink.send(AdapterEvent::UsageUpdated {
                         usage: SessionUsage {
                             context_used: total,
-                            context_window: 200_000,
+                            context_window,
                             cost_usd: cost,
                             tokens: Some(total),
                         },

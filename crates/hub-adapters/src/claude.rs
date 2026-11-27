@@ -1,11 +1,11 @@
 use crate::classify::classify_tool;
 use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, IncrementalJsonlCursor, ProcessSpawner, ProcessTerminator,
-    RPC_REQUEST_TIMEOUT, RealProcessSpawner, SPECTATE_FALLBACK_POLL, SpawnRequest,
-    VERSION_PROBE_TIMEOUT, classify_harness_error, encode_claude_project_slug, file_mtime_ms,
-    global_downgrade_cache, is_file_recently_modified, locate_binary, make_id, now_ms,
-    probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
-    watch_path_changes, write_ndjson_line,
+    RPC_REQUEST_TIMEOUT, RealProcessSpawner, RecentlyClosedTracker, SPECTATE_FALLBACK_POLL,
+    SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error, encode_claude_project_slug,
+    file_mtime_ms, global_downgrade_cache, is_file_recently_modified, locate_binary, make_id,
+    now_ms, probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot,
+    stable_id, watch_path_changes, write_ndjson_line,
 };
 use crate::line_reader::LineReader;
 use crate::{
@@ -217,7 +217,14 @@ fn parse_claude_models_array(arr: &[Value]) -> Vec<ModelInfo> {
             let default_effort = m
                 .get("defaultEffortLevel")
                 .and_then(Value::as_str)
-                .map(ToString::to_string);
+                .map(ToString::to_string)
+                .or_else(|| {
+                    if efforts.iter().any(|e| e == "high") {
+                        Some("high".to_string())
+                    } else {
+                        efforts.first().cloned()
+                    }
+                });
             let fast = m.get("supportsFastMode").and_then(Value::as_bool);
             Some(ModelInfo {
                 id: id.to_string(),
@@ -249,6 +256,7 @@ pub struct ClaudeAdapter {
     config_dir_override: Option<PathBuf>,
     last_env: Mutex<LoginEnv>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     last_quota: Arc<Mutex<Option<Quota>>>,
     last_env_snapshot: Arc<Mutex<EnvState>>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
@@ -270,6 +278,7 @@ impl ClaudeAdapter {
             config_dir_override: None,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
             last_quota: Arc::new(Mutex::new(None)),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
@@ -288,6 +297,7 @@ impl ClaudeAdapter {
             config_dir_override,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
             last_quota: Arc::new(Mutex::new(None)),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
@@ -486,7 +496,7 @@ impl HarnessAdapter for ClaudeAdapter {
         if let Some(ref sid) = spec.native_id
             && !spec.fork
             && let Some(path) = self.find_session_file(sid)
-            && is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
+            && self.recently_closed.is_externally_modified(sid, &path)
             && !self.active_sessions.lock().unwrap().contains(sid)
         {
             return Err(AdapterError::SessionBusyElsewhere);
@@ -619,6 +629,7 @@ impl HarnessAdapter for ClaudeAdapter {
             pending_approvals,
             pending_questions,
             active_sessions: Arc::clone(&self.active_sessions),
+            recently_closed: Arc::clone(&self.recently_closed),
             native_queue: Vec::new(),
             config: SessionConfig {
                 model: spec.config.model,
@@ -630,14 +641,38 @@ impl HarnessAdapter for ClaudeAdapter {
         };
 
         // Send initialize control request and harvest discovered models if present
-        if let Ok(init_resp) = session
+        let init_ok = match session
             .send_control_request(json!({ "subtype": "initialize" }))
             .await
-            && let Some(models_arr) = init_resp.get("models").and_then(Value::as_array)
         {
-            let parsed = parse_claude_models_array(models_arr);
-            if !parsed.is_empty() {
-                *self.cached_models.lock().unwrap() = parsed;
+            Ok(init_resp) => {
+                if let Some(models_arr) = init_resp.get("models").and_then(Value::as_array) {
+                    let parsed = parse_claude_models_array(models_arr);
+                    if !parsed.is_empty() {
+                        *self.cached_models.lock().unwrap() = parsed;
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        // Apply requested initial effort / fast settings if provided (skip if initialize failed/timed out)
+        if init_ok {
+            let mut init_flags = serde_json::Map::new();
+            if let Some(ref effort) = session.config.effort {
+                init_flags.insert("effortLevel".to_string(), Value::String(effort.clone()));
+            }
+            if let Some(fast) = session.config.fast {
+                init_flags.insert("fastMode".to_string(), Value::Bool(fast));
+            }
+            if !init_flags.is_empty() {
+                let _ = session
+                    .send_control_request(json!({
+                        "subtype": "apply_flag_settings",
+                        "settings": Value::Object(init_flags),
+                    }))
+                    .await;
             }
         }
 
@@ -677,20 +712,33 @@ impl HarnessAdapter for ClaudeAdapter {
             }
         }
 
-        // 2. Merge recently modified local JSONL sessions
-        for path in self.discover_session_files(None) {
-            if is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
-                && let Some(meta) = parse_claude_session_meta(&path)
-                && !active_set.contains(&meta.native_id)
-            {
-                by_id
-                    .entry(meta.native_id.clone())
-                    .or_insert(ExternalActivity {
+        // 2. Merge recently modified local JSONL sessions (mtime pre-filter before parsing)
+        let paths = self.discover_session_files(None);
+        let active_clone = active_set.clone();
+        let recently_closed = Arc::clone(&self.recently_closed);
+        let recent_ext = tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            for path in paths {
+                if !is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW) {
+                    continue;
+                }
+                if let Some(meta) = parse_claude_session_meta(&path)
+                    && !active_clone.contains(&meta.native_id)
+                    && recently_closed.is_externally_modified(&meta.native_id, &path)
+                {
+                    found.push(ExternalActivity {
                         native_id: meta.native_id,
                         pid: None,
                         busy: true,
                     });
+                }
             }
+            found
+        })
+        .await
+        .unwrap_or_default();
+        for act in recent_ext {
+            by_id.entry(act.native_id.clone()).or_insert(act);
         }
         Ok(by_id.into_values().collect())
     }
@@ -738,10 +786,21 @@ impl HarnessAdapter for ClaudeAdapter {
         Ok(SpectateHandle::new(tx))
     }
 
-    async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
+    async fn models(&self, cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
         let cached = self.cached_models.lock().unwrap().clone();
         if !cached.is_empty() {
             return Ok(cached);
+        }
+        // Zero-quota initialize probe on real Claude CLI to harvest live installed models + effort levels
+        if self.fake_exe.is_none() {
+            let env = self.last_env.lock().unwrap().clone();
+            if let Some(exe) = self.resolve_exe(&env)
+                && let Some(probed) = probe_claude_models_via_init(&exe, cwd, &env).await
+                && !probed.is_empty()
+            {
+                *self.cached_models.lock().unwrap() = probed.clone();
+                return Ok(probed);
+            }
         }
         Ok(default_claude_models())
     }
@@ -864,6 +923,7 @@ struct ClaudeSession {
     pending_approvals: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     pending_questions: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     native_queue: Vec<QueuedMessage>,
     config: SessionConfig,
 }
@@ -1159,12 +1219,11 @@ impl LiveSession for ClaudeSession {
     async fn set_config(&mut self, patch: ConfigPatch) -> AdapterResult<AppliedConfig> {
         if let Some(mode) = patch.mode {
             let (mode_id, norm) = map_claude_mode(&mode);
-            let _ = self
-                .send_control_request(json!({
-                    "subtype": "set_permission_mode",
-                    "mode": mode_id,
-                }))
-                .await;
+            self.send_control_request(json!({
+                "subtype": "set_permission_mode",
+                "mode": mode_id,
+            }))
+            .await?;
             self.config.mode = mode_id.to_string();
             self.config.norm = norm;
             *self.session_norm.lock().unwrap() = norm;
@@ -1175,25 +1234,28 @@ impl LiveSession for ClaudeSession {
                     "subtype": "set_model",
                     "model": model,
                 }))
-                .await;
+                .await?;
             self.config.model = Some(model);
         }
         let mut flag_settings = serde_json::Map::new();
-        if let Some(effort) = patch.effort {
+        if let Some(ref effort) = patch.effort {
             flag_settings.insert("effortLevel".to_string(), Value::String(effort.clone()));
-            self.config.effort = Some(effort);
         }
         if let Some(fast) = patch.fast {
             flag_settings.insert("fastMode".to_string(), Value::Bool(fast));
-            self.config.fast = Some(fast);
         }
         if !flag_settings.is_empty() {
-            let _ = self
-                .send_control_request(json!({
-                    "subtype": "apply_flag_settings",
-                    "settings": Value::Object(flag_settings),
-                }))
-                .await;
+            self.send_control_request(json!({
+                "subtype": "apply_flag_settings",
+                "settings": Value::Object(flag_settings),
+            }))
+            .await?;
+            if let Some(effort) = patch.effort {
+                self.config.effort = Some(effort);
+            }
+            if let Some(fast) = patch.fast {
+                self.config.fast = Some(fast);
+            }
         }
         let _ = self.sink.send(AdapterEvent::ConfigChanged {
             config: self.config.clone(),
@@ -1264,6 +1326,7 @@ impl LiveSession for ClaudeSession {
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.recently_closed.record(&self.native_id);
         self.active_sessions.lock().unwrap().remove(&self.native_id);
         if let Some(mut term) = self.terminator.lock().await.take() {
             term.terminate().await;
@@ -1294,6 +1357,122 @@ struct StreamingBlockState {
     seq: u64,
 }
 
+async fn probe_claude_models_via_init(
+    exe: &Path,
+    cwd: &Path,
+    env: &LoginEnv,
+) -> Option<Vec<ModelInfo>> {
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
+        "--no-session-persistence",
+    ])
+    .current_dir(cwd)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let req_id = make_id("ctl_probe");
+    let frame = json!({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": { "subtype": "initialize" },
+    });
+    if write_ndjson_line(&mut stdin, &frame).await.is_err() {
+        let _ = child.kill().await;
+        return None;
+    }
+
+    let mut reader = LineReader::new(stdout);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if msg.get("type").and_then(Value::as_str) == Some("control_response")
+                && let Some(resp) = msg.get("response")
+                && resp.get("request_id").and_then(Value::as_str) == Some(req_id.as_str())
+            {
+                let models = resp
+                    .get("response")
+                    .and_then(|r| r.get("models"))
+                    .and_then(Value::as_array)
+                    .map(|arr| parse_claude_models_array(arr))
+                    .unwrap_or_default();
+                return Some(models);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let _ = child.kill().await;
+    result
+}
+
+pub(crate) fn parse_claude_usage_tokens(usage: &Value) -> u64 {
+    let input_t = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_create = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_t = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    input_t + cache_create + cache_read + output_t
+}
+
+pub(crate) fn extract_claude_context_window(msg: &Value) -> u64 {
+    if let Some(mu) = msg.get("modelUsage").and_then(Value::as_object) {
+        let mut best: u64 = 0;
+        for entry in mu.values() {
+            if let Some(cw) = entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(Value::as_u64)
+                && cw > best
+            {
+                best = cw;
+            }
+        }
+        if best > 0 {
+            return best;
+        }
+    }
+    200_000
+}
+
 async fn run_claude_reader(
     stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
     ctx: ClaudeReaderCtx,
@@ -1301,6 +1480,7 @@ async fn run_claude_reader(
     let mut reader = LineReader::new(stdout);
     let mut blocks: HashMap<u64, StreamingBlockState> = HashMap::new();
     let mut tools_by_use_id: HashMap<String, Item> = HashMap::new();
+    let mut last_call_context_used: Option<u64> = None;
 
     while let Ok(Some(line)) = reader.next_line().await {
         let trimmed = line.trim();
@@ -1625,6 +1805,12 @@ async fn run_claude_reader(
                 }
             }
             "assistant" => {
+                if let Some(u) = msg.get("message").and_then(|m| m.get("usage")) {
+                    let call_ctx = parse_claude_usage_tokens(u);
+                    if call_ctx > 0 {
+                        last_call_context_used = Some(call_ctx);
+                    }
+                }
                 if let Some(content) = msg
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -1775,28 +1961,23 @@ async fn run_claude_reader(
             }
             "result" => {
                 if let Some(usage) = msg.get("usage") {
-                    let input_t = usage
-                        .get("input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_read = usage
-                        .get("cache_read_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let output_t = usage
-                        .get("output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let total = input_t + cache_read + output_t;
+                    let total = parse_claude_usage_tokens(usage);
+                    let context_used = last_call_context_used
+                        .take()
+                        .filter(|&v| v > 0)
+                        .unwrap_or(total);
+                    let context_window = extract_claude_context_window(&msg);
                     let cost = msg.get("total_cost_usd").and_then(Value::as_f64);
                     let _ = ctx.sink.send(AdapterEvent::UsageUpdated {
                         usage: SessionUsage {
-                            context_used: total,
-                            context_window: 200_000,
+                            context_used,
+                            context_window,
                             cost_usd: cost,
                             tokens: Some(total),
                         },
                     });
+                } else {
+                    last_call_context_used = None;
                 }
 
                 let is_error = msg

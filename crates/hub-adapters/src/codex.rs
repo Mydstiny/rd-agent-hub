@@ -1,11 +1,11 @@
 use crate::classify::classify_tool;
 use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient,
-    ProcessSpawner, RealProcessSpawner, SPECTATE_FALLBACK_POLL, SpawnRequest,
-    classify_harness_error, file_mtime_ms, file_signature_changed, global_downgrade_cache,
-    is_file_recently_modified, is_method_unsupported_error, locate_binary, make_id, now_ms,
-    probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
-    watch_path_changes,
+    ProcessSpawner, RealProcessSpawner, RecentlyClosedTracker, SPECTATE_FALLBACK_POLL,
+    SpawnRequest, classify_harness_error, file_mtime_ms, file_signature_changed,
+    global_downgrade_cache, is_file_recently_modified, is_method_unsupported_error, locate_binary,
+    make_id, now_ms, probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head,
+    run_cli_oneshot, stable_id, watch_path_changes,
 };
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
@@ -278,6 +278,8 @@ pub struct CodexAdapter {
     last_env: Mutex<LoginEnv>,
     daemon: Arc<AsyncMutex<Option<Arc<CodexDaemon>>>>,
     last_quota: Arc<Mutex<Option<Quota>>>,
+    cached_models: Arc<Mutex<Vec<ModelInfo>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     crash_backoff: Arc<Mutex<CrashBackoffState>>,
     interrupt_timeout: Duration,
 }
@@ -299,6 +301,8 @@ impl CodexAdapter {
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
             last_quota: Arc::new(Mutex::new(None)),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
             crash_backoff: Arc::new(Mutex::new(CrashBackoffState::default())),
             interrupt_timeout: CODEX_INTERRUPT_TIMEOUT,
         }
@@ -318,6 +322,8 @@ impl CodexAdapter {
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
             last_quota: Arc::new(Mutex::new(None)),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            recently_closed: Arc::new(RecentlyClosedTracker::default()),
             crash_backoff: Arc::new(Mutex::new(CrashBackoffState::default())),
             interrupt_timeout: CODEX_INTERRUPT_TIMEOUT,
         }
@@ -481,16 +487,6 @@ impl CodexAdapter {
         *guard = Some(Arc::clone(&daemon));
         Ok(daemon)
     }
-
-    fn discover_local_rollouts(&self) -> Vec<PathBuf> {
-        let Some(home) = self.codex_home() else {
-            return Vec::new();
-        };
-        let sessions_dir = home.join("sessions");
-        let mut files = Vec::new();
-        collect_rollout_files(&sessions_dir, &mut files);
-        files
-    }
 }
 
 fn collect_rollout_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -560,7 +556,7 @@ impl HarnessAdapter for CodexAdapter {
             state: HarnessState::Ready,
             error: None,
             caps,
-            models: Vec::new(),
+            models: self.cached_models.lock().unwrap().clone(),
         }
     }
 
@@ -798,6 +794,7 @@ impl HarnessAdapter for CodexAdapter {
             cwd: spec.cwd,
             daemon,
             route,
+            recently_closed: Arc::clone(&self.recently_closed),
             config: SessionConfig {
                 model,
                 effort,
@@ -815,28 +812,60 @@ impl HarnessAdapter for CodexAdapter {
             Some(d) => d.routes.lock().unwrap().keys().cloned().collect(),
             None => HashSet::new(),
         };
-        let mut active = Vec::new();
-        for path in self.discover_local_rollouts() {
-            if is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
-                && let Some(meta) = parse_codex_rollout_meta(&path)
-                && !managed_ids.contains(&meta.native_id)
-            {
-                active.push(ExternalActivity {
-                    native_id: meta.native_id,
-                    pid: None,
-                    busy: true,
-                });
+        let codex_home = self.codex_home();
+        let recently_closed = Arc::clone(&self.recently_closed);
+        let active = tokio::task::spawn_blocking(move || {
+            let Some(home) = codex_home else {
+                return Vec::new();
+            };
+            let mut paths = Vec::new();
+            collect_rollout_files(&home.join("sessions"), &mut paths);
+            let mut active = Vec::new();
+            for path in paths {
+                // Fast mtime pre-filter before opening/decompressing historical rollouts.
+                if !is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW) {
+                    continue;
+                }
+                if let Some(meta) = parse_codex_rollout_meta(&path)
+                    && !managed_ids.contains(&meta.native_id)
+                    && recently_closed.is_externally_modified(&meta.native_id, &path)
+                {
+                    active.push(ExternalActivity {
+                        native_id: meta.native_id,
+                        pid: None,
+                        busy: true,
+                    });
+                }
             }
-        }
+            active
+        })
+        .await
+        .unwrap_or_default();
         Ok(active)
     }
 
     async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle> {
-        let path = self
-            .discover_local_rollouts()
-            .into_iter()
-            .find(|p| parse_codex_rollout_meta(p).is_some_and(|m| m.native_id == native_id))
-            .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
+        let codex_home = self.codex_home();
+        let want_id = native_id.to_string();
+        let path = tokio::task::spawn_blocking(move || {
+            let home = codex_home?;
+            let mut paths = Vec::new();
+            collect_rollout_files(&home.join("sessions"), &mut paths);
+            if let Some(p) = paths.iter().find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains(&want_id))
+            }) {
+                return Some(p.clone());
+            }
+            paths
+                .into_iter()
+                .find(|p| parse_codex_rollout_meta(p).is_some_and(|m| m.native_id == want_id))
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
 
         let native_owned = native_id.to_string();
         let is_compressed = path
@@ -944,6 +973,9 @@ impl HarnessAdapter for CodexAdapter {
                 });
             }
         }
+        if !models.is_empty() {
+            *self.cached_models.lock().unwrap() = models.clone();
+        }
         Ok(models)
     }
 
@@ -980,11 +1012,26 @@ impl HarnessAdapter for CodexAdapter {
     async fn environment(&self, cwd: &Path) -> AdapterResult<EnvSnapshot> {
         let daemon = self.ensure_daemon(cwd).await?;
         let mut env = EnvState::default();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let env_timeout = Some(Duration::from_secs(5));
 
-        if let Ok(res) = daemon
-            .rpc
-            .request("skills/list", json!({ "cwds": [cwd.to_string_lossy()] }))
-            .await
+        let (skills_res, plugins_res, mcp_res) = tokio::join!(
+            daemon.rpc.request_with_timeout(
+                "skills/list",
+                json!({ "cwds": [&cwd_str] }),
+                env_timeout
+            ),
+            daemon.rpc.request_with_timeout(
+                "plugin/list",
+                json!({ "cwds": [&cwd_str] }),
+                env_timeout
+            ),
+            daemon
+                .rpc
+                .request_with_timeout("mcpServerStatus/list", json!({}), env_timeout),
+        );
+
+        if let Ok(res) = skills_res
             && let Some(arr) = res.get("data").and_then(Value::as_array)
         {
             for entry in arr {
@@ -1005,10 +1052,7 @@ impl HarnessAdapter for CodexAdapter {
             }
         }
 
-        if let Ok(res) = daemon
-            .rpc
-            .request("plugin/list", json!({ "cwds": [cwd.to_string_lossy()] }))
-            .await
+        if let Ok(res) = plugins_res
             && let Some(arr) = res.get("marketplaces").and_then(Value::as_array)
         {
             for mp in arr {
@@ -1026,7 +1070,7 @@ impl HarnessAdapter for CodexAdapter {
             }
         }
 
-        if let Ok(res) = daemon.rpc.request("mcpServerStatus/list", json!({})).await
+        if let Ok(res) = mcp_res
             && let Some(arr) = res.get("data").and_then(Value::as_array)
         {
             for m in arr {
@@ -1076,6 +1120,9 @@ impl HarnessAdapter for CodexAdapter {
             "-s".to_string(),
             "read-only".to_string(),
             "--skip-git-repo-check".to_string(),
+            "--ephemeral".to_string(),
+            "-c".to_string(),
+            "model_reasoning_effort=\"low\"".to_string(),
             req.prompt,
         ];
         let stdout = run_cli_oneshot(&exe, &args, &req.cwd, &env, &[], req.timeout_secs).await?;
@@ -1130,6 +1177,7 @@ struct CodexSession {
     cwd: PathBuf,
     daemon: Arc<CodexDaemon>,
     route: Arc<SessionRoute>,
+    recently_closed: Arc<RecentlyClosedTracker>,
     config: SessionConfig,
     native_queue: Vec<QueuedMessage>,
     interrupt_timeout: Duration,
@@ -1613,9 +1661,10 @@ impl LiveSession for CodexSession {
         if let Ok(res) = self
             .daemon
             .rpc
-            .request(
+            .request_with_timeout(
                 "thread/backgroundTerminals/list",
                 json!({ "threadId": self.native_id }),
+                Some(Duration::from_secs(5)),
             )
             .await
             && let Some(arr) = res
@@ -1669,6 +1718,7 @@ impl LiveSession for CodexSession {
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.recently_closed.record(&self.native_id);
         self.daemon.routes.lock().unwrap().remove(&self.native_id);
         Ok(())
     }

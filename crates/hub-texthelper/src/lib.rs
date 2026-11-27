@@ -553,7 +553,7 @@ mod tests {
             obs: Mutex::new(obs),
         });
 
-        let mgr = TextHelperManager::with_limits(backend, Duration::from_millis(90), 2, 2);
+        let mgr = TextHelperManager::with_limits(backend, Duration::from_millis(240), 2, 2);
         let req = TextHelperBindParams {
             protocol: TextHelperProtocol::Rustdesk,
             connection_key: "b".repeat(64),
@@ -574,8 +574,8 @@ mod tests {
             .bind("dev1", "Mate80", "c1", &req, Some(approved.clone()))
             .unwrap();
 
-        // Call snapshot() repeatedly before TTL expires — MUST NOT extend the 90ms lease (P1-19).
-        std::thread::sleep(Duration::from_millis(40));
+        // Call snapshot() repeatedly before TTL expires — MUST NOT extend the 240ms lease (P1-19).
+        std::thread::sleep(Duration::from_millis(60));
         let s1 = mgr
             .snapshot(
                 "dev1",
@@ -587,7 +587,7 @@ mod tests {
             .unwrap();
         assert_eq!(s1.sequence, 1);
 
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(60));
         let s2 = mgr
             .snapshot(
                 "dev1",
@@ -599,8 +599,8 @@ mod tests {
             .unwrap();
         assert_eq!(s2.sequence, 2);
 
-        // Total elapsed ~115ms > 90ms TTL (even though last snapshot was only 40ms ago!) -> MUST be expired.
-        std::thread::sleep(Duration::from_millis(40));
+        // Total elapsed ~270ms > 240ms TTL (even though last snapshot was only 150ms ago!) -> MUST be expired.
+        std::thread::sleep(Duration::from_millis(150));
         assert!(matches!(
             mgr.snapshot(
                 "dev1",
