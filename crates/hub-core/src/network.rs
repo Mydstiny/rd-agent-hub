@@ -129,13 +129,26 @@ pub fn discover_local_addresses() -> Vec<PairAddress> {
     entries.into_iter().take(8).map(|(_, a)| a).collect()
 }
 
+fn is_easytier_iface(name_lower: &str) -> bool {
+    if name_lower.contains("easytier") {
+        return true;
+    }
+    if name_lower == "et" || name_lower.starts_with("et-") || name_lower.starts_with("et_") {
+        return true;
+    }
+    if let Some(rest) = name_lower.strip_prefix("et") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 fn classify_interface(name_lower: &str, ip: IpAddr) -> (u8, PairAddressKind) {
     if let IpAddr::V4(v4) = ip {
         let [a, b, _, _] = v4.octets();
         // Check explicit EasyTier and WireGuard interface names before CGNAT/utun heuristics
         // because EasyTier and WireGuard tunnels may also use 100.64.0.0/10 or RFC1918 ranges.
-        if name_lower.contains("easytier") || name_lower.starts_with("et") || (a == 10 && b == 126)
-        {
+        // Never misclassify Linux Ethernet (`eth0`, `eth1`) or macOS (`en0`) as EasyTier (P1-10).
+        if is_easytier_iface(name_lower) || (a == 10 && b == 126) {
             return (2, PairAddressKind::Easytier);
         }
         if name_lower.contains("wg") || name_lower.contains("wireguard") {
@@ -157,7 +170,7 @@ fn classify_interface(name_lower: &str, ip: IpAddr) -> (u8, PairAddressKind) {
             return (5, PairAddressKind::Tailscale);
         }
     }
-    if name_lower.contains("easytier") || name_lower.starts_with("et") {
+    if is_easytier_iface(name_lower) {
         (6, PairAddressKind::Easytier)
     } else if name_lower.contains("wg") || name_lower.contains("wireguard") {
         (7, PairAddressKind::Wireguard)
@@ -195,6 +208,17 @@ mod tests {
         assert_eq!(
             classify_interface("en1", IpAddr::V4(Ipv4Addr::new(192, 168, 31, 186))),
             (0, PairAddressKind::Lan)
+        );
+        assert_eq!(
+            classify_interface("eth0", IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+            (0, PairAddressKind::Lan)
+        );
+        assert_eq!(
+            classify_interface(
+                "eth1",
+                IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1))
+            ),
+            (4, PairAddressKind::Lan)
         );
         assert_eq!(
             classify_interface("utun6", IpAddr::V4(Ipv4Addr::new(100, 120, 59, 60))),

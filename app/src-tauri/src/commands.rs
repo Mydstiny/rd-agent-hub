@@ -1,6 +1,9 @@
 use crate::tray_icon::TrayVisualState;
+use crate::updater::UpdateInfoDto;
 use hub_core::pairing::PendingPairView;
-use hub_core::{ApprovedBinding, HubRuntime, PendingTextBinding, PermissionState, StorageStats};
+use hub_core::{
+    ApprovedBinding, HubRuntime, MdnsAdvertiser, PendingTextBinding, PermissionState, StorageStats,
+};
 use hub_proto::{
     DeviceKind, DeviceRole, HarnessId, HarnessState, NormMode, PairAddress, QueueMode, Quota,
     QuotaState, SessionStatus,
@@ -8,13 +11,19 @@ use hub_proto::{
 use qrcode::{Color, QrCode};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State};
+use tauri_plugin_autostart::ManagerExt;
 
 pub struct AppHubState {
     pub runtime: Arc<HubRuntime>,
     pub started_at: Instant,
+    pub mdns: Arc<Mutex<Option<MdnsAdvertiser>>>,
+    pub in_modal_dialog: Arc<AtomicBool>,
+    pub update_info: Arc<RwLock<Option<UpdateInfoDto>>>,
+    pub autostart_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +54,7 @@ pub struct ActiveSessionDto {
     pub pending_approvals: u32,
     pub pending_questions: u32,
     pub updated_at: i64,
+    pub last_device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +100,9 @@ pub struct HubSnapshotDto {
     pub server_name: String,
     pub ca_fingerprint: String,
     pub port: u16,
+    pub configured_port: u16,
+    pub listening: bool,
+    pub server_error: Option<String>,
     pub paused: bool,
     pub uptime_secs: u64,
     pub dev_echo_enabled: bool,
@@ -99,7 +112,12 @@ pub struct HubSnapshotDto {
     pub global_cap: NormMode,
     pub discovery_pairing: bool,
     pub queue_mode: QueueMode,
+    pub worktree_dir: String,
+    pub log_level: String,
+    pub language: String,
+    pub autostart_enabled: bool,
     pub roots: Vec<String>,
+    pub suggested_roots: Vec<String>,
     pub engines: Vec<EngineRowDto>,
     pub active_sessions_count: usize,
     pub recent_sessions: Vec<ActiveSessionDto>,
@@ -107,7 +125,7 @@ pub struct HubSnapshotDto {
     pub texthelper: TextHelperUiStateDto,
     pub pending_sas: Option<PendingSasDto>,
     pub pending_text_bindings: Vec<PendingTextBinding>,
-    pub storage: StorageStats,
+    pub update_info: Option<UpdateInfoDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +142,23 @@ pub struct QrPairDto {
 pub struct ExportDiagDto {
     pub path: String,
     pub log_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearCacheDto {
+    pub removed_blobs: usize,
+    pub removed_checkpoints: usize,
+    pub storage: StorageStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallStatusDto {
+    pub listening: bool,
+    pub port: u16,
+    pub firewall_state: String,
+    pub detail: String,
 }
 
 pub fn engine_display_name(id: HarnessId) -> &'static str {
@@ -155,6 +190,7 @@ fn parse_engine_id(raw: &str) -> Result<HarnessId, String> {
         "pi" => Ok(HarnessId::Pi),
         "agy" => Ok(HarnessId::Agy),
         "dsh" => Ok(HarnessId::Dsh),
+        #[cfg(feature = "dev-echo")]
         "echo" => Ok(HarnessId::Echo),
         other => Err(format!("unknown coding AI id: {other}")),
     }
@@ -188,6 +224,10 @@ fn parse_queue_mode(raw: &str) -> Result<QueueMode, String> {
 
 /// Computes the monochrome tray icon visual state from current runtime state.
 pub fn compute_tray_state(rt: &HubRuntime) -> TrayVisualState {
+    let (listening, server_err) = rt.server_status();
+    if !listening && server_err.is_some() {
+        return TrayVisualState::Error;
+    }
     if rt.get_config().paused {
         return TrayVisualState::Paused;
     }
@@ -208,6 +248,52 @@ pub fn compute_tray_state(rt: &HubRuntime) -> TrayVisualState {
         }
     }
     TrayVisualState::Idle
+}
+
+/// Suggests common existing developer project directories for onboarding Step 3 (P1-20).
+fn discover_suggested_roots(existing_roots: &[String], hub_root: &std::path::Path) -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let canon_hub = std::fs::canonicalize(hub_root).unwrap_or_else(|_| hub_root.to_path_buf());
+    let existing_canon: Vec<PathBuf> = existing_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+
+    let candidates = [
+        "Developer",
+        "Projects",
+        "Code",
+        "code",
+        "workspace",
+        "Workspace",
+        "src",
+        "repos",
+        "GitHub",
+    ];
+    let mut out = Vec::new();
+    for name in candidates {
+        let p = home.join(name);
+        if !p.is_dir() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        if canon == canon_hub
+            || canon.starts_with(&canon_hub)
+            || canon_hub.starts_with(&canon)
+            || existing_canon.iter().any(|e| e == &canon)
+        {
+            continue;
+        }
+        out.push(canon.to_string_lossy().into_owned());
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
 }
 
 /// Builds a crisp, scannable monochrome SVG QR code directly in Rust.
@@ -231,15 +317,18 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
     ))
 }
 
-pub fn build_snapshot(rt: &HubRuntime, started_at: Instant) -> Result<HubSnapshotDto, String> {
+pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, String> {
+    let rt = &state.runtime;
     let cfg = rt.get_config();
+    let (listening, server_error) = rt.server_status();
     let reports = rt.doctor_reports();
     let quotas = rt.list_quotas().unwrap_or_default();
     let sessions = rt.list_sessions_summary().unwrap_or_default();
+    let session_devices = rt.active_session_devices().await;
     let online_ids = rt.online_device_ids();
     let devices_raw = rt.list_devices().map_err(|e| e.to_string())?;
     let roots = rt.list_roots().map_err(|e| e.to_string())?;
-    let storage = rt.storage_stats().map_err(|e| e.to_string())?;
+    let suggested_roots = discover_suggested_roots(&roots, rt.paths.root());
     let th_status = rt.texthelper_status();
     let approved_bindings = rt.list_text_bindings(None).unwrap_or_default();
     let pending_text_bindings = rt.list_pending_text_bindings();
@@ -295,17 +384,21 @@ pub fn build_snapshot(rt: &HubRuntime, started_at: Instant) -> Result<HubSnapsho
 
     let recent_sessions: Vec<ActiveSessionDto> = sessions
         .into_iter()
-        .take(5)
-        .map(|s| ActiveSessionDto {
-            sid: s.sid,
-            engine_id: engine_id_str(s.harness).to_string(),
-            engine_name: engine_display_name(s.harness).to_string(),
-            title: s.title,
-            project_name: s.project.name,
-            status: s.status,
-            pending_approvals: s.pending.approvals,
-            pending_questions: s.pending.questions,
-            updated_at: s.updated_at,
+        .take(10)
+        .map(|s| {
+            let last_device_name = session_devices.get(&s.sid).cloned();
+            ActiveSessionDto {
+                sid: s.sid,
+                engine_id: engine_id_str(s.harness).to_string(),
+                engine_name: engine_display_name(s.harness).to_string(),
+                title: s.title,
+                project_name: s.project.name,
+                status: s.status,
+                pending_approvals: s.pending.approvals,
+                pending_questions: s.pending.questions,
+                updated_at: s.updated_at,
+                last_device_name,
+            }
         })
         .collect();
 
@@ -327,6 +420,9 @@ pub fn build_snapshot(rt: &HubRuntime, started_at: Instant) -> Result<HubSnapsho
         })
         .collect();
 
+    let update_info = state.update_info.read().unwrap().clone();
+    let autostart_enabled = state.autostart_enabled.load(Ordering::Relaxed);
+
     Ok(HubSnapshotDto {
         version: env!("CARGO_PKG_VERSION").to_string(),
         protocol: hub_proto::PROTOCOL_VERSION,
@@ -335,18 +431,24 @@ pub fn build_snapshot(rt: &HubRuntime, started_at: Instant) -> Result<HubSnapsho
         server_name: rt.pki.server_name().to_string(),
         ca_fingerprint: rt.pki.ca_fingerprint_b64url().to_string(),
         port: rt.current_port(),
+        configured_port: cfg.port,
+        listening,
+        server_error,
         paused: cfg.paused,
-        uptime_secs: started_at.elapsed().as_secs(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
         dev_echo_enabled: cfg!(feature = "dev-echo"),
         addresses: rt.advertised_addresses(),
         active_connections: rt.active_connection_count(),
-        rejected_connections: rt
-            .rejected_connections
-            .load(std::sync::atomic::Ordering::Relaxed),
+        rejected_connections: rt.rejected_connections.load(Ordering::Relaxed),
         global_cap: cfg.cap,
         discovery_pairing: cfg.discovery_pairing,
         queue_mode: cfg.queue_mode,
+        worktree_dir: cfg.worktree_dir,
+        log_level: cfg.log_level,
+        language: cfg.language,
+        autostart_enabled,
         roots,
+        suggested_roots,
         engines,
         active_sessions_count,
         recent_sessions,
@@ -360,7 +462,7 @@ pub fn build_snapshot(rt: &HubRuntime, started_at: Instant) -> Result<HubSnapsho
         },
         pending_sas,
         pending_text_bindings,
-        storage,
+        update_info,
     })
 }
 
@@ -369,8 +471,41 @@ fn emit_state_changed(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub fn hub_snapshot(state: State<'_, AppHubState>) -> Result<HubSnapshotDto, String> {
-    build_snapshot(&state.runtime, state.started_at)
+pub async fn hub_snapshot(state: State<'_, AppHubState>) -> Result<HubSnapshotDto, String> {
+    build_snapshot(&state).await
+}
+
+/// On-demand asynchronous storage stats command (avoids recursive disk scans during regular snapshots; P1-21).
+#[tauri::command]
+pub async fn hub_storage_stats(state: State<'_, AppHubState>) -> Result<StorageStats, String> {
+    let rt = Arc::clone(&state.runtime);
+    tokio::task::spawn_blocking(move || rt.storage_stats().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("storage stats task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn clear_hub_cache(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+) -> Result<ClearCacheDto, String> {
+    let rt = Arc::clone(&state.runtime);
+    let removed_blobs = rt.cleanup_unused_blobs().map_err(|e| e.to_string())?;
+    let removed_checkpoints = rt
+        .cleanup_old_checkpoints()
+        .await
+        .map_err(|e| e.to_string())?;
+    let rt_stats = Arc::clone(&state.runtime);
+    let storage =
+        tokio::task::spawn_blocking(move || rt_stats.storage_stats().map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| format!("storage stats task failed: {e}"))??;
+    emit_state_changed(&app);
+    Ok(ClearCacheDto {
+        removed_blobs,
+        removed_checkpoints,
+        storage,
+    })
 }
 
 #[tauri::command]
@@ -484,6 +619,11 @@ pub fn set_discovery_pairing(
         .runtime
         .set_discovery_pairing(enabled)
         .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.mdns.lock()
+        && let Some(ref mut adv) = *guard
+    {
+        let _ = adv.update_pair_flag(enabled);
+    }
     emit_state_changed(&app);
     Ok(())
 }
@@ -501,6 +641,195 @@ pub fn set_queue_mode(
         .map_err(|e| e.to_string())?;
     emit_state_changed(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_hub_port(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    port: u16,
+) -> Result<(), String> {
+    state.runtime.set_port(port).map_err(|e| e.to_string())?;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_worktree_dir(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    dir: String,
+) -> Result<(), String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("worktree directory cannot be empty".to_string());
+    }
+    state
+        .runtime
+        .set_worktree_dir(trimmed)
+        .map_err(|e| e.to_string())?;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_log_level(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    level: String,
+) -> Result<(), String> {
+    state
+        .runtime
+        .set_log_level(level)
+        .map_err(|e| e.to_string())?;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_language(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    language: String,
+) -> Result<(), String> {
+    state
+        .runtime
+        .set_language(language)
+        .map_err(|e| e.to_string())?;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_autostart_enabled(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(|e| e.to_string())?;
+    } else {
+        mgr.disable().map_err(|e| e.to_string())?;
+    }
+    let actual = mgr.is_enabled().unwrap_or(enabled);
+    state.autostart_enabled.store(actual, Ordering::Relaxed);
+    emit_state_changed(&app);
+    Ok(actual)
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+) -> Result<UpdateInfoDto, String> {
+    let active_sessions = state
+        .runtime
+        .list_sessions_summary()
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status,
+                SessionStatus::Running
+                    | SessionStatus::AwaitingApproval
+                    | SessionStatus::AwaitingInput
+            )
+        })
+        .count();
+    let info = crate::updater::check_for_updates(active_sessions).await;
+    *state.update_info.write().unwrap() = Some(info.clone());
+    emit_state_changed(&app);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn check_firewall_status(
+    state: State<'_, AppHubState>,
+) -> Result<FirewallStatusDto, String> {
+    let (listening, err) = state.runtime.server_status();
+    let port = state.runtime.current_port();
+    if !listening {
+        return Ok(FirewallStatusDto {
+            listening: false,
+            port,
+            firewall_state: "error".to_string(),
+            detail: err.unwrap_or_else(|| "Hub server is not listening".to_string()),
+        });
+    }
+
+    let (firewall_state, detail) = tokio::task::spawn_blocking(move || probe_os_firewall(port))
+        .await
+        .unwrap_or_else(|_| ("unknown".to_string(), format!("Listening on port {port}")));
+    Ok(FirewallStatusDto {
+        listening,
+        port,
+        firewall_state,
+        detail,
+    })
+}
+
+fn probe_os_firewall(port: u16) -> (String, String) {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw")
+            .arg("--getglobalstate")
+            .output();
+        if let Ok(o) = out {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            if txt.to_ascii_lowercase().contains("enabled") {
+                return (
+                    "enabled".to_string(),
+                    format!("macOS Firewall enabled · ensure RD Agent Hub is allowed on :{port}"),
+                );
+            }
+            if txt.to_ascii_lowercase().contains("disabled") {
+                return (
+                    "open".to_string(),
+                    format!("macOS Firewall disabled · LAN connections accepted on :{port}"),
+                );
+            }
+        }
+        ("unknown".to_string(), format!("Listening on :{port}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("netsh")
+            .args(["advfirewall", "show", "allprofiles", "state"])
+            .output();
+        if let Ok(o) = out {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            if txt.to_ascii_uppercase().contains("ON") {
+                return (
+                    "enabled".to_string(),
+                    format!(
+                        "Windows Firewall active · ensure TCP :{port} is allowed on Private network"
+                    ),
+                );
+            }
+        }
+        ("unknown".to_string(), format!("Listening on :{port}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("ufw").arg("status").output();
+        if let Ok(o) = out {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            if txt.contains("Status: active") {
+                if txt.contains(&port.to_string()) {
+                    return (
+                        "open".to_string(),
+                        format!("UFW active and port {port} is allowed"),
+                    );
+                }
+                return (
+                    "enabled".to_string(),
+                    format!("UFW active · allow port {port}/tcp for LAN access"),
+                );
+            }
+        }
+        ("unknown".to_string(), format!("Listening on :{port}"))
+    }
 }
 
 #[tauri::command]
@@ -556,43 +885,42 @@ pub fn add_project_root(
 }
 
 #[tauri::command]
-pub fn remove_project_root(
+pub async fn remove_project_root(
     app: AppHandle,
     state: State<'_, AppHubState>,
     path: String,
 ) -> Result<bool, String> {
     let p = PathBuf::from(path.trim());
-    let removed = state.runtime.remove_root(&p).map_err(|e| e.to_string())?;
+    let removed = state
+        .runtime
+        .remove_root(&p)
+        .await
+        .map_err(|e| e.to_string())?;
     emit_state_changed(&app);
     Ok(removed)
 }
 
+/// Cross-platform native folder picker guarded by `in_modal_dialog` so focus-loss never hides the popover (P1-24).
 #[tauri::command]
-pub async fn pick_folder_dialog() -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = tokio::process::Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                r#"POSIX path of (choose folder with prompt "Select a project folder for RD Agent Hub")"#,
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("folder dialog failed: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(path.trim_end_matches('/').to_string()))
+pub async fn pick_folder_dialog(state: State<'_, AppHubState>) -> Result<Option<String>, String> {
+    struct ModalGuard(Arc<AtomicBool>);
+    impl Drop for ModalGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(None)
-    }
+    state.in_modal_dialog.store(true, Ordering::SeqCst);
+    let _guard = ModalGuard(Arc::clone(&state.in_modal_dialog));
+
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Select a project folder for RD Agent Hub")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| format!("folder dialog failed: {e}"))?;
+
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -675,19 +1003,37 @@ pub fn set_paused(
     Ok(())
 }
 
+/// Exports redacted diagnostics `.zip` outside `logs/` (Downloads/Desktop/temp dir; P1-10).
 #[tauri::command]
 pub fn export_diagnostics(state: State<'_, AppHubState>) -> Result<ExportDiagDto, String> {
     let ts = hub_core::storage::now_secs();
-    let out_dir = state.runtime.paths.logs_dir();
-    let out_path = out_dir.join(format!("rd-agent-hub-diagnostics-{ts}.json"));
+    let out_dir = dirs::download_dir()
+        .or_else(dirs::desktop_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let out_path = out_dir.join(format!("rd-agent-hub-diagnostics-{ts}.zip"));
     let bundle = state
         .runtime
-        .export_diagnostics(&out_path)
+        .export_diagnostics_zip(&out_path)
         .map_err(|e| e.to_string())?;
     Ok(ExportDiagDto {
         path: out_path.to_string_lossy().into_owned(),
         log_count: bundle.logs.len(),
     })
+}
+
+#[tauri::command]
+pub fn hide_popover(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("popover") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+pub fn resize_popover(app: AppHandle, height: f64) {
+    if let Some(win) = app.get_webview_window("popover") {
+        let clamped = height.clamp(380.0, 640.0);
+        let _ = win.set_size(Size::Logical(LogicalSize::new(372.0, clamped)));
+    }
 }
 
 #[tauri::command]
@@ -712,5 +1058,14 @@ mod tests {
         assert_eq!(parse_cap("auto_edit").unwrap(), NormMode::AutoEdit);
         assert_eq!(parse_cap("full").unwrap(), NormMode::Full);
         assert_eq!(parse_cap("bypass").unwrap(), NormMode::Full);
+    }
+
+    #[test]
+    fn echo_engine_is_feature_gated() {
+        let res = parse_engine_id("echo");
+        #[cfg(feature = "dev-echo")]
+        assert_eq!(res.unwrap(), HarnessId::Echo);
+        #[cfg(not(feature = "dev-echo"))]
+        assert!(res.is_err());
     }
 }

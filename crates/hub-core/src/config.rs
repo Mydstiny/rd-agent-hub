@@ -89,6 +89,19 @@ impl HubConfig {
         }
     }
 
+    /// Reads `config.toml` without creating or modifying any files on disk.
+    pub fn load_read_only(paths: &HubPaths) -> HubResult<Self> {
+        let cfg_path = paths.config_file();
+        if cfg_path.exists() {
+            let text = fs::read_to_string(&cfg_path)?;
+            let parsed: HubConfig = toml::from_str(&text)
+                .map_err(|e| HubError::Config(format!("failed to parse config.toml: {e}")))?;
+            Ok(parsed)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
     pub fn save(&self, paths: &HubPaths) -> HubResult<()> {
         let text = toml::to_string_pretty(self)
             .map_err(|e| HubError::Config(format!("failed to serialize config.toml: {e}")))?;

@@ -29,6 +29,18 @@
   let pathDrafts = $state<Record<string, string>>({});
   let copiedEndpoint = $state<string | null>(null);
   let showAllAddresses = $state(false);
+  let sessionFilter = $state<'all' | 'running'>('all');
+
+  let filteredSessions = $derived(
+    sessionFilter === 'running'
+      ? snapshot.recentSessions.filter(
+          (s) =>
+            s.status === 'running' ||
+            s.status === 'awaiting_approval' ||
+            s.status === 'awaiting_input',
+        )
+      : snapshot.recentSessions,
+  );
 
   let primaryAddresses = $derived(
     snapshot.addresses.filter((a) => !a.h.includes(':') && a.t !== 'other'),
@@ -124,12 +136,15 @@
       <div class="hero-status">
         <span
           class="pulse-dot"
-          class:online={!snapshot.paused}
-          class:paused={snapshot.paused}
+          class:online={snapshot.listening && !snapshot.paused}
+          class:paused={snapshot.listening && snapshot.paused}
+          class:err={!snapshot.listening}
         ></span>
         <div class="hero-status-text">
           <div class="hero-headline">
-            {#if snapshot.paused}
+            {#if !snapshot.listening}
+              {dict.statusListenError}
+            {:else if snapshot.paused}
               {dict.statusPaused}
             {:else if snapshot.activeConnections > 0}
               {snapshot.activeConnections} {dict.statusDevicesSuffix}
@@ -245,15 +260,21 @@
             </div>
 
             {#if eng.quota && eng.quota.windows.length > 0}
-              {@const w = eng.quota.windows[0]}
-              <div class="quota-mini">
-                <span class="quota-pct mono">{Math.round(w.usedPercent)}%</span>
-                <div class="quota-bar">
-                  <div
-                    class={`quota-fill ${barTone(w.usedPercent)}`}
-                    style={`width: ${Math.min(100, Math.max(4, w.usedPercent))}%`}
-                  ></div>
-                </div>
+              <div class="quota-mini-stack">
+                {#each eng.quota.windows.slice(0, 2) as w (w.kind + (w.label ?? ''))}
+                  <div class="quota-mini-row">
+                    <span class="quota-kind">
+                      {w.kind === '5h' ? dict.fiveHours : w.kind === 'week' ? dict.week : (w.label ?? w.kind)}
+                    </span>
+                    <div class="quota-bar">
+                      <div
+                        class={`quota-fill ${barTone(w.usedPercent)}`}
+                        style={`width: ${Math.min(100, Math.max(4, w.usedPercent))}%`}
+                      ></div>
+                    </div>
+                    <span class="quota-pct mono">{Math.round(w.usedPercent)}%</span>
+                  </div>
+                {/each}
               </div>
             {:else if eng.quota?.usage}
               <span class="usage-chip mono">
@@ -268,6 +289,12 @@
 
           {#if open}
             <div class="engine-drawer">
+              {#if eng.id === 'pi'}
+                <div class="pi-hint">
+                  <Icon name="shield" size={12} />
+                  <span>{dict.piNativeHint}</span>
+                </div>
+              {/if}
               <div class="drawer-row">
                 <span class="drawer-label">{dict.engineAllowMobile}</span>
                 <Toggle
@@ -315,18 +342,36 @@
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.activeSessionsTitle}</span>
-      {#if snapshot.recentSessions.length > 0}
-        <span class="count-pill mono">{snapshot.recentSessions.length}</span>
-      {/if}
+      <div class="filter-pills">
+        <button
+          type="button"
+          class="filter-pill"
+          class:active={sessionFilter === 'all'}
+          onclick={() => (sessionFilter = 'all')}
+        >
+          {dict.sessionsAll}
+        </button>
+        <button
+          type="button"
+          class="filter-pill"
+          class:active={sessionFilter === 'running'}
+          onclick={() => (sessionFilter = 'running')}
+        >
+          {dict.sessionsRunningOnly}
+          {#if snapshot.activeSessionsCount > 0}
+            <span class="mono">({snapshot.activeSessionsCount})</span>
+          {/if}
+        </button>
+      </div>
     </div>
 
-    {#if snapshot.recentSessions.length === 0}
+    {#if filteredSessions.length === 0}
       <div class="empty-inline">
         <span class="subtle">{dict.noActiveSessions}</span>
       </div>
     {:else}
       <div class="group-card">
-        {#each snapshot.recentSessions as sess, idx (sess.sid)}
+        {#each filteredSessions as sess, idx (sess.sid)}
           {@const meta = sessionStatusMeta(sess)}
           {#if idx > 0}
             <div class="group-divider"></div>
@@ -336,7 +381,7 @@
             <div class="session-info">
               <div class="session-title truncate">{sessionTitle(sess)}</div>
               <div class="session-sub truncate">
-                {sess.projectName} · {sess.engineName}
+                {sess.projectName} · {sess.engineName}{#if sess.lastDeviceName} · {sess.lastDeviceName}{/if}
               </div>
             </div>
             <span class={`status-badge ${meta.tone}`}>{meta.label}</span>
@@ -386,6 +431,10 @@
   .pulse-dot.paused {
     background: var(--warn);
     box-shadow: 0 0 0 3px var(--warn-soft);
+  }
+  .pulse-dot.err {
+    background: var(--err);
+    box-shadow: 0 0 0 3px var(--err-soft);
   }
 
   .hero-status-text {
@@ -561,19 +610,70 @@
     animation: pulseDot 1.6s ease-in-out infinite;
   }
 
-  .quota-mini {
+  .quota-mini-stack {
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
     gap: 3px;
-    width: 54px;
+    width: 92px;
     flex-shrink: 0;
   }
 
+  .quota-mini-row {
+    display: grid;
+    grid-template-columns: 24px 1fr 26px;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .quota-kind {
+    font-size: 9.5px;
+    color: var(--text-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .quota-pct {
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 600;
     color: var(--text-2);
+    text-align: right;
+  }
+
+  .pi-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-2);
+    background: var(--card);
+    border: 0.5px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 8px;
+    line-height: 1.4;
+  }
+
+  .filter-pills {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .filter-pill {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 99px;
+    color: var(--text-3);
+    background: transparent;
+  }
+  .filter-pill:hover {
+    background: var(--surface);
+    color: var(--text-1);
+  }
+  .filter-pill.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .quota-bar {

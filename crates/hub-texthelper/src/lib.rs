@@ -7,19 +7,23 @@
 pub mod geometry;
 pub mod manager;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod stub;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use hub_proto::{TextHelperInputKind, TextHelperRect};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub use geometry::{
-    ASPECT_RATIO_TOLERANCE, CAPTURE_FRAME_EPSILON, aspect_ratio_matches, compute_desktop_rect,
-    map_point_rect_to_physical_px, map_rect_to_capture_px, match_display_candidates,
-    rect_matches_within,
+    ASPECT_RATIO_TOLERANCE, CAPTURE_FRAME_EPSILON, MIXED_DPI_SCALE_EPSILON, aspect_ratio_matches,
+    compute_desktop_rect, has_mixed_dpi_scales, map_point_rect_to_physical_px,
+    map_rect_to_capture_px, match_display_candidates, rect_matches_within,
 };
 pub use manager::{
     ApprovedBinding, PENDING_BINDING_TTL_MS, PendingTextBinding, TextHelperError,
@@ -32,6 +36,7 @@ pub const VALID_REASONS: &[&str] = &[
     "denied",
     "unsupported",
     "locked",
+    "screen_locked",
     "unavailable",
     "outside-capture",
     "desktop-mismatch",
@@ -153,13 +158,21 @@ pub trait TextHelperBackend: Send + Sync + 'static {
     fn observe_focus(&self) -> RawFocusObservation;
 }
 
-/// Returns the native platform TextHelper backend (macOS Accessibility on macOS; stub elsewhere).
+/// Returns the native platform TextHelper backend (macOS AX, Windows UIA, Linux AT-SPI2, or stub).
 pub fn default_backend() -> Arc<dyn TextHelperBackend> {
     #[cfg(target_os = "macos")]
     {
         Arc::new(macos::MacOsTextHelperBackend)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(windows::WindowsTextHelperBackend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(linux::LinuxTextHelperBackend)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Arc::new(stub::StubTextHelperBackend)
     }
@@ -171,7 +184,15 @@ pub fn is_accessibility_trusted(prompt: bool) -> bool {
     {
         macos::is_accessibility_trusted(prompt)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_accessibility_trusted(prompt)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_accessibility_trusted(prompt)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         stub::is_accessibility_trusted(prompt)
     }
@@ -183,7 +204,15 @@ pub fn open_accessibility_settings() -> Result<(), String> {
     {
         macos::open_accessibility_settings()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_accessibility_settings()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_accessibility_settings()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         stub::open_accessibility_settings()
     }
@@ -489,5 +518,288 @@ mod tests {
         assert_eq!(mgr.release_for_connection("conn_x"), 1);
         assert_eq!(mgr.active_lease_count(), 0);
         assert!(!mgr.release("dev1", &bound_c2.lease));
+    }
+
+    #[test]
+    fn snapshot_does_not_renew_lease_only_bind_renews() {
+        let disp = make_display(0, 0.0, 0.0, 1920.0, 1080.0, 1.0, true);
+        let obs = RawFocusObservation {
+            available: true,
+            reason: None,
+            desktop_id: "macos:console:501".to_string(),
+            rdp_session_id: None,
+            display_id: Some(0),
+            capture_rects: vec![disp.physical_frame],
+            desktop_rect: disp.physical_frame,
+            focus_kind: FocusKind::Editable,
+            raw_focus_token: Some("99:ab:AXTextField".to_string()),
+            editable: true,
+            read_only: false,
+            enabled: true,
+            visible: true,
+            input_kind: TextHelperInputKind::Text,
+            control_rect_px: Some(TextHelperRect {
+                x: 50.0,
+                y: 50.0,
+                width: 200.0,
+                height: 30.0,
+            }),
+            caret_rect_px: None,
+        };
+        let backend = Arc::new(FakeBackend {
+            permission: PermissionState::Granted,
+            desktop_id: "macos:console:501".to_string(),
+            displays: vec![disp],
+            obs: Mutex::new(obs),
+        });
+
+        let mgr = TextHelperManager::with_limits(backend, Duration::from_millis(90), 2, 2);
+        let req = TextHelperBindParams {
+            protocol: TextHelperProtocol::Rustdesk,
+            connection_key: "b".repeat(64),
+            owner_nonce: "nonce_nonrenew".to_string(),
+            display_id: 0,
+            frame_width: 1920,
+            frame_height: 1080,
+            protocol_session_id: String::new(),
+        };
+        let pending = match mgr.bind("dev1", "Mate80", "c1", &req, None) {
+            Err(TextHelperError::BindingPending { pending }) => pending,
+            other => panic!("expected BindingPending, got {other:?}"),
+        };
+        let approved = mgr
+            .take_approved_binding(&pending.binding_id, Some(0))
+            .unwrap();
+        let bound = mgr
+            .bind("dev1", "Mate80", "c1", &req, Some(approved.clone()))
+            .unwrap();
+
+        // Call snapshot() repeatedly before TTL expires — MUST NOT extend the 90ms lease (P1-19).
+        std::thread::sleep(Duration::from_millis(40));
+        let s1 = mgr
+            .snapshot(
+                "dev1",
+                &TextHelperSnapshotParams {
+                    lease: bound.lease.clone(),
+                    owner_nonce: "nonce_nonrenew".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s1.sequence, 1);
+
+        std::thread::sleep(Duration::from_millis(35));
+        let s2 = mgr
+            .snapshot(
+                "dev1",
+                &TextHelperSnapshotParams {
+                    lease: bound.lease.clone(),
+                    owner_nonce: "nonce_nonrenew".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s2.sequence, 2);
+
+        // Total elapsed ~115ms > 90ms TTL (even though last snapshot was only 40ms ago!) -> MUST be expired.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(matches!(
+            mgr.snapshot(
+                "dev1",
+                &TextHelperSnapshotParams {
+                    lease: bound.lease.clone(),
+                    owner_nonce: "nonce_nonrenew".to_string(),
+                },
+            ),
+            Err(TextHelperError::LeaseExpired)
+        ));
+
+        // Explicit bind() renews lease cleanly
+        let renewed = mgr
+            .bind("dev1", "Mate80", "c1", &req, Some(approved))
+            .unwrap();
+        let s3 = mgr
+            .snapshot(
+                "dev1",
+                &TextHelperSnapshotParams {
+                    lease: renewed.lease,
+                    owner_nonce: "nonce_nonrenew".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s3.reason, "ready");
+    }
+
+    #[test]
+    fn mixed_dpi_scale_validation_detects_inconsistent_scales() {
+        let retina = make_display(0, 0.0, 0.0, 1512.0, 982.0, 2.0, true);
+        let std_ext = make_display(1, 1512.0, 0.0, 1920.0, 1080.0, 1.0, false);
+        let retina_2 = make_display(1, 1512.0, 0.0, 1512.0, 982.0, 2.0, false);
+        let slight_drift_ok = make_display(1, 1512.0, 0.0, 1512.0, 982.0, 2.0005, false);
+        let slight_drift_bad = make_display(1, 1512.0, 0.0, 1512.0, 982.0, 2.002, false);
+
+        assert!(!has_mixed_dpi_scales(std::slice::from_ref(&retina)));
+        assert!(!has_mixed_dpi_scales(&[retina.clone(), retina_2]));
+        assert!(!has_mixed_dpi_scales(&[retina.clone(), slight_drift_ok]));
+        assert!(has_mixed_dpi_scales(&[retina.clone(), std_ext]));
+        assert!(has_mixed_dpi_scales(&[retina, slight_drift_bad]));
+
+        let mut aniso = make_display(0, 0.0, 0.0, 1920.0, 1080.0, 1.0, true);
+        aniso.scale_y = 1.5;
+        assert!(has_mixed_dpi_scales(&[aniso]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_loginwindow_detection_matches_lock_processes() {
+        assert!(macos::is_loginwindow_bundle_or_path(
+            "com.apple.loginwindow"
+        ));
+        assert!(macos::is_loginwindow_bundle_or_path(
+            "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+        ));
+        assert!(macos::is_loginwindow_bundle_or_path(
+            "/System/Library/CoreServices/ScreenSaverEngine.app/Contents/MacOS/ScreenSaverEngine"
+        ));
+        assert!(!macos::is_loginwindow_bundle_or_path(
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+        ));
+    }
+
+    #[test]
+    fn all_reason_codes_routed_by_snapshot_pipeline() {
+        let disp = make_display(0, 0.0, 0.0, 1920.0, 1080.0, 1.0, true);
+        let base_obs = RawFocusObservation {
+            available: true,
+            reason: None,
+            desktop_id: "windows:2:Default".to_string(),
+            rdp_session_id: Some(2),
+            display_id: Some(0),
+            capture_rects: vec![disp.physical_frame],
+            desktop_rect: disp.physical_frame,
+            focus_kind: FocusKind::Editable,
+            raw_focus_token: Some("100:1.2.3:Edit".to_string()),
+            editable: true,
+            read_only: false,
+            enabled: true,
+            visible: true,
+            input_kind: TextHelperInputKind::Text,
+            control_rect_px: Some(TextHelperRect {
+                x: 100.0,
+                y: 100.0,
+                width: 300.0,
+                height: 32.0,
+            }),
+            caret_rect_px: None,
+        };
+        let backend = Arc::new(FakeBackend {
+            permission: PermissionState::Granted,
+            desktop_id: "windows:2:Default".to_string(),
+            displays: vec![disp.clone()],
+            obs: Mutex::new(base_obs.clone()),
+        });
+        let mgr = TextHelperManager::with_limits(backend.clone(), Duration::from_secs(15), 4, 4);
+
+        let rdp_req = TextHelperBindParams {
+            protocol: TextHelperProtocol::Rdp,
+            connection_key: "c".repeat(64),
+            owner_nonce: "nonce_reasons".to_string(),
+            display_id: 0,
+            frame_width: 1920,
+            frame_height: 1080,
+            protocol_session_id: "rdp:2".to_string(),
+        };
+        let pending = match mgr.bind("dev1", "Mate80", "c1", &rdp_req, None) {
+            Err(TextHelperError::BindingPending { pending }) => pending,
+            other => panic!("expected BindingPending, got {other:?}"),
+        };
+        let approved = mgr
+            .take_approved_binding(&pending.binding_id, Some(0))
+            .unwrap();
+        let bound = mgr
+            .bind("dev1", "Mate80", "c1", &rdp_req, Some(approved))
+            .unwrap();
+
+        let snap_reason = |obs: RawFocusObservation| -> String {
+            *backend.obs.lock().unwrap() = obs;
+            let res = mgr
+                .snapshot(
+                    "dev1",
+                    &TextHelperSnapshotParams {
+                        lease: bound.lease.clone(),
+                        owner_nonce: "nonce_reasons".to_string(),
+                    },
+                )
+                .unwrap();
+            assert!(
+                is_valid_reason(&res.reason),
+                "invalid reason {}",
+                res.reason
+            );
+            res.reason
+        };
+
+        // 1. ready
+        assert_eq!(snap_reason(base_obs.clone()), "ready");
+
+        // 2-6. unavailable provider reasons: denied, unsupported, locked, screen_locked, unavailable
+        for r in [
+            "denied",
+            "unsupported",
+            "locked",
+            "screen_locked",
+            "unavailable",
+        ] {
+            assert_eq!(
+                snap_reason(RawFocusObservation::unavailable(
+                    "windows:2:Default".to_string(),
+                    r
+                )),
+                r
+            );
+        }
+
+        // 7. protocol-session-mismatch
+        let mut o = base_obs.clone();
+        o.rdp_session_id = Some(9);
+        assert_eq!(snap_reason(o), "protocol-session-mismatch");
+
+        // 8. desktop-mismatch
+        let mut o = base_obs.clone();
+        o.desktop_id = "windows:2:Winlogon".to_string();
+        assert_eq!(snap_reason(o), "desktop-mismatch");
+
+        // 9. capture-mismatch
+        let mut o = base_obs.clone();
+        o.capture_rects = vec![TextHelperRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        }];
+        assert_eq!(snap_reason(o), "capture-mismatch");
+
+        // 10. display-mismatch
+        let mut o = base_obs.clone();
+        o.display_id = Some(1);
+        assert_eq!(snap_reason(o), "display-mismatch");
+
+        // 11. unsupported-control
+        let mut o = base_obs.clone();
+        o.focus_kind = FocusKind::Unknown;
+        assert_eq!(snap_reason(o), "unsupported-control");
+
+        // 12. no-editable-focus
+        let mut o = base_obs.clone();
+        o.read_only = true;
+        assert_eq!(snap_reason(o), "no-editable-focus");
+
+        // 13. outside-capture
+        let mut o = base_obs;
+        o.control_rect_px = Some(TextHelperRect {
+            x: 3000.0,
+            y: 3000.0,
+            width: 200.0,
+            height: 30.0,
+        });
+        assert_eq!(snap_reason(o), "outside-capture");
     }
 }

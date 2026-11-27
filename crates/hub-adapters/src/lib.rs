@@ -17,10 +17,43 @@ use hub_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tokio::sync::mpsc;
+
+/// Shared runtime-updatable manual executable paths per harness (P1-23).
+pub type SharedManualPaths = Arc<RwLock<HashMap<HarnessId, PathBuf>>>;
+
+pub fn new_shared_manual_paths() -> SharedManualPaths {
+    Arc::new(RwLock::new(HashMap::new()))
+}
+
+pub fn shared_manual_path_single(id: HarnessId, manual_path: Option<String>) -> SharedManualPaths {
+    let map = new_shared_manual_paths();
+    if let Some(raw) = manual_path {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            map.write().unwrap().insert(id, expand_tilde_path(trimmed));
+        }
+    }
+    map
+}
+
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
 
 #[derive(Debug, Error)]
 pub enum AdapterError {

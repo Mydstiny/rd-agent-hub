@@ -27,7 +27,7 @@ use hub_proto::{
     HubHelloParams, HubHelloResult, HubInfo, HubStateResult, HubUpdatedEvent, MAX_WATCHED_SESSIONS,
     MethodName, NormMode, OpReadParams, OpReadResult, OpState, PROTOCOL_VERSION, PairAddress,
     ProjectBrowseEntry, ProjectBrowseParams, ProjectBrowseResult, ProjectListResult, ProtocolRange,
-    QueueMode, QuotaReadParams, ServerFrame, SessionSummary, SessionUpsertedEvent,
+    QueueMode, QuotaReadParams, ResponseTag, ServerFrame, SessionSummary, SessionUpsertedEvent,
     SessionWatchParams, WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED,
     WS_HUB_IDLE_TIMEOUT_SECS, WS_PING_INTERVAL_SECS,
 };
@@ -38,10 +38,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast, watch};
 use ulid::Ulid;
 
 pub const DEFAULT_OUTBOUND_QUEUE_CAP: usize = 1024;
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub const DEFAULT_MAX_UNAUTH_CONNECTIONS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeTuning {
@@ -52,6 +54,16 @@ pub struct RuntimeTuning {
     pub pair_finish_poll_timeout: Duration,
     pub spectate_stop_grace: Duration,
     pub skip_login_env_capture: bool,
+    pub http_header_read_timeout: Duration,
+    pub http_unauth_body_timeout: Duration,
+    pub http_pair_finish_timeout: Duration,
+    pub http_blob_upload_timeout: Duration,
+    pub max_concurrent_connections: usize,
+    pub max_unauth_connections: usize,
+    pub interrupt_timeout: Duration,
+    pub idle_session_timeout: Duration,
+    pub defer_initial_probes: bool,
+    pub enable_maintenance_loop: bool,
 }
 
 impl Default for RuntimeTuning {
@@ -66,6 +78,16 @@ impl Default for RuntimeTuning {
             ),
             spectate_stop_grace: Duration::from_secs(30),
             skip_login_env_capture: false,
+            http_header_read_timeout: Duration::from_secs(10),
+            http_unauth_body_timeout: Duration::from_secs(10),
+            http_pair_finish_timeout: Duration::from_secs(30),
+            http_blob_upload_timeout: Duration::from_secs(60),
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            max_unauth_connections: DEFAULT_MAX_UNAUTH_CONNECTIONS,
+            interrupt_timeout: Duration::from_secs(5),
+            idle_session_timeout: Duration::from_secs(600),
+            defer_initial_probes: false,
+            enable_maintenance_loop: true,
         }
     }
 }
@@ -74,6 +96,7 @@ impl Default for RuntimeTuning {
 pub struct RequestContext {
     pub conn_id: String,
     pub device: DeviceRecord,
+    pub peer_fingerprint: String,
     pub matched_next_cert: bool,
     pub scope: ConnectionScope,
     pub locale: String,
@@ -87,6 +110,8 @@ pub enum OutboundMsg {
 
 struct OutboundQueueInner {
     items: VecDeque<OutboundMsg>,
+    live_paused: bool,
+    buffered_live: Vec<(u64, String)>,
     closed: bool,
     capacity: usize,
 }
@@ -103,6 +128,8 @@ impl OutboundQueue {
         Self {
             inner: Mutex::new(OutboundQueueInner {
                 items: VecDeque::with_capacity(capacity.min(1024)),
+                live_paused: false,
+                buffered_live: Vec::new(),
                 closed: false,
                 capacity: capacity.max(1),
             }),
@@ -110,8 +137,43 @@ impl OutboundQueue {
         }
     }
 
-    pub fn push_frame(&self, text: String, is_delta: bool) -> bool {
+    /// Buffers incoming live broadcast events until `release_live` is called after `hub.hello` + replay (P1-02).
+    pub fn pause_live(&self) {
+        self.inner.lock().unwrap().live_paused = true;
+    }
+
+    pub fn push_live_event(&self, seq: u64, text: String) -> bool {
         let mut guard = self.inner.lock().unwrap();
+        if guard.closed {
+            return false;
+        }
+        if guard.live_paused {
+            if guard.buffered_live.len() < guard.capacity.saturating_mul(2) {
+                guard.buffered_live.push((seq, text));
+            }
+            return true;
+        }
+        let ok = Self::push_locked(&mut guard, text, false);
+        drop(guard);
+        self.notify.notify_one();
+        ok
+    }
+
+    /// Flushes buffered live events strictly after `max_replayed_seq` in order (deduplicating `seq <= max_replayed_seq`).
+    pub fn release_live(&self, max_replayed_seq: u64) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.live_paused = false;
+        let buffered = std::mem::take(&mut guard.buffered_live);
+        for (seq, text) in buffered {
+            if seq > max_replayed_seq && !guard.closed {
+                Self::push_locked(&mut guard, text, false);
+            }
+        }
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn push_locked(guard: &mut OutboundQueueInner, text: String, is_delta: bool) -> bool {
         if guard.closed {
             return false;
         }
@@ -127,15 +189,19 @@ impl OutboundQueue {
                     code: WS_CLOSE_BACKPRESSURE,
                     reason: "outbound queue overflow".to_string(),
                 });
-                drop(guard);
-                self.notify.notify_one();
                 return false;
             }
         }
         guard.items.push_back(OutboundMsg::Frame { text, is_delta });
+        true
+    }
+
+    pub fn push_frame(&self, text: String, is_delta: bool) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let ok = Self::push_locked(&mut guard, text, is_delta);
         drop(guard);
         self.notify.notify_one();
-        true
+        ok
     }
 
     pub fn push_close(&self, code: u16, reason: impl Into<String>) {
@@ -190,8 +256,10 @@ impl OutboundQueue {
 pub struct ConnectionHandle {
     pub conn_id: String,
     pub device_id: String,
+    pub peer_fingerprint: String,
     pub scope: ConnectionScope,
     pub outbound: Arc<OutboundQueue>,
+    pub cancel_tx: watch::Sender<bool>,
     pub watched: RwLock<HashSet<String>>,
 }
 
@@ -220,11 +288,13 @@ pub struct HubRuntime {
     pub blobs: BlobStore,
     pub host_name: RwLock<String>,
     pub login_env: RwLock<LoginEnv>,
+    pub manual_paths: hub_adapters::SharedManualPaths,
     pub adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>>,
     pub(crate) harness_cache: RwLock<Vec<HarnessInfo>>,
     pub(crate) doctor_cache: RwLock<Vec<DoctorHarnessReport>>,
     pub(crate) connections: RwLock<HashMap<ConnKey, Arc<ConnectionHandle>>>,
-    pub(crate) inflight_ops: Mutex<HashMap<(String, String), Arc<Notify>>>,
+    pub(crate) device_revocations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pub(crate) inflight_ops: Mutex<HashMap<(String, String), watch::Sender<bool>>>,
     pub(crate) sessions: SessionManager,
     pub(crate) spectate: SpectateManager,
     pub texthelper: Arc<hub_texthelper::TextHelperManager>,
@@ -232,6 +302,17 @@ pub struct HubRuntime {
     pub tuning: RuntimeTuning,
     pub(crate) bound_port: AtomicU64,
     pub(crate) quota_refresh_at: Mutex<HashMap<HarnessId, std::time::Instant>>,
+    pub(crate) ui_notify_tx: broadcast::Sender<()>,
+    server_status: RwLock<(bool, Option<String>)>,
+    pub(crate) maintenance_shutdown: watch::Sender<bool>,
+    maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    _instance_lock: crate::ipc::InstanceLock,
+}
+
+impl Drop for HubRuntime {
+    fn drop(&mut self) {
+        let _ = self.maintenance_shutdown.send(true);
+    }
 }
 
 impl HubRuntime {
@@ -257,8 +338,13 @@ impl HubRuntime {
         texthelper: Arc<hub_texthelper::TextHelperManager>,
     ) -> HubResult<Arc<Self>> {
         paths.ensure_and_validate()?;
+        let instance_lock = crate::ipc::InstanceLock::try_acquire(&paths)?;
         let config = HubConfig::load_or_create(&paths)?;
         let db = Database::open(&paths.db_file())?;
+        // Only the primary daemon holding the exclusive InstanceLock recovers orphaned in-flight receipts
+        // and resets zombie managed/running sessions from prior unclean termination (P1-05).
+        let _ = db.recover_inflight_receipts()?;
+        let _ = db.reset_zombie_sessions()?;
         let pki = PkiManager::load_or_init(&paths, &db)?;
         let compat = CompatMatrix::load_default();
         let blobs = BlobStore::new(&paths);
@@ -268,45 +354,47 @@ impl HubRuntime {
             capture_login_env().await
         };
 
+        let manual_paths = hub_adapters::new_shared_manual_paths();
+        {
+            let mut mp = manual_paths.write().unwrap();
+            for hid in crate::probe::REAL_HARNESSES {
+                if let Some(p) = config.manual_harness_path(hid) {
+                    mp.insert(hid, expand_tilde(p));
+                }
+            }
+        }
+
         let mut adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>> = HashMap::new();
         adapters.insert(
             HarnessId::Codex,
-            Arc::new(hub_adapters::codex::CodexAdapter::new(
-                config
-                    .manual_harness_path(HarnessId::Codex)
-                    .map(ToString::to_string),
+            Arc::new(hub_adapters::codex::CodexAdapter::with_shared_manual_paths(
+                Arc::clone(&manual_paths),
             )),
         );
         adapters.insert(
             HarnessId::Claude,
-            Arc::new(hub_adapters::claude::ClaudeAdapter::new(
-                config
-                    .manual_harness_path(HarnessId::Claude)
-                    .map(ToString::to_string),
-            )),
+            Arc::new(
+                hub_adapters::claude::ClaudeAdapter::with_shared_manual_paths(Arc::clone(
+                    &manual_paths,
+                )),
+            ),
         );
         adapters.insert(
             HarnessId::Pi,
-            Arc::new(hub_adapters::pi::PiAdapter::new(
-                config
-                    .manual_harness_path(HarnessId::Pi)
-                    .map(ToString::to_string),
+            Arc::new(hub_adapters::pi::PiAdapter::with_shared_manual_paths(
+                Arc::clone(&manual_paths),
             )),
         );
         adapters.insert(
             HarnessId::Agy,
-            Arc::new(hub_adapters::agy::AgyAdapter::new(
-                config
-                    .manual_harness_path(HarnessId::Agy)
-                    .map(ToString::to_string),
+            Arc::new(hub_adapters::agy::AgyAdapter::with_shared_manual_paths(
+                Arc::clone(&manual_paths),
             )),
         );
         adapters.insert(
             HarnessId::Dsh,
-            Arc::new(hub_adapters::dsh::DshAdapter::new(
-                config
-                    .manual_harness_path(HarnessId::Dsh)
-                    .map(ToString::to_string),
+            Arc::new(hub_adapters::dsh::DshAdapter::with_shared_manual_paths(
+                Arc::clone(&manual_paths),
             )),
         );
         #[cfg(feature = "dev-echo")]
@@ -322,6 +410,11 @@ impl HubRuntime {
 
         let bound_port = config.port;
         let spectate_grace = tuning.spectate_stop_grace;
+        let defer_probes = tuning.defer_initial_probes;
+        let enable_maint = tuning.enable_maintenance_loop;
+        let (ui_notify_tx, _) = broadcast::channel(64);
+        let (maintenance_shutdown, _) = watch::channel(false);
+
         let rt = Arc::new(Self {
             paths,
             config: RwLock::new(config),
@@ -332,10 +425,12 @@ impl HubRuntime {
             blobs,
             host_name: RwLock::new(local_host_name()),
             login_env: RwLock::new(login_env),
+            manual_paths,
             adapters,
             harness_cache: RwLock::new(Vec::new()),
             doctor_cache: RwLock::new(Vec::new()),
             connections: RwLock::new(HashMap::new()),
+            device_revocations: Mutex::new(HashMap::new()),
             inflight_ops: Mutex::new(HashMap::new()),
             sessions: SessionManager::new(),
             spectate: SpectateManager::new(spectate_grace),
@@ -344,18 +439,159 @@ impl HubRuntime {
             tuning,
             bound_port: AtomicU64::new(u64::from(bound_port)),
             quota_refresh_at: Mutex::new(HashMap::new()),
+            ui_notify_tx,
+            server_status: RwLock::new((false, None)),
+            maintenance_shutdown,
+            maintenance_handle: Mutex::new(None),
+            _instance_lock: instance_lock,
         });
 
-        rt.refresh_probes().await;
+        if defer_probes {
+            let rt_bg = Arc::clone(&rt);
+            tokio::spawn(async move {
+                rt_bg.refresh_probes().await;
+                let _ = rt_bg.sync_local_sessions().await;
+            });
+        } else {
+            rt.refresh_probes().await;
+        }
+
+        if enable_maint {
+            rt.spawn_maintenance_loop();
+        }
         Ok(rt)
+    }
+
+    fn spawn_maintenance_loop(self: &Arc<Self>) {
+        let rt_weak = Arc::downgrade(self);
+        let mut shutdown_rx = self.maintenance_shutdown.subscribe();
+        let defer_probes = self.tuning.defer_initial_probes;
+        let idle_timeout = self.tuning.idle_session_timeout;
+
+        let handle = tokio::spawn(async move {
+            if !defer_probes && let Some(rt) = rt_weak.upgrade() {
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = rt.sync_local_sessions() => {}
+                }
+            }
+
+            let mut ext_tick = tokio::time::interval(Duration::from_secs(5));
+            ext_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ext_tick.tick().await;
+
+            let mut maint_tick = tokio::time::interval(Duration::from_secs(60));
+            maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            maint_tick.tick().await;
+
+            let mut quota_tick = tokio::time::interval(Duration::from_secs(600));
+            quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            quota_tick.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ext_tick.tick() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        if rt.active_connection_count() > 0 {
+                            tokio::select! {
+                                biased;
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = rt.poll_external_activity() => {}
+                            }
+                        }
+                    }
+                    _ = maint_tick.tick() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        tokio::select! {
+                            biased;
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = async {
+                                let _ = rt.sync_local_sessions().await;
+                                let _ = rt.evict_idle_managed_sessions(idle_timeout).await;
+                                let _ = rt.cleanup_unused_blobs();
+                                let _ = rt.cleanup_old_checkpoints().await;
+                                crate::cleanup_old_logs(&rt.paths, 7);
+                                let _ = rt.pki.renew_server_cert_if_needed(&rt.paths);
+                            } => {}
+                        }
+                    }
+                    _ = quota_tick.tick() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        if rt.active_connection_count() > 0 {
+                            tokio::select! {
+                                biased;
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = rt.refresh_all_quotas_passive() => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        *self.maintenance_handle.lock().unwrap() = Some(handle);
+    }
+
+    /// Gracefully stops background maintenance tasks and closes all managed live sessions.
+    pub async fn shutdown(&self) {
+        let _ = self.maintenance_shutdown.send(true);
+        let handle = self.maintenance_handle.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        self.close_all_sessions().await;
     }
 
     pub fn set_bound_port(&self, port: u16) {
         self.bound_port.store(u64::from(port), Ordering::SeqCst);
+        self.notify_ui_changed();
     }
 
     pub fn current_port(&self) -> u16 {
         self.bound_port.load(Ordering::SeqCst) as u16
+    }
+
+    pub fn set_server_status(&self, listening: bool, error: Option<String>) {
+        *self.server_status.write().unwrap() = (listening, error);
+        self.notify_ui_changed();
+    }
+
+    pub fn server_status(&self) -> (bool, Option<String>) {
+        self.server_status.read().unwrap().clone()
+    }
+
+    pub fn subscribe_ui_updates(&self) -> broadcast::Receiver<()> {
+        self.ui_notify_tx.subscribe()
+    }
+
+    pub fn notify_ui_changed(&self) {
+        let _ = self.ui_notify_tx.send(());
+    }
+
+    pub async fn active_session_devices(&self) -> HashMap<String, String> {
+        self.sessions.active_session_devices().await
     }
 
     pub fn host_name(&self) -> String {
@@ -364,9 +600,14 @@ impl HubRuntime {
 
     pub fn set_host_name(&self, name: impl Into<String>) {
         *self.host_name.write().unwrap() = name.into();
+        self.notify_ui_changed();
     }
 
     pub async fn refresh_probes(&self) {
+        if !self.tuning.skip_login_env_capture {
+            let fresh_env = capture_login_env().await;
+            *self.login_env.write().unwrap() = fresh_env;
+        }
         let cfg = self.config.read().unwrap().clone();
         let env = self.login_env.read().unwrap().clone();
         let (infos, reports) = probe_all_harnesses(&cfg, &self.compat, &env, &self.adapters).await;
@@ -380,6 +621,7 @@ impl HubRuntime {
 
         *self.harness_cache.write().unwrap() = infos;
         *self.doctor_cache.write().unwrap() = reports;
+        self.notify_ui_changed();
     }
 
     pub async fn get_harness_info(&self, id: HarnessId) -> HubResult<HarnessInfo> {
@@ -413,7 +655,7 @@ impl HubRuntime {
     }
 
     pub fn list_quotas(&self) -> HubResult<Vec<hub_proto::Quota>> {
-        self.db.list_quotas()
+        self.list_enriched_quotas(None)
     }
 
     pub fn list_sessions_summary(&self) -> HubResult<Vec<SessionSummary>> {
@@ -429,6 +671,7 @@ impl HubRuntime {
         validate_device_name(name)?;
         self.db.rename_device(device_id, name.trim())?;
         let _ = self.publish_hub_updated();
+        self.notify_ui_changed();
         Ok(())
     }
 
@@ -445,15 +688,105 @@ impl HubRuntime {
                 "root path must be a directory".to_string(),
             ));
         }
+        // Prevent adding Hub's own data directory or any ancestor of it (protects ca.key & hub.sqlite; P2-08).
+        let hub_root =
+            fs::canonicalize(self.paths.root()).unwrap_or_else(|_| self.paths.root().to_path_buf());
+        if canon == hub_root || canon.starts_with(&hub_root) || hub_root.starts_with(&canon) {
+            return Err(HubError::Config(
+                "cannot add Hub data directory or an ancestor directory as a project root"
+                    .to_string(),
+            ));
+        }
         self.db.add_root(&canon.to_string_lossy(), now_ms())?;
         let _ = self.publish_hub_updated();
+        self.notify_ui_changed();
         Ok(canon)
     }
 
-    pub fn remove_root(&self, path: &std::path::Path) -> HubResult<bool> {
+    pub async fn remove_root(&self, path: &std::path::Path) -> HubResult<bool> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let removed = self.db.remove_root(&canon.to_string_lossy())?;
+        let mut removed = self.db.remove_root(&canon.to_string_lossy())?;
+        if !removed {
+            removed = self.db.remove_root(&path.to_string_lossy())?;
+        }
         if removed {
+            let allowed_roots: Vec<PathBuf> = self
+                .db
+                .list_roots()?
+                .into_iter()
+                .filter_map(|r| fs::canonicalize(r).ok())
+                .collect();
+
+            // Close any active managed sessions whose project path is no longer within allowed roots.
+            let affected_sids: Vec<String> = {
+                let guard = self.sessions.managed.lock().await;
+                let mut to_close = Vec::new();
+                for sid in guard.keys() {
+                    let still_allowed = self
+                        .db
+                        .get_session(sid)
+                        .ok()
+                        .flatten()
+                        .and_then(|row| self.db.get_project(&row.project_id).ok().flatten())
+                        .and_then(|pr| fs::canonicalize(&pr.path).ok())
+                        .is_some_and(|p| allowed_roots.iter().any(|r| p.starts_with(r)));
+                    if !still_allowed {
+                        to_close.push(sid.clone());
+                    }
+                }
+                to_close
+            };
+
+            for sid in &affected_sids {
+                if let Some(sess) = self.sessions.managed.lock().await.remove(sid) {
+                    sess.close_live(true).await;
+                    let summary = {
+                        let mut st = sess.state.lock().unwrap();
+                        st.summary.control = hub_proto::SessionControl::Resumable;
+                        st.summary.status = hub_proto::SessionStatus::Idle;
+                        st.summary.live = None;
+                        st.summary.updated_at = now_ms();
+                        st.summary.clone()
+                    };
+                    let _ = self.db.upsert_session(&sess.native_id, &summary, false);
+                    let _ = self.publish_session_upserted(&summary);
+                }
+                let _ = self.spectate.stop(sid).await;
+            }
+
+            // Also stop spectate & remove from watched sets for any non-managed sessions outside remaining roots.
+            let all_outside_sids: HashSet<String> = self
+                .db
+                .list_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| {
+                    let allowed = self
+                        .db
+                        .get_project(&row.project_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|pr| fs::canonicalize(&pr.path).ok())
+                        .is_some_and(|p| allowed_roots.iter().any(|r| p.starts_with(r)));
+                    !allowed
+                })
+                .map(|row| row.sid)
+                .collect();
+
+            for sid in &all_outside_sids {
+                let _ = self.spectate.stop(sid).await;
+            }
+            if !all_outside_sids.is_empty() {
+                let conns: Vec<Arc<ConnectionHandle>> = {
+                    let map = self.connections.read().unwrap();
+                    map.values().cloned().collect()
+                };
+                for conn in conns {
+                    let mut watched = conn.watched.write().unwrap();
+                    watched.retain(|sid| !all_outside_sids.contains(sid));
+                }
+            }
+
             let _ = self.publish_hub_updated();
         }
         Ok(removed)
@@ -588,6 +921,53 @@ impl HubRuntime {
         };
         cfg.save(&self.paths)?;
         let _ = self.publish_hub_updated();
+        self.notify_ui_changed();
+        Ok(())
+    }
+
+    pub fn set_port(&self, port: u16) -> HubResult<()> {
+        if port < 1024 {
+            return Err(HubError::Config(
+                "port must be between 1024 and 65535".to_string(),
+            ));
+        }
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.port = port;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        self.notify_ui_changed();
+        Ok(())
+    }
+
+    pub fn set_log_level(&self, level: impl Into<String>) -> HubResult<()> {
+        let lvl = level.into().trim().to_ascii_lowercase();
+        if !matches!(lvl.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+            return Err(HubError::Config(format!("invalid log level: {lvl}")));
+        }
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.log_level = lvl;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        self.notify_ui_changed();
+        Ok(())
+    }
+
+    pub fn set_language(&self, lang: impl Into<String>) -> HubResult<()> {
+        let l = lang.into().trim().to_string();
+        if !matches!(l.as_str(), "system" | "zh-CN" | "en") {
+            return Err(HubError::Config(format!("unsupported language: {l}")));
+        }
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            guard.language = l;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        self.notify_ui_changed();
         Ok(())
     }
 
@@ -616,23 +996,43 @@ impl HubRuntime {
             let val = serde_json::to_value(HarnessUpdatedEvent { harness })?;
             let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
         }
+        self.notify_ui_changed();
         Ok(())
     }
 
     pub async fn set_harness_path(&self, id: HarnessId, path: String) -> HubResult<()> {
+        let trimmed = path.trim().to_string();
+        if !trimmed.is_empty() {
+            let expanded = expand_tilde(&trimmed);
+            if !crate::probe::is_executable_file(&expanded) {
+                return Err(HubError::Config(format!(
+                    "harness executable not found or not executable: {}",
+                    expanded.display()
+                )));
+            }
+        }
         let key = HubConfig::harness_key(id).to_string();
         let cfg = {
             let mut guard = self.config.write().unwrap();
             let entry = guard.harness.entry(key).or_default();
-            entry.path = path;
+            entry.path = trimmed.clone();
             guard.clone()
         };
         cfg.save(&self.paths)?;
+        {
+            let mut mp = self.manual_paths.write().unwrap();
+            if trimmed.is_empty() {
+                mp.remove(&id);
+            } else {
+                mp.insert(id, expand_tilde(&trimmed));
+            }
+        }
         self.refresh_probes().await;
         if let Ok(harness) = self.get_harness_info(id).await {
             let val = serde_json::to_value(HarnessUpdatedEvent { harness })?;
             let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
         }
+        self.notify_ui_changed();
         Ok(())
     }
 
@@ -660,11 +1060,15 @@ impl HubRuntime {
     }
 
     pub fn approve_pending_pair(&self, pair_id: &str) -> HubResult<()> {
-        self.pairing.approve_pending_pair(pair_id)
+        let res = self.pairing.approve_pending_pair(pair_id);
+        self.notify_ui_changed();
+        res
     }
 
     pub fn deny_pending_pair(&self, pair_id: &str) -> HubResult<()> {
-        self.pairing.deny_pending_pair(pair_id)
+        let res = self.pairing.deny_pending_pair(pair_id);
+        self.notify_ui_changed();
+        res
     }
 
     pub fn advertised_addresses(&self) -> Vec<PairAddress> {
@@ -737,7 +1141,56 @@ impl HubRuntime {
         Ok((dev, is_next))
     }
 
-    /// Revokes a device, immediately emits `device.revoked`, and closes all its active WS connections with code `4003`.
+    /// Subscribes to immediate revocation signals for a `device_id`.
+    /// Callers MUST also verify DB state after subscribing to avoid check-then-subscribe races.
+    pub fn subscribe_device_revocation(&self, device_id: &str) -> watch::Receiver<bool> {
+        let mut map = self.device_revocations.lock().unwrap();
+        if let Some(tx) = map.get(device_id) {
+            return tx.subscribe();
+        }
+        let already_revoked = self
+            .db
+            .get_device(device_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.revoked);
+        let (tx, rx) = watch::channel(already_revoked);
+        map.insert(device_id.to_string(), tx);
+        rx
+    }
+
+    /// Re-verifies that `device_id` exists, is not revoked, that `peer_fingerprint` matches
+    /// either the active or pending-next certificate fingerprint, and that the matching cert
+    /// has not expired.
+    pub fn verify_device_fingerprint_active(
+        &self,
+        device_id: &str,
+        peer_fingerprint: &str,
+    ) -> Result<(DeviceRecord, bool), DeviceAuthErrorCode> {
+        let Ok(Some(dev)) = self.db.get_device(device_id) else {
+            return Err(DeviceAuthErrorCode::DeviceUnknown);
+        };
+        if dev.revoked {
+            return Err(DeviceAuthErrorCode::DeviceRevoked);
+        }
+        let now = now_ms();
+        if dev.fingerprint == peer_fingerprint {
+            if dev.expires_at <= now {
+                return Err(DeviceAuthErrorCode::DeviceExpired);
+            }
+            return Ok((dev, false));
+        }
+        if dev.next_fingerprint.as_deref() == Some(peer_fingerprint) {
+            if dev.next_expires_at.unwrap_or(0) <= now {
+                return Err(DeviceAuthErrorCode::DeviceExpired);
+            }
+            return Ok((dev, true));
+        }
+        Err(DeviceAuthErrorCode::DeviceUnknown)
+    }
+
+    /// Revokes a device, immediately emits `device.revoked` + `Close(4003)` on active WS
+    /// connections, and triggers per-device revocation cancellation so read loops & uploads abort.
     pub fn revoke_device(&self, device_id: &str) -> HubResult<bool> {
         let changed = self.db.revoke_device(device_id)?;
         self.texthelper.release_for_device(device_id);
@@ -763,7 +1216,9 @@ impl HubRuntime {
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
 
-        for conn in targets {
+        // Enqueue `device.revoked` + Close(4003) BEFORE waking cancel channels so the
+        // outbound queue always carries the revocation event before closing.
+        for conn in &targets {
             if conn.scope == ConnectionScope::Full {
                 conn.outbound.push_frame_then_close(
                     revoked_text.clone(),
@@ -774,7 +1229,40 @@ impl HubRuntime {
                 conn.outbound.push_close(WS_CLOSE_REVOKED, "device revoked");
             }
         }
+        {
+            let mut map = self.device_revocations.lock().unwrap();
+            let tx = map
+                .entry(device_id.to_string())
+                .or_insert_with(|| watch::channel(true).0);
+            let _ = tx.send(true);
+        }
+        for conn in targets {
+            let _ = conn.cancel_tx.send(true);
+        }
+        self.notify_ui_changed();
         Ok(changed)
+    }
+
+    /// Kicks all active connections of `device_id` that were authenticated with an older certificate
+    /// fingerprint once a renewed certificate has been promoted.
+    fn kick_device_stale_cert_connections(&self, device_id: &str, active_fingerprint: &str) {
+        let stale: Vec<Arc<ConnectionHandle>> = {
+            let mut map = self.connections.write().unwrap();
+            let keys: Vec<ConnKey> = map
+                .iter()
+                .filter(|(k, v)| {
+                    k.device_id == device_id && v.peer_fingerprint != active_fingerprint
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for conn in stale {
+            self.texthelper.release_for_connection(&conn.conn_id);
+            conn.outbound
+                .push_close(WS_CLOSE_REPLACED, "certificate rotated");
+            let _ = conn.cancel_tx.send(true);
+        }
     }
 
     pub fn register_connection(&self, handle: Arc<ConnectionHandle>) {
@@ -786,7 +1274,9 @@ impl HubRuntime {
         if let Some(old) = prev {
             old.outbound
                 .push_close(WS_CLOSE_REPLACED, "replaced by newer connection");
+            let _ = old.cancel_tx.send(true);
         }
+        self.notify_ui_changed();
     }
 
     pub fn unregister_connection(&self, device_id: &str, scope: ConnectionScope, conn_id: &str) {
@@ -796,6 +1286,8 @@ impl HubRuntime {
         if map.get(&key).is_some_and(|c| c.conn_id == conn_id) {
             map.remove(&key);
         }
+        drop(map);
+        self.notify_ui_changed();
     }
 
     pub fn active_connection_count(&self) -> usize {
@@ -853,6 +1345,7 @@ impl HubRuntime {
             );
         }
         self.dispatch_stored_event(&stored);
+        self.notify_ui_changed();
         Ok(stored)
     }
 
@@ -906,18 +1399,47 @@ impl HubRuntime {
         }
     }
 
-    fn dispatch_stored_event(&self, ev: &StoredEvent) {
+    fn format_stored_event_for_device(
+        &self,
+        ev: &StoredEvent,
+        device_cap: Option<NormMode>,
+    ) -> Option<String> {
+        let body = if ev.kind == EventKind::HubUpdated {
+            let mut parsed: HubUpdatedEvent = serde_json::from_value(ev.body.clone()).ok()?;
+            parsed.hub.cap = self.effective_cap_for(device_cap);
+            serde_json::to_value(parsed).ok()?
+        } else {
+            ev.body.clone()
+        };
         let frame = ServerFrame::Event {
             t: EventTag::Ev,
             seq: ev.seq,
             ts: ev.ts,
             k: ev.kind,
             sid: ev.sid.clone(),
-            d: ev.body.clone(),
+            d: body,
         };
-        let Ok(text) = serde_json::to_string(&frame) else {
+        serde_json::to_string(&frame).ok()
+    }
+
+    fn dispatch_stored_event(&self, ev: &StoredEvent) {
+        let is_hub_updated = ev.kind == EventKind::HubUpdated;
+        let shared_text = if is_hub_updated {
+            None
+        } else {
+            let frame = ServerFrame::Event {
+                t: EventTag::Ev,
+                seq: ev.seq,
+                ts: ev.ts,
+                k: ev.kind,
+                sid: ev.sid.clone(),
+                d: ev.body.clone(),
+            };
+            serde_json::to_string(&frame).ok()
+        };
+        if !is_hub_updated && shared_text.is_none() {
             return;
-        };
+        }
         let is_index =
             ev.kind.is_index_level() || (ev.kind == EventKind::SyncReset && ev.sid.is_none());
 
@@ -937,20 +1459,39 @@ impl HubRuntime {
                     continue;
                 }
             }
-            conn.outbound.push_frame(text.clone(), false);
+            let text = if is_hub_updated {
+                let dev_cap = self
+                    .db
+                    .get_device(&conn.device_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|d| d.cap);
+                let Some(t) = self.format_stored_event_for_device(ev, dev_cap) else {
+                    continue;
+                };
+                t
+            } else {
+                shared_text.clone().unwrap()
+            };
+            conn.outbound.push_live_event(ev.seq, text);
         }
     }
 
-    /// Executes `hub.hello`, performs protocol negotiation, promotes renewed certs,
-    /// registers connection (closing duplicate with 4001), and returns `(result, replay_frames)`.
+    /// Executes `hub.hello`, performs protocol negotiation, re-verifies device revocation/expiry,
+    /// atomically promotes renewed certs (kicking stale-cert connections), pauses live broadcast,
+    /// enqueues `hello` response + `replay_frames` in strict order, and releases deduplicated live events (P1-02).
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_hub_hello(
         &self,
         conn_id: &str,
+        req_id: &str,
         device: &mut DeviceRecord,
+        peer_fingerprint: &str,
         matched_next_cert: bool,
         outbound: Arc<OutboundQueue>,
+        cancel_tx: watch::Sender<bool>,
         params: HubHelloParams,
-    ) -> HubResult<(HubHelloResult, ConnectionScope, String, Vec<String>)> {
+    ) -> HubResult<(ConnectionScope, String)> {
         if params.protocol.min > PROTOCOL_VERSION || params.protocol.max < PROTOCOL_VERSION {
             return Err(HubError::protocol(
                 ErrorCode::ProtocolUnsupported,
@@ -961,48 +1502,86 @@ impl HubRuntime {
             ));
         }
 
-        // Promote renewed certificate on first successful hub.hello (02-protocol.md section 8.1)
-        if matched_next_cert
-            && self.db.promote_device_next_cert(&device.id)?
-            && let Some(refreshed) = self.db.get_device(&device.id)?
+        // Re-verify device is not revoked, not expired, and still matches peer_fingerprint
+        // (closes pre-hello revocation / expiry race window).
+        let (fresh_dev, is_next) = self
+            .verify_device_fingerprint_active(&device.id, peer_fingerprint)
+            .map_err(|code| {
+                HubError::protocol(
+                    ErrorCode::Forbidden,
+                    match code {
+                        DeviceAuthErrorCode::DeviceRevoked => "device has been revoked",
+                        DeviceAuthErrorCode::DeviceExpired => "device certificate has expired",
+                        DeviceAuthErrorCode::DeviceUnknown => {
+                            "device certificate is no longer valid"
+                        }
+                    },
+                )
+            })?;
+        *device = fresh_dev;
+
+        // Promote renewed certificate conditionally on first successful hub.hello (02-protocol.md section 8.1)
+        if (matched_next_cert || is_next)
+            && self
+                .db
+                .promote_device_next_cert(&device.id, peer_fingerprint)?
         {
-            *device = refreshed;
+            self.kick_device_stale_cert_connections(&device.id, peer_fingerprint);
+            if let Some(refreshed) = self.db.get_device(&device.id)? {
+                *device = refreshed;
+            }
         }
         let _ = self.db.touch_device_last_seen(&device.id, now_ms());
 
         let scope = params.scope.unwrap_or(ConnectionScope::Full);
         let locale = params.client.locale.clone();
 
-        // Register connection BEFORE reading replay seq to ensure live stream continuity
+        // Pause live broadcasts BEFORE registering connection so no live event can overtake
+        // the `hub.hello` response or `replay_frames` (P1-02).
+        outbound.pause_live();
         let handle = Arc::new(ConnectionHandle {
             conn_id: conn_id.to_string(),
             device_id: device.id.clone(),
+            peer_fingerprint: peer_fingerprint.to_string(),
             scope,
-            outbound,
+            outbound: Arc::clone(&outbound),
+            cancel_tx,
             watched: RwLock::new(HashSet::new()),
         });
         self.register_connection(handle);
 
+        // Re-verify after registration to close any concurrent revocation race window.
+        if self
+            .verify_device_fingerprint_active(&device.id, peer_fingerprint)
+            .is_err()
+        {
+            self.unregister_connection(&device.id, scope, conn_id);
+            outbound.release_live(u64::MAX);
+            return Err(HubError::protocol(
+                ErrorCode::Forbidden,
+                "device revoked or expired during handshake",
+            ));
+        }
+
         let current_seq = self.db.current_event_seq()?;
+        let mut max_replayed_seq = current_seq;
         let mut replay_frames = Vec::new();
         let resume_ok = if scope == ConnectionScope::Full {
             if let Some(resume) = params.resume {
                 match self.db.events_since(resume.seq)? {
                     Some(events) => {
                         for ev in events {
+                            if ev.seq > max_replayed_seq {
+                                max_replayed_seq = ev.seq;
+                            }
                             // Only index-level events (and global sync.reset) are pushed before session.watch
                             let is_index = ev.kind.is_index_level()
                                 || (ev.kind == EventKind::SyncReset && ev.sid.is_none());
-                            if is_index {
-                                let frame = ServerFrame::Event {
-                                    t: EventTag::Ev,
-                                    seq: ev.seq,
-                                    ts: ev.ts,
-                                    k: ev.kind,
-                                    sid: ev.sid,
-                                    d: ev.body,
-                                };
-                                replay_frames.push(serde_json::to_string(&frame)?);
+                            if is_index
+                                && let Some(text) =
+                                    self.format_stored_event_for_device(&ev, device.cap)
+                            {
+                                replay_frames.push(text);
                             }
                         }
                         true
@@ -1019,7 +1598,7 @@ impl HubRuntime {
         let (harnesses, quotas) = if scope == ConnectionScope::Full {
             (
                 self.harness_cache.read().unwrap().clone(),
-                self.db.list_quotas()?,
+                self.list_enriched_quotas(None)?,
             )
         } else {
             (Vec::new(), Vec::new())
@@ -1035,11 +1614,24 @@ impl HubRuntime {
             },
             harnesses,
             quotas,
-            seq: current_seq,
+            seq: max_replayed_seq,
             resume: HelloResumeResult { ok: resume_ok },
         };
 
-        Ok((result, scope, locale, replay_frames))
+        let hello_frame = ServerFrame::Response {
+            t: ResponseTag::Res,
+            id: req_id.to_string(),
+            ok: true,
+            r: Some(serde_json::to_value(result)?),
+            e: None,
+        };
+        outbound.push_frame(serde_json::to_string(&hello_frame)?, false);
+        for ev_text in replay_frames {
+            outbound.push_frame(ev_text, false);
+        }
+        outbound.release_live(max_replayed_seq);
+
+        Ok((scope, locale))
     }
 
     /// Dispatches an authenticated, post-hello RPC method with scope, role, cap, and idempotent receipt handling.
@@ -1059,17 +1651,29 @@ impl HubRuntime {
             });
         }
 
-        // Refresh latest device record from DB so live role/cap changes take effect immediately.
-        let latest_device = match self.db.get_device(&ctx.device.id) {
-            Ok(Some(d)) if !d.revoked => d,
-            _ => {
-                return Err(ErrorBody {
-                    code: ErrorCode::Forbidden,
-                    msg: "device not found or revoked".to_string(),
-                    data: None,
-                });
-            }
-        };
+        // Refresh latest device record from DB and re-verify revocation, expiry, and cert fingerprint
+        // so live revocation, expiry, cert rotation, and role/cap changes take effect immediately.
+        let (latest_device, _) =
+            match self.verify_device_fingerprint_active(&ctx.device.id, &ctx.peer_fingerprint) {
+                Ok(pair) => pair,
+                Err(code) => {
+                    return Err(ErrorBody {
+                        code: ErrorCode::Forbidden,
+                        msg: match code {
+                            DeviceAuthErrorCode::DeviceRevoked => {
+                                "device not found or revoked".to_string()
+                            }
+                            DeviceAuthErrorCode::DeviceExpired => {
+                                "device certificate has expired".to_string()
+                            }
+                            DeviceAuthErrorCode::DeviceUnknown => {
+                                "device certificate is no longer active".to_string()
+                            }
+                        },
+                        data: None,
+                    });
+                }
+            };
         let mut live_ctx = ctx.clone();
         live_ctx.device = latest_device;
 
@@ -1118,6 +1722,26 @@ impl HubRuntime {
         params: Value,
         op_id: &str,
     ) -> Result<Value, ErrorBody> {
+        struct InflightOpGuard {
+            rt: Arc<HubRuntime>,
+            key: (String, String),
+            tx: watch::Sender<bool>,
+        }
+        impl Drop for InflightOpGuard {
+            fn drop(&mut self) {
+                {
+                    let mut map = self.rt.inflight_ops.lock().unwrap();
+                    if map
+                        .get(&self.key)
+                        .is_some_and(|existing| existing.same_channel(&self.tx))
+                    {
+                        map.remove(&self.key);
+                    }
+                }
+                let _ = self.tx.send(true);
+            }
+        }
+
         let method_name = serde_json::to_value(method)
             .ok()
             .and_then(|v| v.as_str().map(ToString::to_string))
@@ -1125,8 +1749,9 @@ impl HubRuntime {
         let params_hash = sha256_hex(canonical_json(&params).as_bytes());
         let key = (ctx.device.id.clone(), op_id.to_string());
 
-        // Fast loop to either claim execution or wait for existing in-flight execution.
-        let notify_handle = loop {
+        // Lossless watch-channel loop: waiters can never miss a completion signal and losing
+        // racers can never delete the winner's key (P1-01).
+        let _inflight_guard = loop {
             match self.db.get_receipt(&ctx.device.id, op_id) {
                 Ok(Some(rec)) => {
                     if rec.params_hash != params_hash || rec.method != method_name {
@@ -1167,12 +1792,14 @@ impl HubRuntime {
                             });
                         }
                         OpState::Running => {
-                            let waiter = {
+                            let maybe_rx = {
                                 let map = self.inflight_ops.lock().unwrap();
-                                map.get(&key).cloned()
+                                map.get(&key).map(watch::Sender::subscribe)
                             };
-                            if let Some(n) = waiter {
-                                n.notified().await;
+                            if let Some(mut rx) = maybe_rx {
+                                if !*rx.borrow() {
+                                    let _ = rx.changed().await;
+                                }
                                 continue;
                             }
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1185,13 +1812,32 @@ impl HubRuntime {
                 Err(e) => return Err(e.into_error_body()),
             }
 
-            // Try to atomically claim the receipt row
-            let notify = Arc::new(Notify::new());
-            {
+            // Atomically claim the in-flight slot before touching SQLite.
+            let guard_or_waiter = {
                 let mut map = self.inflight_ops.lock().unwrap();
-                map.entry(key.clone())
-                    .or_insert_with(|| Arc::clone(&notify));
-            }
+                if let Some(existing) = map.get(&key) {
+                    Err(existing.subscribe())
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    map.insert(key.clone(), tx.clone());
+                    Ok(InflightOpGuard {
+                        rt: Arc::clone(self),
+                        key: key.clone(),
+                        tx,
+                    })
+                }
+            };
+
+            let guard = match guard_or_waiter {
+                Ok(g) => g,
+                Err(mut rx) => {
+                    if !*rx.borrow() {
+                        let _ = rx.changed().await;
+                    }
+                    continue;
+                }
+            };
+
             match self.db.insert_running_receipt(
                 &ctx.device.id,
                 op_id,
@@ -1199,14 +1845,14 @@ impl HubRuntime {
                 &params_hash,
                 now_ms(),
             ) {
-                Ok(true) => break notify,
+                Ok(true) => break guard,
                 Ok(false) => {
-                    // Lost race with concurrent caller; loop and wait on receipt.
+                    // Receipt row already exists in DB; drop our own guard safely and re-read DB.
+                    drop(guard);
                     continue;
                 }
                 Err(e) => {
-                    self.inflight_ops.lock().unwrap().remove(&key);
-                    notify.notify_waiters();
+                    drop(guard);
                     return Err(e.into_error_body());
                 }
             }
@@ -1232,11 +1878,7 @@ impl HubRuntime {
             now_ms(),
         );
 
-        if let Some(n) = self.inflight_ops.lock().unwrap().remove(&key) {
-            n.notify_waiters();
-        }
-        notify_handle.notify_waiters();
-
+        // `_inflight_guard` drops right here, removing `key` and broadcasting `true` to all waiters.
         outcome
     }
 
@@ -1255,7 +1897,7 @@ impl HubRuntime {
                 let (harnesses, quotas) = if ctx.scope == ConnectionScope::Full {
                     (
                         self.harness_cache.read().unwrap().clone(),
-                        self.db.list_quotas()?,
+                        self.list_enriched_quotas(None)?,
                     )
                 } else {
                     (Vec::new(), Vec::new())
@@ -1324,6 +1966,8 @@ impl HubRuntime {
                 let p: DeviceRenameParams = parse_params(params)?;
                 validate_device_name(&p.name)?;
                 self.db.rename_device(&ctx.device.id, p.name.trim())?;
+                let _ = self.publish_hub_updated();
+                self.notify_ui_changed();
                 Ok(json!({}))
             }
             MethodName::BlobBegin => {
@@ -1335,12 +1979,23 @@ impl HubRuntime {
                 let p: HarnessModelsParams = parse_params(params)?;
                 let adapter = self.get_adapter(p.harness)?;
                 let cwd = if let Some(ref pid) = p.project_id {
-                    self.db
-                        .get_project(pid)?
-                        .map(|pr| PathBuf::from(pr.path))
-                        .unwrap_or_else(|| PathBuf::from("."))
+                    let pr = self.db.get_project(pid)?.ok_or_else(|| {
+                        HubError::protocol(ErrorCode::NotFound, "project not found")
+                    })?;
+                    let allowed_roots: Vec<PathBuf> = self
+                        .db
+                        .list_roots()?
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect();
+                    resolve_within_roots(&allowed_roots, std::path::Path::new(&pr.path), ".")?
                 } else {
-                    PathBuf::from(".")
+                    self.db
+                        .list_roots()?
+                        .into_iter()
+                        .next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.paths.root().to_path_buf())
                 };
                 let models = adapter.models(&cwd).await.map_err(|_| {
                     HubError::protocol(ErrorCode::HarnessNotReady, "failed to load models")
@@ -1613,7 +2268,11 @@ impl HubRuntime {
                 let res = self
                     .texthelper
                     .bind(&ctx.device.id, &ctx.device.name, &ctx.conn_id, &p, approved)
-                    .map_err(map_texthelper_error)?;
+                    .map_err(|e| {
+                        self.notify_ui_changed();
+                        map_texthelper_error(e)
+                    })?;
+                self.notify_ui_changed();
                 Ok(serde_json::to_value(res)?)
             }
             MethodName::TexthelperSnapshot => {
@@ -1688,7 +2347,7 @@ impl HubRuntime {
             MethodName::CheckpointRestore => {
                 let p: hub_proto::CheckpointRestoreParams = parse_params(params)?;
                 Ok(serde_json::to_value(
-                    self.handle_checkpoint_restore(p).await?,
+                    self.handle_checkpoint_restore(ctx, p).await?,
                 )?)
             }
         }

@@ -247,8 +247,7 @@ pub struct ModelInfo {
     pub images: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
-#[serde(untagged)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingCap {
     Full,
     Coarse,
@@ -271,6 +270,33 @@ impl<'de> Deserialize<'de> for StreamingCap {
             Value::String(ref s) if s == "coarse" => Ok(Self::Coarse),
             _ => Err(serde::de::Error::custom("expected true or \"coarse\"")),
         }
+    }
+}
+
+impl JsonSchema for StreamingCap {
+    fn schema_name() -> String {
+        "StreamingCap".to_string()
+    }
+
+    fn json_schema(_g: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        use schemars::schema::{InstanceType, Schema, SchemaObject, SubschemaValidation};
+        let true_schema = Schema::Object(SchemaObject {
+            instance_type: Some(InstanceType::Boolean.into()),
+            enum_values: Some(vec![Value::Bool(true)]),
+            ..Default::default()
+        });
+        let str_schema = Schema::Object(SchemaObject {
+            instance_type: Some(InstanceType::String.into()),
+            enum_values: Some(vec![Value::String("coarse".to_string())]),
+            ..Default::default()
+        });
+        Schema::Object(SchemaObject {
+            subschemas: Some(Box::new(SubschemaValidation {
+                any_of: Some(vec![true_schema, str_schema]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
     }
 }
 

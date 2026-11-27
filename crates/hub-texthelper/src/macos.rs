@@ -1,4 +1,4 @@
-use crate::geometry::{compute_desktop_rect, map_point_rect_to_physical_px};
+use crate::geometry::{compute_desktop_rect, has_mixed_dpi_scales, map_point_rect_to_physical_px};
 use crate::{DisplayGeometry, FocusKind, PermissionState, RawFocusObservation, TextHelperBackend};
 use hub_proto::{TextHelperInputKind, TextHelperRect};
 use std::ffi::c_void;
@@ -134,6 +134,7 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn getuid() -> u32;
+    fn proc_pidpath(pid: PidT, buffer: *mut c_void, buffersize: u32) -> i32;
 }
 
 /// RAII wrapper around any owned CoreFoundation object; calls `CFRelease` automatically on drop.
@@ -228,11 +229,47 @@ fn is_screen_locked() -> bool {
     let Some(dict) = CfGuard::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
         return false;
     };
-    let Some(key) = cf_str("CGSSessionScreenIsLocked") else {
-        return false;
-    };
-    let val = unsafe { CFDictionaryGetValue(dict.as_ptr(), key.as_ptr()) };
-    cf_bool_to_rust(val).unwrap_or(false)
+    if let Some(key) = cf_str("CGSSessionScreenIsLocked") {
+        let val = unsafe { CFDictionaryGetValue(dict.as_ptr(), key.as_ptr()) };
+        if cf_bool_to_rust(val).unwrap_or(false) {
+            return true;
+        }
+    }
+    if let Some(key) = cf_str("kCGSSessionOnConsoleKey") {
+        let val = unsafe { CFDictionaryGetValue(dict.as_ptr(), key.as_ptr()) };
+        if cf_bool_to_rust(val) == Some(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the given macOS executable path or bundle identifier belongs to
+/// `com.apple.loginwindow` or the macOS lock/screensaver engine (`P1-19`).
+pub(crate) fn is_loginwindow_bundle_or_path(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    lower.contains("com.apple.loginwindow")
+        || lower.contains("loginwindow.app")
+        || lower.contains("screensaverengine.app")
+        || lower.ends_with("/loginwindow")
+}
+
+fn process_path_for_pid(pid: PidT) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let end = (len as usize).min(buf.len());
+    let nul = buf[..end].iter().position(|&b| b == 0).unwrap_or(end);
+    String::from_utf8(buf[..nul].to_vec()).ok()
+}
+
+fn is_pid_loginwindow(pid: PidT) -> bool {
+    process_path_for_pid(pid).is_some_and(|p| is_loginwindow_bundle_or_path(&p))
 }
 
 /// Checks macOS Accessibility trust. When `prompt` is false, this is 100% passive and never shows UI.
@@ -351,10 +388,13 @@ impl TextHelperBackend for MacOsTextHelperBackend {
             return RawFocusObservation::unavailable(desktop_id, "denied");
         }
         if is_screen_locked() {
-            return RawFocusObservation::unavailable(desktop_id, "locked");
+            return RawFocusObservation::unavailable(desktop_id, "screen_locked");
         }
 
         let displays = query_active_displays();
+        if has_mixed_dpi_scales(&displays) {
+            return RawFocusObservation::unavailable(desktop_id, "unsupported");
+        }
         let Some(desktop_rect) = compute_desktop_rect(&displays) else {
             return RawFocusObservation::unavailable(desktop_id, "unavailable");
         };
@@ -365,7 +405,7 @@ impl TextHelperBackend for MacOsTextHelperBackend {
             return RawFocusObservation::unavailable(desktop_id, "unavailable");
         };
 
-        // Focused application PID (used to verify focused element belongs to frontmost app)
+        // Focused application PID (used to verify frontmost app and detect com.apple.loginwindow)
         let front_pid = copy_ax_attr(sys_wide.as_ptr(), "AXFocusedApplication").and_then(|app| {
             let mut pid: PidT = 0;
             let err = unsafe { AXUIElementGetPid(app.as_ptr(), &mut pid) };
@@ -375,6 +415,9 @@ impl TextHelperBackend for MacOsTextHelperBackend {
                 None
             }
         });
+        if front_pid.is_some_and(is_pid_loginwindow) {
+            return RawFocusObservation::unavailable(desktop_id, "screen_locked");
+        }
 
         let Some(focused) = copy_ax_attr(sys_wide.as_ptr(), "AXFocusedUIElement") else {
             return RawFocusObservation {
@@ -401,6 +444,9 @@ impl TextHelperBackend for MacOsTextHelperBackend {
         let pid_err = unsafe { AXUIElementGetPid(focused.as_ptr(), &mut el_pid) };
         if pid_err != K_AX_ERROR_SUCCESS || el_pid <= 0 {
             return RawFocusObservation::unavailable(desktop_id, "unavailable");
+        }
+        if is_pid_loginwindow(el_pid) {
+            return RawFocusObservation::unavailable(desktop_id, "screen_locked");
         }
         if let Some(fpid) = front_pid
             && fpid != el_pid

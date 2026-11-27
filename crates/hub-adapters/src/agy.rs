@@ -1,7 +1,8 @@
 use crate::classify::classify_tool;
 use crate::common::{
     IncomingJsonRpc, JsonRpcClient, ProcessSpawner, RealProcessSpawner, SpawnRequest,
-    classify_harness_error, locate_binary, make_id, now_ms, probe_binary_version,
+    VERSION_PROBE_TIMEOUT, classify_harness_error, global_downgrade_cache, locate_binary, make_id,
+    now_ms, probe_binary_version, run_cli_oneshot,
 };
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
@@ -17,14 +18,17 @@ use hub_proto::{
     ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvState, HarnessId, HarnessState,
     ImageCap, Item, ItemPayload, ItemStatus, ModeInfo, ModelInfo, NativeQueueCap, NormMode,
     NoticeCode, NoticeLevel, Quota, QuotaState, ReadCap, RewindCap, SessionConfig, SessionUsage,
-    StreamingCap, TodoEntry, TodoItemState, ToolOutput, TurnStatus, UsageCap, UserVia,
+    StreamingCap, TodoEntry, TodoItemState, ToolCategory, ToolOutput, TurnStatus, UsageCap,
+    UserVia,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 pub fn agy_capabilities() -> Capabilities {
     let mut reasons = BTreeMap::new();
@@ -122,26 +126,42 @@ pub(crate) struct AcpSessionRoute {
     pub seq: AtomicU64,
     pub turn_index: AtomicU64,
     pub current_turn: Mutex<Option<String>>,
+    pub current_config: Mutex<SessionConfig>,
     pub active_assistant: Mutex<Option<AcpStreamBuf>>,
     pub active_thought: Mutex<Option<AcpStreamBuf>>,
     pub active_tools: Mutex<HashMap<String, Item>>,
     pub pending_permissions: Mutex<HashMap<String, PendingAcpPermission>>,
     pub last_env: Mutex<EnvState>,
+    pub shared_models: Option<Arc<Mutex<Vec<ModelInfo>>>>,
+    pub shared_env: Option<Arc<Mutex<EnvState>>>,
 }
 
 impl AcpSessionRoute {
-    pub fn new(sink: EventSink) -> Self {
+    pub fn new(sink: EventSink, initial_config: SessionConfig) -> Self {
         Self {
             sink,
             seq: AtomicU64::new(0),
             turn_index: AtomicU64::new(0),
             current_turn: Mutex::new(None),
+            current_config: Mutex::new(initial_config),
             active_assistant: Mutex::new(None),
             active_thought: Mutex::new(None),
             active_tools: Mutex::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             last_env: Mutex::new(EnvState::default()),
+            shared_models: None,
+            shared_env: None,
         }
+    }
+
+    pub fn with_shared_caches(
+        mut self,
+        shared_models: Arc<Mutex<Vec<ModelInfo>>>,
+        shared_env: Arc<Mutex<EnvState>>,
+    ) -> Self {
+        self.shared_models = Some(shared_models);
+        self.shared_env = Some(shared_env);
+        self
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -443,6 +463,9 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
                     ..EnvState::default()
                 };
                 *route.last_env.lock().unwrap() = env.clone();
+                if let Some(ref shared_env) = route.shared_env {
+                    *shared_env.lock().unwrap() = env.clone();
+                }
                 let _ = route.sink.send(AdapterEvent::EnvChanged { env });
             }
         }
@@ -463,17 +486,59 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
             });
         }
         "current_mode_update" => {
-            if let Some(mode_id) = upd.get("currentModeId").and_then(Value::as_str) {
+            if let Some(mode_id) = upd
+                .get("currentModeId")
+                .or_else(|| upd.get("modeId"))
+                .and_then(Value::as_str)
+            {
                 let (_, norm) = map_agy_mode(mode_id);
-                let _ = route.sink.send(AdapterEvent::ConfigChanged {
-                    config: SessionConfig {
-                        model: None,
-                        effort: None,
-                        mode: mode_id.to_string(),
-                        norm,
-                        fast: None,
-                    },
-                });
+                // Merge into existing SessionConfig so `model`, `effort`, and `fast` are NEVER wiped (P1-17)
+                let merged = {
+                    let mut cfg = route.current_config.lock().unwrap();
+                    cfg.mode = mode_id.to_string();
+                    cfg.norm = norm;
+                    cfg.clone()
+                };
+                let _ = route
+                    .sink
+                    .send(AdapterEvent::ConfigChanged { config: merged });
+            }
+        }
+        "config_option_update" => {
+            let mut changed = false;
+            if let Some(opts) = upd.get("configOptions").and_then(Value::as_array) {
+                let extracted_models = parse_acp_config_options_models(opts);
+                if !extracted_models.is_empty()
+                    && let Some(ref shared_models) = route.shared_models
+                {
+                    *shared_models.lock().unwrap() = extracted_models;
+                }
+                let mut cfg = route.current_config.lock().unwrap();
+                for opt in opts {
+                    let cat = opt
+                        .get("category")
+                        .or_else(|| opt.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(val) = opt.get("currentValue").and_then(Value::as_str) {
+                        match cat {
+                            "model" => {
+                                cfg.model = Some(val.to_string());
+                                changed = true;
+                            }
+                            "thought_level" | "reasoning_effort" => {
+                                cfg.effort = Some(val.to_string());
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if changed {
+                    let _ = route.sink.send(AdapterEvent::ConfigChanged {
+                        config: cfg.clone(),
+                    });
+                }
             }
         }
         "session_info_update" => {
@@ -488,6 +553,8 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
 }
 
 /// Shared ACP `session/request_permission` handler used by Agy and DSH.
+/// Resolves full detail (title, tool category, command/path body) from `toolCall` or `route.active_tools`
+/// when ACP sends only `{ toolCall: { toolCallId } }` (real DSH behavior, `P1-13`).
 pub(crate) fn handle_acp_permission_request(
     route: &AcpSessionRoute,
     rpc_id: Value,
@@ -498,17 +565,97 @@ pub(crate) fn handle_acp_permission_request(
     let turn_id = route.active_turn_id();
 
     let tool_call = params.get("toolCall").unwrap_or(params);
+    let call_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let matched_tool = if !call_id.is_empty() {
+        route.active_tools.lock().unwrap().get(call_id).cloned()
+    } else {
+        None
+    };
+
+    let (fallback_title, fallback_kind, fallback_body) = match &matched_tool {
+        Some(Item {
+            payload:
+                ItemPayload::Tool {
+                    category,
+                    name,
+                    target,
+                    ..
+                },
+            ..
+        }) => {
+            let akind = match category {
+                ToolCategory::Command => ApprovalKind::Command,
+                ToolCategory::Edit => ApprovalKind::Change,
+                ToolCategory::Mcp => ApprovalKind::Mcp,
+                _ => ApprovalKind::Permission,
+            };
+            let t = if !target.is_empty() {
+                target.clone()
+            } else {
+                format!("Allow {name}")
+            };
+            let b = if !target.is_empty() {
+                format!("{name}: {target}")
+            } else {
+                name.clone()
+            };
+            (Some(t), Some(akind), Some(b))
+        }
+        _ => (None, None, None),
+    };
+
     let title = tool_call
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("Approve action")
-        .to_string();
-    let kind_str = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
-    let akind = match kind_str {
-        "execute" => ApprovalKind::Command,
-        "edit" | "delete" => ApprovalKind::Change,
-        _ => ApprovalKind::Permission,
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .or(fallback_title)
+        .unwrap_or_else(|| "Approve action".to_string());
+
+    let akind = match tool_call.get("kind").and_then(Value::as_str) {
+        Some("execute") => ApprovalKind::Command,
+        Some("edit") | Some("delete") => ApprovalKind::Change,
+        Some("mcp") => ApprovalKind::Mcp,
+        Some(_) => ApprovalKind::Permission,
+        None => fallback_kind.unwrap_or(ApprovalKind::Permission),
     };
+
+    let body = params
+        .get("reason")
+        .or_else(|| tool_call.get("description"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            tool_call.get("rawInput").and_then(|ri| {
+                ri.get("command")
+                    .or_else(|| ri.get("path"))
+                    .or_else(|| ri.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        if ri.is_object() || ri.is_string() {
+                            Some(ri.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            })
+        })
+        .or_else(|| {
+            tool_call
+                .get("locations")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|l| l.get("path"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .or(fallback_body)
+        .unwrap_or_else(|| title.clone());
 
     let mut option_map: Vec<(ApprovalOption, String)> = Vec::new();
     let mut options = Vec::new();
@@ -550,11 +697,67 @@ pub(crate) fn handle_acp_permission_request(
         turn_id,
         approval_id,
         akind,
-        title: title.clone(),
-        body: title,
+        title,
+        body,
         preview: None,
         options,
     });
+}
+
+fn parse_acp_config_options_models(opts: &[Value]) -> Vec<ModelInfo> {
+    let mut efforts: Vec<String> = Vec::new();
+    let mut default_effort: Option<String> = None;
+    for opt in opts {
+        let cat = opt
+            .get("category")
+            .or_else(|| opt.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if cat == "thought_level" || cat == "reasoning_effort" {
+            default_effort = opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if let Some(arr) = opt.get("options").and_then(Value::as_array) {
+                for o in arr {
+                    if let Some(v) = o.get("value").and_then(Value::as_str) {
+                        efforts.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut models = Vec::new();
+    for opt in opts {
+        let cat = opt
+            .get("category")
+            .or_else(|| opt.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if cat == "model"
+            && let Some(arr) = opt.get("options").and_then(Value::as_array)
+        {
+            for o in arr {
+                if let Some(val) = o.get("value").and_then(Value::as_str) {
+                    let label = o
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(val)
+                        .to_string();
+                    models.push(ModelInfo {
+                        id: val.to_string(),
+                        label,
+                        efforts: efforts.clone(),
+                        default_effort: default_effort.clone(),
+                        fast: None,
+                        images: Some(true),
+                    });
+                }
+            }
+        }
+    }
+    models
 }
 
 fn extract_acp_content_text(val: Option<&Value>) -> Option<String> {
@@ -591,23 +794,34 @@ impl AgyDaemon {
 
 /// Antigravity CLI (`agy`) adapter using ACP JSON-RPC 2.0 (`agy acp --stdio`, 04-adapters.md section 5).
 pub struct AgyAdapter {
-    manual_path: Option<String>,
+    manual_paths: crate::SharedManualPaths,
     spawner: Arc<dyn ProcessSpawner>,
     fake_exe: Option<PathBuf>,
     presence_dir_override: Option<PathBuf>,
     last_env: Mutex<LoginEnv>,
     daemon: Arc<AsyncMutex<Option<Arc<AgyDaemon>>>>,
+    cached_models: Arc<Mutex<Vec<ModelInfo>>>,
+    last_env_snapshot: Arc<Mutex<EnvState>>,
 }
 
 impl AgyAdapter {
     pub fn new(manual_path: Option<String>) -> Self {
-        Self {
+        Self::with_shared_manual_paths(crate::shared_manual_path_single(
+            HarnessId::Agy,
             manual_path,
+        ))
+    }
+
+    pub fn with_shared_manual_paths(manual_paths: crate::SharedManualPaths) -> Self {
+        Self {
+            manual_paths,
             spawner: Arc::new(RealProcessSpawner),
             fake_exe: None,
             presence_dir_override: None,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
         }
     }
 
@@ -617,12 +831,14 @@ impl AgyAdapter {
         presence_dir_override: Option<PathBuf>,
     ) -> Self {
         Self {
-            manual_path: None,
+            manual_paths: crate::new_shared_manual_paths(),
             spawner,
             fake_exe: Some(fake_exe),
             presence_dir_override,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
+            last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
         }
     }
 
@@ -642,7 +858,13 @@ impl AgyAdapter {
         if let Some(ref fake) = self.fake_exe {
             return Some(fake.clone());
         }
-        locate_binary("agy", self.manual_path.as_deref(), env)
+        let manual = self
+            .manual_paths
+            .read()
+            .unwrap()
+            .get(&HarnessId::Agy)
+            .map(|p| p.to_string_lossy().into_owned());
+        locate_binary("agy", manual.as_deref(), env)
     }
 
     async fn ensure_daemon(&self, cwd: &Path) -> AdapterResult<Arc<AgyDaemon>> {
@@ -782,6 +1004,11 @@ impl HarnessAdapter for AgyAdapter {
         };
 
         let version = probe_binary_version(&exe, env).await;
+        let mut caps = agy_capabilities();
+        if let Some(ref v) = version {
+            global_downgrade_cache().clear_for_version_change(HarnessId::Agy, v);
+            global_downgrade_cache().apply_to_capabilities(HarnessId::Agy, v, &mut caps);
+        }
         ProbeResult {
             id: HarnessId::Agy,
             installed: true,
@@ -790,17 +1017,23 @@ impl HarnessAdapter for AgyAdapter {
             untested: false,
             state: HarnessState::Ready,
             error: None,
-            caps: agy_capabilities(),
-            models: Vec::new(),
+            caps,
+            models: self.cached_models.lock().unwrap().clone(),
         }
     }
 
     async fn list_sessions(&self, q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>> {
-        let Some(daemon) = self.daemon.lock().await.clone() else {
-            return Ok(Page {
-                items: Vec::new(),
-                next: None,
-            });
+        // Start ACP daemon on demand when `agy` is installed (P1-17)
+        let cwd = q.cwd.as_deref().unwrap_or(Path::new("."));
+        let daemon = match self.ensure_daemon(cwd).await {
+            Ok(d) => d,
+            Err(AdapterError::Missing) => {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next: None,
+                });
+            }
+            Err(e) => return Err(e),
         };
         let mut params = json!({});
         if let Some(ref cwd) = q.cwd {
@@ -837,11 +1070,65 @@ impl HarnessAdapter for AgyAdapter {
         Ok(Page { items, next: None })
     }
 
-    async fn read_history(&self, _native_id: &str, _page: PageReq) -> AdapterResult<HistoryPage> {
-        Ok(HistoryPage {
-            items: Vec::new(),
-            more: false,
-        })
+    async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
+        // Replay history via ACP `session/load` on an on-demand daemon (P1-17)
+        let daemon = self.ensure_daemon(Path::new(".")).await?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let temp_route = Arc::new(AcpSessionRoute::new(
+            tx,
+            SessionConfig {
+                model: None,
+                effort: None,
+                mode: "accept-edits".to_string(),
+                norm: NormMode::AutoEdit,
+                fast: None,
+            },
+        ));
+        let prev_route = daemon
+            .routes
+            .lock()
+            .unwrap()
+            .insert(native_id.to_string(), Arc::clone(&temp_route));
+
+        let load_res = daemon
+            .rpc
+            .request(
+                "session/load",
+                json!({
+                    "sessionId": native_id,
+                    "cwd": ".",
+                    "mcpServers": [],
+                }),
+            )
+            .await;
+
+        temp_route.flush_streams();
+        {
+            let mut routes = daemon.routes.lock().unwrap();
+            if let Some(prev) = prev_route {
+                routes.insert(native_id.to_string(), prev);
+            } else {
+                routes.remove(native_id);
+            }
+        }
+        load_res?;
+
+        let mut items = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AdapterEvent::ItemCompleted { item } = ev {
+                items.push(item);
+            }
+        }
+        if let Some(before) = page.before {
+            items.retain(|it| it.seq < before);
+        }
+        let limit = if page.limit == 0 { 200 } else { page.limit };
+        let more = items.len() > limit;
+        if more {
+            let start = items.len() - limit;
+            items = items.split_off(start);
+        }
+        Ok(HistoryPage { items, more })
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
@@ -855,20 +1142,24 @@ impl HarnessAdapter for AgyAdapter {
         }
 
         let daemon = self.ensure_daemon(&spec.cwd).await?;
-        let (mode_id, norm) = map_agy_mode(spec.config.mode.as_deref().unwrap_or("accept-edits"));
+        let requested_native = matches!(spec.config.mode.as_deref(), None | Some("native"));
+        let (mode_id, norm) = if requested_native {
+            ("accept-edits", NormMode::Native)
+        } else {
+            map_agy_mode(spec.config.mode.as_deref().unwrap_or("accept-edits"))
+        };
 
         let res = if let Some(ref sid) = spec.native_id {
-            daemon
-                .rpc
-                .request(
-                    "session/resume",
-                    json!({
-                        "sessionId": sid,
-                        "cwd": spec.cwd.to_string_lossy(),
-                        "mcpServers": [],
-                    }),
-                )
-                .await?
+            // Try `session/resume`, falling back to `session/load` when unsupported (P1-17)
+            let params = json!({
+                "sessionId": sid,
+                "cwd": spec.cwd.to_string_lossy(),
+                "mcpServers": [],
+            });
+            match daemon.rpc.request("session/resume", params.clone()).await {
+                Ok(v) => v,
+                Err(_) => daemon.rpc.request("session/load", params).await?,
+            }
         } else {
             daemon
                 .rpc
@@ -882,6 +1173,13 @@ impl HarnessAdapter for AgyAdapter {
                 .await?
         };
 
+        if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+            let parsed = parse_acp_config_options_models(opts);
+            if !parsed.is_empty() {
+                *self.cached_models.lock().unwrap() = parsed;
+            }
+        }
+
         let session_id = res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -889,21 +1187,39 @@ impl HarnessAdapter for AgyAdapter {
             .map(ToString::to_string)
             .ok_or_else(|| AdapterError::Protocol("agy session/new missing sessionId".into()))?;
 
-        let route = Arc::new(AcpSessionRoute::new(sink));
+        let initial_config = SessionConfig {
+            model: spec.config.model.clone(),
+            effort: spec.config.effort.clone(),
+            mode: if requested_native {
+                "native".to_string()
+            } else {
+                mode_id.to_string()
+            },
+            norm,
+            fast: None,
+        };
+        let route = Arc::new(
+            AcpSessionRoute::new(sink, initial_config.clone()).with_shared_caches(
+                Arc::clone(&self.cached_models),
+                Arc::clone(&self.last_env_snapshot),
+            ),
+        );
         daemon
             .routes
             .lock()
             .unwrap()
             .insert(session_id.clone(), Arc::clone(&route));
 
-        // Apply requested mode/model if provided
-        let _ = daemon
-            .rpc
-            .request(
-                "session/set_mode",
-                json!({ "sessionId": session_id, "modeId": mode_id }),
-            )
-            .await;
+        // Apply requested mode/model/effort if provided
+        if !requested_native {
+            let _ = daemon
+                .rpc
+                .request(
+                    "session/set_mode",
+                    json!({ "sessionId": session_id, "modeId": mode_id }),
+                )
+                .await;
+        }
 
         if let Some(ref model) = spec.config.model {
             let _ = daemon
@@ -914,18 +1230,21 @@ impl HarnessAdapter for AgyAdapter {
                 )
                 .await;
         }
+        if let Some(ref effort) = spec.config.effort {
+            let _ = daemon
+                .rpc
+                .request(
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": "thought_level", "value": effort }),
+                )
+                .await;
+        }
 
         Ok(Box::new(AgySession {
             native_id: session_id,
             daemon,
             route,
-            config: SessionConfig {
-                model: spec.config.model,
-                effort: spec.config.effort,
-                mode: mode_id.to_string(),
-                norm,
-                fast: None,
-            },
+            config: initial_config,
         }))
     }
 
@@ -957,6 +1276,38 @@ impl HarnessAdapter for AgyAdapter {
     }
 
     async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
+        let cached = self.cached_models.lock().unwrap().clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+        // Passive fallback: run `agy models` CLI when installed (not fake_exe)
+        if self.fake_exe.is_none() {
+            let env = self.last_env.lock().unwrap().clone();
+            if let Some(exe) = self.resolve_exe(&env) {
+                let mut cmd = Command::new(&exe);
+                cmd.arg("models")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if env.get("PATH").is_some() {
+                    cmd.env_clear();
+                    for (k, v) in env.iter() {
+                        cmd.env(k, v);
+                    }
+                }
+                if let Ok(Ok(out)) = tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output()).await
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let parsed = parse_agy_models_cli_output(&text);
+                    if !parsed.is_empty() {
+                        *self.cached_models.lock().unwrap() = parsed.clone();
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
         Ok(Vec::new())
     }
 
@@ -976,7 +1327,7 @@ impl HarnessAdapter for AgyAdapter {
 
     async fn environment(&self, _cwd: &Path) -> AdapterResult<EnvSnapshot> {
         Ok(EnvSnapshot {
-            env: EnvState::default(),
+            env: self.last_env_snapshot.lock().unwrap().clone(),
         })
     }
 
@@ -984,9 +1335,90 @@ impl HarnessAdapter for AgyAdapter {
         Err(AdapterError::Unsupported("archive".to_string()))
     }
 
-    async fn oneshot(&self, _req: OneShotReq) -> AdapterResult<String> {
-        Err(AdapterError::Unsupported("oneshot".to_string()))
+    async fn oneshot(&self, req: OneShotReq) -> AdapterResult<String> {
+        let env = self.last_env.lock().unwrap().clone();
+        let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        let args = vec![
+            "-p".to_string(),
+            req.prompt,
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--mode".to_string(),
+            "plan".to_string(),
+        ];
+        let stdout = run_cli_oneshot(&exe, &args, &req.cwd, &env, &[], req.timeout_secs).await?;
+        let trimmed = stdout.trim();
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(text) = val
+                .get("result")
+                .or_else(|| val.get("response"))
+                .or_else(|| val.get("text"))
+                .or_else(|| val.get("content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Ok(text.to_string());
+        }
+        if trimmed.is_empty() {
+            return Err(AdapterError::Protocol(
+                "agy oneshot returned empty output".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
     }
+}
+
+fn parse_agy_models_cli_output(stdout: &str) -> Vec<ModelInfo> {
+    let trimmed = stdout.trim();
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+        return arr
+            .iter()
+            .filter_map(|v| {
+                let id = v
+                    .as_str()
+                    .or_else(|| v.get("id").and_then(Value::as_str))
+                    .or_else(|| v.get("name").and_then(Value::as_str))?;
+                let label = v
+                    .get("displayName")
+                    .or_else(|| v.get("label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(id);
+                Some(ModelInfo {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    fast: None,
+                    images: Some(true),
+                })
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if l.is_empty()
+            || l.to_ascii_lowercase().starts_with("available")
+            || l.to_ascii_lowercase().starts_with("model")
+        {
+            continue;
+        }
+        if let Some(id) = l.split_whitespace().next()
+            && !id.is_empty()
+            && !out.iter().any(|m: &ModelInfo| m.id == id)
+        {
+            out.push(ModelInfo {
+                id: id.to_string(),
+                label: l.to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
+                fast: None,
+                images: Some(true),
+            });
+        }
+    }
+    out
 }
 
 struct AgySession {
@@ -1065,13 +1497,15 @@ impl LiveSession for AgySession {
         let sid = self.native_id.clone();
         let tid = turn_id.clone();
         tokio::spawn(async move {
+            // Long-running turns & approval waits must NEVER time out after 30s (P1-12)
             let res = rpc
-                .request(
+                .request_with_timeout(
                     "session/prompt",
                     json!({
                         "sessionId": sid,
                         "prompt": prompt_blocks,
                     }),
+                    None,
                 )
                 .await;
             route.flush_streams();
@@ -1187,6 +1621,7 @@ impl LiveSession for AgySession {
                 .await;
             self.config.effort = Some(effort);
         }
+        *self.route.current_config.lock().unwrap() = self.config.clone();
         let _ = self.route.sink.send(AdapterEvent::ConfigChanged {
             config: self.config.clone(),
         });

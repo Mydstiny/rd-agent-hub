@@ -453,7 +453,7 @@ impl TextHelperManager {
         // 2. Query OS accessibility / focus metadata outside the mutex
         let obs = self.backend.observe_focus();
 
-        // 3. Re-validate lease, refresh TTL, and advance monotonic sequence
+        // 3. Re-validate lease and advance monotonic sequence WITHOUT renewing TTL (P1-19: ONLY bind() renews lease).
         let sequence = {
             let mut guard = self.state.lock().unwrap();
             purge_expired(&mut guard);
@@ -463,7 +463,6 @@ impl TextHelperManager {
             if lease.device_id != device_id || lease.owner_nonce != params.owner_nonce {
                 return Err(TextHelperError::LeaseExpired);
             }
-            lease.expires_at = Instant::now() + self.ttl;
             lease.sequence += 1;
             lease.sequence
         };
@@ -488,12 +487,17 @@ impl TextHelperManager {
         };
 
         // Exact appendix-a B4 validation pipeline:
-        // 1. Provider unavailable / permission denied / locked / unsupported
+        // 1. Provider unavailable / permission denied / locked / screen_locked / unsupported
         if !obs.available {
             let reason = obs
                 .reason
                 .as_deref()
-                .filter(|r| matches!(*r, "denied" | "unsupported" | "locked" | "unavailable"))
+                .filter(|r| {
+                    matches!(
+                        *r,
+                        "denied" | "unsupported" | "locked" | "screen_locked" | "unavailable"
+                    )
+                })
                 .unwrap_or("unavailable");
             return Ok(make_result(false, reason, false, false, None));
         }

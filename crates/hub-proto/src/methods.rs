@@ -871,6 +871,7 @@ pub struct GitDiffResult {
     pub files: Vec<GitDiffFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<BlobRef>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

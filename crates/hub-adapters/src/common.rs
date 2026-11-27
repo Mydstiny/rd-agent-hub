@@ -1,17 +1,19 @@
-use crate::line_reader::LineReader;
+use crate::line_reader::{LineReader, MAX_LINE_BYTES};
 use crate::proc::ManagedChild;
 use crate::{AdapterError, AdapterResult, LoginEnv};
 use async_trait::async_trait;
+use hub_proto::{Capabilities, HarnessId, NativeQueueCap, ReadCap, RewindCap};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
@@ -20,7 +22,9 @@ use ulid::Ulid;
 
 pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = RPC_REQUEST_TIMEOUT;
 pub const EXTERNAL_ACTIVITY_WINDOW: Duration = Duration::from_secs(20);
+pub const SPECTATE_FALLBACK_POLL: Duration = Duration::from_secs(1);
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -48,7 +52,7 @@ pub fn encode_claude_project_slug(cwd: &Path) -> String {
         .collect()
 }
 
-/// Encodes a workspace path as pi and DSH do (`--<path with / replaced by ->--`).
+/// Encodes a workspace path as pi does (`--<path with / replaced by ->--`).
 pub fn encode_dash_cwd_dir(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     let trimmed = raw.trim_start_matches(['/', '\\']);
@@ -65,10 +69,49 @@ pub fn encode_dash_cwd_dir(cwd: &Path) -> String {
     format!("--{replaced}--")
 }
 
+/// Encodes a workspace path using DSH's exact `projectKey(cwd)` escaping (`P3-04`):
+/// - Runs of `/`, `\`, `:` collapse into a single `-`.
+/// - Safe ASCII characters `[A-Za-z0-9._-]` (excluding `~`) are preserved.
+/// - All other characters (spaces, Unicode, `~`, etc.) are escaped per UTF-16 code unit as `~XXXX`.
+/// - Leading `-` are stripped, empty falls back to `"root"`, truncated to 251 chars, wrapped in `--...--`.
+pub fn encode_dsh_project_key(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    if raw.is_empty() {
+        return "--root--".to_string();
+    }
+    let mut readable = String::with_capacity(raw.len() + 8);
+    let mut separator_run = false;
+    for unit in raw.encode_utf16() {
+        if unit == u16::from(b'/') || unit == u16::from(b'\\') || unit == u16::from(b':') {
+            if !separator_run {
+                readable.push('-');
+            }
+            separator_run = true;
+        } else if unit < 128
+            && unit != u16::from(b'~')
+            && matches!(unit as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-')
+        {
+            readable.push(unit as u8 as char);
+            separator_run = false;
+        } else {
+            readable.push_str(&format!("~{unit:04X}"));
+            separator_run = false;
+        }
+    }
+    let stripped = readable.trim_start_matches('-');
+    let body = if stripped.is_empty() {
+        "root"
+    } else {
+        stripped
+    };
+    let capped: String = body.chars().take(251).collect();
+    format!("--{capped}--")
+}
+
 /// Locates an executable passively using optional manual override -> captured PATH -> standard bin dirs.
 pub fn locate_binary(bin_name: &str, manual_path: Option<&str>, env: &LoginEnv) -> Option<PathBuf> {
     if let Some(manual) = manual_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(manual);
+        let p = crate::expand_tilde_path(manual);
         if is_executable_file(&p) {
             return Some(p);
         }
@@ -212,8 +255,28 @@ pub fn is_file_recently_modified(path: &Path, within: Duration) -> bool {
         .is_ok_and(|age| age <= within)
 }
 
-/// Decodes a plain `.jsonl` or concatenated-frame zstd `.jsonl.zst` / `.jsonl.zstd` file.
+pub fn file_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(now_ms)
+}
+
+/// Decodes a plain `.jsonl` or concatenated-frame zstd `.jsonl.zst` / `.jsonl.zstd` file
+/// with a strict per-line byte ceiling (`MAX_LINE_BYTES`) so corrupt history cannot OOM Hub.
 pub fn read_jsonl_or_zstd(path: &Path) -> AdapterResult<Vec<Value>> {
+    read_jsonl_or_zstd_limit(path, None)
+}
+
+/// Decodes at most `max_values` JSON objects from the start of a `.jsonl` or `.jsonl.zst(d)` file.
+/// Used by passive session metadata listing so large multi-megabyte transcripts are never fully read.
+pub fn read_jsonl_or_zstd_head(path: &Path, max_values: usize) -> AdapterResult<Vec<Value>> {
+    read_jsonl_or_zstd_limit(path, Some(max_values))
+}
+
+fn read_jsonl_or_zstd_limit(path: &Path, max_values: Option<usize>) -> AdapterResult<Vec<Value>> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -221,24 +284,71 @@ pub fn read_jsonl_or_zstd(path: &Path) -> AdapterResult<Vec<Value>> {
         .unwrap_or_default();
 
     let file = File::open(path)?;
-    let mut values = Vec::new();
     if ext == "zst" || ext == "zstd" {
         let decoder = zstd::stream::Decoder::new(file)
             .map_err(|e| AdapterError::Protocol(format!("zstd decode error: {e}")))?;
-        let reader = BufReader::new(decoder);
-        for line in reader.lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if !trimmed.is_empty()
-                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
-            {
-                values.push(v);
+        read_bounded_jsonl_values(BufReader::new(decoder), max_values)
+    } else {
+        read_bounded_jsonl_values(BufReader::new(file), max_values)
+    }
+}
+
+fn read_bounded_jsonl_values<R: BufRead>(
+    mut reader: R,
+    max_values: Option<usize>,
+) -> AdapterResult<Vec<Value>> {
+    use crate::line_reader::MAX_LINE_BYTES;
+    let mut values = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+    let max_raw_lines = max_values.map(|m| m.saturating_mul(4).max(64));
+    let mut raw_lines = 0usize;
+    loop {
+        if let Some(limit) = max_values
+            && values.len() >= limit
+        {
+            break;
+        }
+        if let Some(raw_limit) = max_raw_lines
+            && raw_lines >= raw_limit
+        {
+            break;
+        }
+        buf.clear();
+        let mut oversized = false;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !oversized && buf.len() + pos <= MAX_LINE_BYTES {
+                    buf.extend_from_slice(&chunk[..pos]);
+                } else {
+                    oversized = true;
+                }
+                reader.consume(pos + 1);
+                break;
+            } else {
+                let len = chunk.len();
+                if !oversized && buf.len() + len <= MAX_LINE_BYTES {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    oversized = true;
+                }
+                reader.consume(len);
             }
         }
-    } else {
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = line?;
+        if buf.is_empty() && !oversized {
+            if reader.fill_buf()?.is_empty() {
+                break;
+            }
+            continue;
+        }
+        raw_lines += 1;
+        if oversized {
+            continue;
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
             let trimmed = line.trim();
             if !trimmed.is_empty()
                 && let Ok(v) = serde_json::from_str::<Value>(trimmed)
@@ -369,7 +479,7 @@ impl JsonRpcClient {
             let buf_clone = Arc::clone(&stderr_buf);
             tokio::spawn(async move {
                 let mut lr = LineReader::new(stderr);
-                while let Ok(Some(line)) = lr.next_line().await {
+                while let Ok(Some(line)) = lr.next_line_lossy().await {
                     let mut guard = buf_clone.lock().unwrap();
                     if guard.len() < 4096 {
                         if !guard.is_empty() {
@@ -452,6 +562,19 @@ impl JsonRpcClient {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> AdapterResult<Value> {
+        self.request_with_timeout(method, params, Some(DEFAULT_REQUEST_TIMEOUT))
+            .await
+    }
+
+    /// Sends a JSON-RPC 2.0 request with an optional timeout (`P1-12`).
+    /// Pass `timeout = None` for long-running turns (`session/prompt`) so they are bounded
+    /// only by process exit or explicit session cancellation, never killed after 30s.
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> AdapterResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let id_val = Value::from(id);
         let id_key = rpc_id_key(&id_val);
@@ -469,24 +592,36 @@ impl JsonRpcClient {
             return Err(e);
         }
 
-        let res = tokio::time::timeout(RPC_REQUEST_TIMEOUT, rx)
-            .await
-            .map_err(|_| {
-                self.pending.lock().unwrap().remove(&id_key);
-                AdapterError::Protocol(format!("JSON-RPC request '{method}' timed out"))
-            })?
-            .map_err(|_| {
+        let res = match timeout {
+            Some(dur) => tokio::time::timeout(dur, rx)
+                .await
+                .map_err(|_| {
+                    self.pending.lock().unwrap().remove(&id_key);
+                    AdapterError::Protocol(format!("JSON-RPC request '{method}' timed out"))
+                })?
+                .map_err(|_| {
+                    AdapterError::Protocol(format!("JSON-RPC channel closed on '{method}'"))
+                })?,
+            None => rx.await.map_err(|_| {
                 AdapterError::Protocol(format!("JSON-RPC channel closed on '{method}'"))
-            })?;
+            })?,
+        };
 
         match res {
             Ok(val) => Ok(val),
             Err(err_val) => {
+                let code = err_val.get("code").and_then(Value::as_i64);
                 let msg = err_val
                     .get("message")
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .unwrap_or_else(|| err_val.to_string());
+                if code == Some(-32601) {
+                    return Err(AdapterError::Unsupported(format!(
+                        "{method}: {}",
+                        truncate_err(&msg, 200)
+                    )));
+                }
                 Err(classify_harness_error(&msg))
             }
         }
@@ -555,4 +690,295 @@ pub async fn write_ndjson_line<W: AsyncWrite + Unpin>(
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// Runs a non-interactive read-only CLI invocation with strict timeout (`P1-18`).
+pub async fn run_cli_oneshot(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &LoginEnv,
+    extra_env: &[(&str, &str)],
+    timeout_secs: u64,
+) -> AdapterResult<String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let dur = Duration::from_secs(timeout_secs.clamp(5, 120));
+    let output = tokio::time::timeout(dur, cmd.output())
+        .await
+        .map_err(|_| AdapterError::Protocol(format!("oneshot timed out after {}s", dur.as_secs())))?
+        .map_err(|e| AdapterError::SpawnFailed(e.to_string()))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(classify_harness_error(msg));
+    }
+    Ok(stdout)
+}
+
+#[cfg(unix)]
+fn file_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_inode(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Metadata fingerprint `(byte_len, mtime_nanos, inode)` used to skip redundant reads/decompressions
+/// on `.zstd` or unchanged log files during `spectate()` (`P2-05`).
+pub type FileSignature = (u64, u128, Option<u64>);
+
+pub fn file_signature(path: &Path) -> Option<FileSignature> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos, file_inode(path)))
+}
+
+/// Returns `true` if `path`'s `(len, mtime, inode)` changed relative to `prev`, updating `prev`.
+pub fn file_signature_changed(path: &Path, prev: &mut Option<FileSignature>) -> bool {
+    let cur = file_signature(path);
+    if cur.is_some() && cur != *prev {
+        *prev = cur;
+        true
+    } else {
+        false
+    }
+}
+
+/// Incremental byte-offset JSONL tailer (`P2-05`).
+/// Reads ONLY newly appended bytes since the previous poll, enforces `MAX_LINE_BYTES`, and resets
+/// automatically if the file is truncated or replaced (inode change).
+pub struct IncrementalJsonlCursor {
+    path: PathBuf,
+    offset: u64,
+    inode: Option<u64>,
+    partial: Vec<u8>,
+    oversized: bool,
+}
+
+impl IncrementalJsonlCursor {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            inode: None,
+            partial: Vec::with_capacity(4096),
+            oversized: false,
+        }
+    }
+
+    /// Reads newly appended complete JSONL lines since the last call.
+    /// Returns `(parsed_values, was_reset)`. Does ZERO file reads if byte length & inode are unchanged.
+    pub fn poll_new_values(&mut self) -> AdapterResult<(Vec<Value>, bool)> {
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return Ok((Vec::new(), false));
+        };
+        let cur_len = meta.len();
+        let cur_inode = file_inode(&self.path);
+
+        let replaced = match (self.inode, cur_inode) {
+            (Some(old), Some(new)) => old != new,
+            _ => false,
+        };
+        let mut was_reset = false;
+        if replaced || cur_len < self.offset {
+            self.offset = 0;
+            self.partial.clear();
+            self.oversized = false;
+            was_reset = true;
+        }
+        self.inode = cur_inode;
+
+        if cur_len == self.offset {
+            return Ok((Vec::new(), was_reset));
+        }
+
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        let to_read = (cur_len - self.offset) as usize;
+        let mut delta = Vec::with_capacity(to_read.min(256 * 1024));
+        file.read_to_end(&mut delta)?;
+        self.offset += delta.len() as u64;
+
+        let mut values = Vec::new();
+        for &b in &delta {
+            if b == b'\n' {
+                if !self.oversized {
+                    if self.partial.last() == Some(&b'\r') {
+                        self.partial.pop();
+                    }
+                    if let Ok(line) = std::str::from_utf8(&self.partial) {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty()
+                            && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                        {
+                            values.push(v);
+                        }
+                    }
+                }
+                self.partial.clear();
+                self.oversized = false;
+            } else if !self.oversized {
+                if self.partial.len() < MAX_LINE_BYTES {
+                    self.partial.push(b);
+                } else {
+                    self.oversized = true;
+                    self.partial.clear();
+                }
+            }
+        }
+        Ok((values, was_reset))
+    }
+}
+
+/// Starts a non-recursive `notify` watcher on `path`'s parent directory, pushing wakeups onto `rx`
+/// whenever filesystem activity touches the directory (`P2-05`). Falls back cleanly to `None` if
+/// the OS watcher cannot be initialized (caller uses `SPECTATE_FALLBACK_POLL` >= 1s).
+pub fn watch_path_changes(
+    path: &Path,
+) -> (Option<RecommendedWatcher>, mpsc::UnboundedReceiver<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let watch_dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        if res.is_ok() {
+            let _ = tx.send(());
+        }
+    })
+    .ok()
+    .and_then(|mut w| {
+        w.watch(&watch_dir, RecursiveMode::NonRecursive).ok()?;
+        Some(w)
+    });
+    (watcher, rx)
+}
+
+/// Lightweight runtime capability downgrade cache (`04-adapters.md §0.5`, `P2-07`).
+/// When a harness returns a method-not-found / unsupported error for an optional capability,
+/// that capability is downgraded to `false` until the detected harness version changes.
+#[derive(Debug, Default)]
+pub struct CapabilityDowngradeCache {
+    inner: RwLock<HashMap<HarnessId, (String, HashSet<String>)>>,
+}
+
+impl CapabilityDowngradeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_downgrade(&self, harness: HarnessId, version: &str, cap_key: &str) {
+        let mut guard = self.inner.write().unwrap();
+        let entry = guard
+            .entry(harness)
+            .or_insert_with(|| (version.to_string(), HashSet::new()));
+        if entry.0 != version {
+            entry.0 = version.to_string();
+            entry.1.clear();
+        }
+        entry.1.insert(cap_key.to_string());
+    }
+
+    pub fn is_downgraded(&self, harness: HarnessId, version: &str, cap_key: &str) -> bool {
+        let guard = self.inner.read().unwrap();
+        guard
+            .get(&harness)
+            .is_some_and(|(ver, set)| ver == version && set.contains(cap_key))
+    }
+
+    pub fn clear_for_version_change(&self, harness: HarnessId, current_version: &str) {
+        let mut guard = self.inner.write().unwrap();
+        if let Some((ver, _)) = guard.get(&harness)
+            && ver != current_version
+        {
+            guard.remove(&harness);
+        }
+    }
+
+    pub fn apply_to_capabilities(
+        &self,
+        harness: HarnessId,
+        version: &str,
+        caps: &mut Capabilities,
+    ) {
+        let downgraded: Vec<String> = {
+            let guard = self.inner.read().unwrap();
+            match guard.get(&harness) {
+                Some((ver, set)) if ver == version => set.iter().cloned().collect(),
+                _ => return,
+            }
+        };
+        for key in downgraded {
+            match key.as_str() {
+                "fork" => caps.fork = false,
+                "compact" => caps.compact = false,
+                "rename" => caps.rename = false,
+                "modeSwitch" => caps.mode_switch = false,
+                "steer" => caps.steer = false,
+                "fast" => caps.fast = false,
+                "plan" => caps.plan = false,
+                "spectate" => caps.spectate = false,
+                "quotaWindows" => caps.quota_windows = false,
+                "nativeQueue" => caps.native_queue = NativeQueueCap::Bool(false),
+                "background" => caps.background = ReadCap::Bool(false),
+                "rewindConversation" => caps.rewind_conversation = RewindCap::Bool(false),
+                _ => {}
+            }
+            caps.reasons
+                .insert(key, "cap.runtime.downgraded".to_string());
+        }
+    }
+}
+
+pub fn global_downgrade_cache() -> &'static CapabilityDowngradeCache {
+    static CACHE: OnceLock<CapabilityDowngradeCache> = OnceLock::new();
+    CACHE.get_or_init(CapabilityDowngradeCache::new)
+}
+
+/// Returns true when an `AdapterError` indicates an unsupported or missing RPC method
+/// that should trigger a runtime capability downgrade (`04-adapters.md §0.5`).
+pub fn is_method_unsupported_error(err: &AdapterError) -> bool {
+    match err {
+        AdapterError::Unsupported(_) => true,
+        AdapterError::Protocol(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("method not found")
+                || lower.contains("unknown method")
+                || lower.contains("unknown command")
+                || lower.contains("not supported")
+                || lower.contains("unsupported")
+                || lower.contains("-32601")
+        }
+        _ => false,
+    }
 }

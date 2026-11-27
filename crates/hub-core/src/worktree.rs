@@ -1,5 +1,7 @@
 use crate::error::{HubError, HubResult};
-use crate::git::{ensure_git_repo, run_git, run_git_checked};
+use crate::git::{
+    ensure_git_repo, run_git, run_git_checked, validate_git_ref, validate_git_ref_checked,
+};
 use crate::paths::expand_tilde;
 use hub_adapters::LoginEnv;
 use hub_proto::{ErrorCode, HarnessId, SessionWorktree};
@@ -29,7 +31,7 @@ impl StoredWorktree {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeDiskUsage {
     pub path: String,
@@ -48,7 +50,7 @@ pub async fn create_session_worktree(
     ensure_git_repo(repo_dir, env).await?;
 
     let base = match base_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => b.to_string(),
+        Some(b) => validate_git_ref_checked(repo_dir, env, b, false).await?,
         None => {
             let out = run_git(
                 repo_dir,
@@ -60,7 +62,7 @@ pub async fn create_session_worktree(
             .await?;
             let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if out.success && !b.is_empty() && b != "HEAD" {
-                b
+                validate_git_ref(&b)?
             } else {
                 "HEAD".to_string()
             }
@@ -68,7 +70,7 @@ pub async fn create_session_worktree(
     };
 
     let branch = match branch_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => validate_branch_name(b)?,
+        Some(b) => validate_branch_name(repo_dir, env, b).await?,
         None => {
             let suffix = random_alnum4();
             let h = crate::config::HubConfig::harness_key(harness);
@@ -83,6 +85,12 @@ pub async fn create_session_worktree(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "repo".to_string());
     let branch_dir = sanitize_path_segment(&branch);
+    if branch_dir.is_empty() {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git branch name",
+        ));
+    }
     let base_root = expand_tilde(worktree_base_dir);
     let target = base_root.join(repo_name).join(branch_dir);
 
@@ -94,7 +102,7 @@ pub async fn create_session_worktree(
     run_git_checked(
         repo_dir,
         env,
-        &["worktree", "add", "-b", &branch, &target_str, &base],
+        &["worktree", "add", "-b", &branch, "--", &target_str, &base],
         WORKTREE_TIMEOUT,
         &[],
     )
@@ -138,16 +146,31 @@ pub async fn remove_session_worktree(
             ));
         }
 
+        if validate_git_ref(&wt.base).is_err() || validate_git_ref(&wt.branch).is_err() {
+            return Err(HubError::protocol(
+                ErrorCode::WorktreeDirty,
+                "invalid worktree ref metadata; pass force=true to remove",
+            ));
+        }
+
         let range = format!("{}..{}", wt.base, wt.branch);
         let log_out = run_git(
             repo_dir,
             env,
-            &["log", "--oneline", &range],
+            &["log", "--oneline", &range, "--"],
             WORKTREE_TIMEOUT,
             &[],
         )
         .await?;
-        if log_out.success && !String::from_utf8_lossy(&log_out.stdout).trim().is_empty() {
+        // Fail closed: if `git log` fails, we cannot prove commits are merged into base.
+        if !log_out.success {
+            return Err(HubError::protocol_with_data(
+                ErrorCode::WorktreeDirty,
+                "unable to verify unmerged commits in worktree; pass force=true to remove",
+                serde_json::json!({ "detail": log_out.stderr.trim() }),
+            ));
+        }
+        if !String::from_utf8_lossy(&log_out.stdout).trim().is_empty() {
             return Err(HubError::protocol(
                 ErrorCode::WorktreeDirty,
                 "worktree branch has unmerged commits; pass force=true to remove",
@@ -159,6 +182,7 @@ pub async fn remove_session_worktree(
     if force {
         args.push("--force");
     }
+    args.push("--");
     args.push(&wt.path);
     run_git_checked(repo_dir, env, &args, WORKTREE_TIMEOUT, &[]).await?;
     Ok(())
@@ -227,19 +251,21 @@ fn random_alnum4() -> String {
         .collect()
 }
 
-fn validate_branch_name(branch: &str) -> HubResult<String> {
-    if branch.len() > 100
-        || branch.contains("..")
-        || branch.starts_with('-')
-        || branch.contains('\0')
-        || branch.contains(' ')
-    {
+async fn validate_branch_name(repo_dir: &Path, env: &LoginEnv, branch: &str) -> HubResult<String> {
+    if branch.len() > 100 || branch.eq_ignore_ascii_case("HEAD") {
         return Err(HubError::protocol(
             ErrorCode::BadRequest,
             "invalid git branch name",
         ));
     }
-    Ok(branch.to_string())
+    let validated = validate_git_ref_checked(repo_dir, env, branch, true).await?;
+    if sanitize_path_segment(&validated).is_empty() {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git branch name",
+        ));
+    }
+    Ok(validated)
 }
 
 fn sanitize_path_segment(s: &str) -> String {

@@ -4,19 +4,60 @@
   "description": "Root bundle used for generating the complete JSON Schema.",
   "type": "object",
   "required": [
+    "approvalAnswerParams",
+    "approvalPendingEvent",
+    "approvalResolvedEvent",
     "bgState",
+    "bgUpdatedEvent",
+    "blobBeginParams",
+    "blobBeginResult",
     "checkpoint",
+    "checkpointListResult",
+    "checkpointRestoreParams",
+    "checkpointRestoreResult",
     "clientFrame",
+    "deviceAuthErrorCode",
+    "deviceRenameParams",
+    "deviceRenewParams",
+    "deviceRenewResult",
     "envState",
+    "envUpdatedEvent",
     "errorCode",
     "eventKind",
     "fsEntry",
+    "fsListParams",
+    "fsListResult",
+    "fsReadParams",
+    "fsReadResult",
+    "fsSearchParams",
+    "fsSearchResult",
+    "gitCommitParams",
+    "gitCommitResult",
+    "gitDiffParams",
+    "gitDiffResult",
+    "gitDraftResult",
+    "gitPrParams",
+    "gitPrResult",
     "gitState",
+    "gitStateResult",
+    "gitUpdatedEvent",
     "harnessInfo",
+    "harnessModelsParams",
+    "harnessModelsResult",
+    "harnessUpdatedEvent",
+    "hubHelloParams",
+    "hubHelloResult",
     "hubInfo",
+    "hubStateResult",
+    "hubUpdatedEvent",
     "item",
+    "itemDeltaEvent",
+    "itemEvent",
+    "itemUpdatedEvent",
     "methodName",
     "noticeCode",
+    "opReadParams",
+    "opReadResult",
     "pairFinishPending",
     "pairFinishRequest",
     "pairInvite",
@@ -27,28 +68,110 @@
     "pairStartRequest",
     "pairStartResponse",
     "project",
+    "projectBrowseParams",
+    "projectBrowseResult",
+    "projectListResult",
+    "questionAnswerParams",
+    "queueRemoveParams",
     "quota",
+    "quotaReadParams",
+    "quotaReadResult",
+    "quotaUpdatedEvent",
+    "sendInput",
     "serverFrame",
+    "sessionAgentItemsParams",
+    "sessionAgentItemsResult",
+    "sessionAgentsResult",
+    "sessionArtifactsResult",
+    "sessionBgResult",
+    "sessionBgStopParams",
+    "sessionConfigParams",
+    "sessionConfigPatch",
+    "sessionConfigResult",
+    "sessionCreateParams",
+    "sessionEnvResult",
+    "sessionForkParams",
+    "sessionHandoffParams",
+    "sessionListParams",
+    "sessionListResult",
+    "sessionReadParams",
+    "sessionReadResult",
+    "sessionRemovedEvent",
+    "sessionRenameParams",
     "sessionSummary",
+    "sessionTakeParams",
+    "sessionUpsertedEvent",
+    "sessionWatchParams",
+    "sidParams",
+    "sidResult",
+    "spectateStateEvent",
+    "stateResult",
     "textHelperBindParams",
     "textHelperBindResult",
     "textHelperReleaseParams",
     "textHelperSnapshotParams",
     "textHelperSnapshotResult",
-    "turn"
+    "turn",
+    "turnEvent",
+    "turnSendParams",
+    "turnSendResult",
+    "usageUpdatedEvent",
+    "worktreeRemoveParams"
   ],
   "properties": {
+    "approvalAnswerParams": {
+      "$ref": "#/definitions/ApprovalAnswerParams"
+    },
+    "approvalPendingEvent": {
+      "$ref": "#/definitions/ApprovalPendingEvent"
+    },
+    "approvalResolvedEvent": {
+      "$ref": "#/definitions/ApprovalResolvedEvent"
+    },
     "bgState": {
       "$ref": "#/definitions/BgState"
+    },
+    "bgUpdatedEvent": {
+      "$ref": "#/definitions/BgUpdatedEvent"
+    },
+    "blobBeginParams": {
+      "$ref": "#/definitions/BlobBeginParams"
+    },
+    "blobBeginResult": {
+      "$ref": "#/definitions/BlobBeginResult"
     },
     "checkpoint": {
       "$ref": "#/definitions/Checkpoint"
     },
+    "checkpointListResult": {
+      "$ref": "#/definitions/CheckpointListResult"
+    },
+    "checkpointRestoreParams": {
+      "$ref": "#/definitions/CheckpointRestoreParams"
+    },
+    "checkpointRestoreResult": {
+      "$ref": "#/definitions/CheckpointRestoreResult"
+    },
     "clientFrame": {
       "$ref": "#/definitions/ClientFrame"
     },
+    "deviceAuthErrorCode": {
+      "$ref": "#/definitions/DeviceAuthErrorCode"
+    },
+    "deviceRenameParams": {
+      "$ref": "#/definitions/DeviceRenameParams"
+    },
+    "deviceRenewParams": {
+      "$ref": "#/definitions/DeviceRenewParams"
+    },
+    "deviceRenewResult": {
+      "$ref": "#/definitions/DeviceRenewResult"
+    },
     "envState": {
       "$ref": "#/definitions/EnvState"
+    },
+    "envUpdatedEvent": {
+      "$ref": "#/definitions/EnvUpdatedEvent"
     },
     "errorCode": {
       "$ref": "#/definitions/ErrorCode"
@@ -59,23 +182,104 @@
     "fsEntry": {
       "$ref": "#/definitions/FsEntry"
     },
+    "fsListParams": {
+      "$ref": "#/definitions/FsListParams"
+    },
+    "fsListResult": {
+      "$ref": "#/definitions/FsListResult"
+    },
+    "fsReadParams": {
+      "$ref": "#/definitions/FsReadParams"
+    },
+    "fsReadResult": {
+      "$ref": "#/definitions/FsReadResult"
+    },
+    "fsSearchParams": {
+      "$ref": "#/definitions/FsSearchParams"
+    },
+    "fsSearchResult": {
+      "$ref": "#/definitions/FsSearchResult"
+    },
+    "gitCommitParams": {
+      "$ref": "#/definitions/GitCommitParams"
+    },
+    "gitCommitResult": {
+      "$ref": "#/definitions/GitCommitResult"
+    },
+    "gitDiffParams": {
+      "$ref": "#/definitions/GitDiffParams"
+    },
+    "gitDiffResult": {
+      "$ref": "#/definitions/GitDiffResult"
+    },
+    "gitDraftResult": {
+      "$ref": "#/definitions/GitDraftResult"
+    },
+    "gitPrParams": {
+      "$ref": "#/definitions/GitPrParams"
+    },
+    "gitPrResult": {
+      "$ref": "#/definitions/GitPrResult"
+    },
     "gitState": {
       "$ref": "#/definitions/GitState"
+    },
+    "gitStateResult": {
+      "$ref": "#/definitions/GitStateResult"
+    },
+    "gitUpdatedEvent": {
+      "$ref": "#/definitions/GitUpdatedEvent"
     },
     "harnessInfo": {
       "$ref": "#/definitions/HarnessInfo"
     },
+    "harnessModelsParams": {
+      "$ref": "#/definitions/HarnessModelsParams"
+    },
+    "harnessModelsResult": {
+      "$ref": "#/definitions/HarnessModelsResult"
+    },
+    "harnessUpdatedEvent": {
+      "$ref": "#/definitions/HarnessUpdatedEvent"
+    },
+    "hubHelloParams": {
+      "$ref": "#/definitions/HubHelloParams"
+    },
+    "hubHelloResult": {
+      "$ref": "#/definitions/HubHelloResult"
+    },
     "hubInfo": {
       "$ref": "#/definitions/HubInfo"
     },
+    "hubStateResult": {
+      "$ref": "#/definitions/HubStateResult"
+    },
+    "hubUpdatedEvent": {
+      "$ref": "#/definitions/HubUpdatedEvent"
+    },
     "item": {
       "$ref": "#/definitions/Item"
+    },
+    "itemDeltaEvent": {
+      "$ref": "#/definitions/ItemDeltaEvent"
+    },
+    "itemEvent": {
+      "$ref": "#/definitions/ItemEvent"
+    },
+    "itemUpdatedEvent": {
+      "$ref": "#/definitions/ItemUpdatedEvent"
     },
     "methodName": {
       "$ref": "#/definitions/MethodName"
     },
     "noticeCode": {
       "$ref": "#/definitions/NoticeCode"
+    },
+    "opReadParams": {
+      "$ref": "#/definitions/OpReadParams"
+    },
+    "opReadResult": {
+      "$ref": "#/definitions/OpReadResult"
     },
     "pairFinishPending": {
       "$ref": "#/definitions/PairFinishPendingResponse"
@@ -107,14 +311,119 @@
     "project": {
       "$ref": "#/definitions/Project"
     },
+    "projectBrowseParams": {
+      "$ref": "#/definitions/ProjectBrowseParams"
+    },
+    "projectBrowseResult": {
+      "$ref": "#/definitions/ProjectBrowseResult"
+    },
+    "projectListResult": {
+      "$ref": "#/definitions/ProjectListResult"
+    },
+    "questionAnswerParams": {
+      "$ref": "#/definitions/QuestionAnswerParams"
+    },
+    "queueRemoveParams": {
+      "$ref": "#/definitions/QueueRemoveParams"
+    },
     "quota": {
       "$ref": "#/definitions/Quota"
+    },
+    "quotaReadParams": {
+      "$ref": "#/definitions/QuotaReadParams"
+    },
+    "quotaReadResult": {
+      "$ref": "#/definitions/QuotaReadResult"
+    },
+    "quotaUpdatedEvent": {
+      "$ref": "#/definitions/QuotaUpdatedEvent"
+    },
+    "sendInput": {
+      "$ref": "#/definitions/SendInput"
     },
     "serverFrame": {
       "$ref": "#/definitions/ServerFrame"
     },
+    "sessionAgentItemsParams": {
+      "$ref": "#/definitions/SessionAgentItemsParams"
+    },
+    "sessionAgentItemsResult": {
+      "$ref": "#/definitions/SessionAgentItemsResult"
+    },
+    "sessionAgentsResult": {
+      "$ref": "#/definitions/SessionAgentsResult"
+    },
+    "sessionArtifactsResult": {
+      "$ref": "#/definitions/SessionArtifactsResult"
+    },
+    "sessionBgResult": {
+      "$ref": "#/definitions/SessionBgResult"
+    },
+    "sessionBgStopParams": {
+      "$ref": "#/definitions/SessionBgStopParams"
+    },
+    "sessionConfigParams": {
+      "$ref": "#/definitions/SessionConfigParams"
+    },
+    "sessionConfigPatch": {
+      "$ref": "#/definitions/SessionConfigPatch"
+    },
+    "sessionConfigResult": {
+      "$ref": "#/definitions/SessionConfigResult"
+    },
+    "sessionCreateParams": {
+      "$ref": "#/definitions/SessionCreateParams"
+    },
+    "sessionEnvResult": {
+      "$ref": "#/definitions/SessionEnvResult"
+    },
+    "sessionForkParams": {
+      "$ref": "#/definitions/SessionForkParams"
+    },
+    "sessionHandoffParams": {
+      "$ref": "#/definitions/SessionHandoffParams"
+    },
+    "sessionListParams": {
+      "$ref": "#/definitions/SessionListParams"
+    },
+    "sessionListResult": {
+      "$ref": "#/definitions/SessionListResult"
+    },
+    "sessionReadParams": {
+      "$ref": "#/definitions/SessionReadParams"
+    },
+    "sessionReadResult": {
+      "$ref": "#/definitions/SessionReadResult"
+    },
+    "sessionRemovedEvent": {
+      "$ref": "#/definitions/SessionRemovedEvent"
+    },
+    "sessionRenameParams": {
+      "$ref": "#/definitions/SessionRenameParams"
+    },
     "sessionSummary": {
       "$ref": "#/definitions/SessionSummary"
+    },
+    "sessionTakeParams": {
+      "$ref": "#/definitions/SessionTakeParams"
+    },
+    "sessionUpsertedEvent": {
+      "$ref": "#/definitions/SessionUpsertedEvent"
+    },
+    "sessionWatchParams": {
+      "$ref": "#/definitions/SessionWatchParams"
+    },
+    "sidParams": {
+      "$ref": "#/definitions/SidParams"
+    },
+    "sidResult": {
+      "$ref": "#/definitions/SidResult"
+    },
+    "spectateStateEvent": {
+      "$ref": "#/definitions/SpectateStateEvent"
+    },
+    "stateResult": {
+      "$ref": "#/definitions/StateResult"
     },
     "textHelperBindParams": {
       "$ref": "#/definitions/TextHelperBindParams"
@@ -133,9 +442,49 @@
     },
     "turn": {
       "$ref": "#/definitions/Turn"
+    },
+    "turnEvent": {
+      "$ref": "#/definitions/TurnEvent"
+    },
+    "turnSendParams": {
+      "$ref": "#/definitions/TurnSendParams"
+    },
+    "turnSendResult": {
+      "$ref": "#/definitions/TurnSendResult"
+    },
+    "usageUpdatedEvent": {
+      "$ref": "#/definitions/UsageUpdatedEvent"
+    },
+    "worktreeRemoveParams": {
+      "$ref": "#/definitions/WorktreeRemoveParams"
     }
   },
   "definitions": {
+    "ApprovalAnswerParams": {
+      "type": "object",
+      "required": [
+        "approvalId",
+        "decision",
+        "sid"
+      ],
+      "properties": {
+        "approvalId": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/definitions/ApprovalOption"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
     "ApprovalCap": {
       "anyOf": [
         {
@@ -166,6 +515,54 @@
         "allow_turn",
         "deny"
       ]
+    },
+    "ApprovalPendingEvent": {
+      "type": "object",
+      "required": [
+        "item",
+        "sid",
+        "title"
+      ],
+      "properties": {
+        "item": {
+          "$ref": "#/definitions/Item"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalResolvedEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "sid",
+        "state"
+      ],
+      "properties": {
+        "by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/PendingResolutionKind"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      }
     },
     "ApprovalState": {
       "type": "string",
@@ -310,6 +707,53 @@
         "startedAt": {
           "type": "integer",
           "format": "int64"
+        }
+      }
+    },
+    "BgUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "bg"
+      ],
+      "properties": {
+        "bg": {
+          "$ref": "#/definitions/BgState"
+        }
+      }
+    },
+    "BlobBeginParams": {
+      "type": "object",
+      "required": [
+        "mime",
+        "name",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "BlobBeginResult": {
+      "type": "object",
+      "required": [
+        "uploadId"
+      ],
+      "properties": {
+        "uploadId": {
+          "type": "string"
         }
       }
     },
@@ -518,6 +962,77 @@
         }
       }
     },
+    "CheckpointListResult": {
+      "type": "object",
+      "required": [
+        "checkpoints"
+      ],
+      "properties": {
+        "checkpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Checkpoint"
+          }
+        }
+      }
+    },
+    "CheckpointRestoreParams": {
+      "type": "object",
+      "required": [
+        "code",
+        "conversation",
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "code": {
+          "type": "boolean"
+        },
+        "conversation": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckpointRestoreResult": {
+      "type": "object",
+      "required": [
+        "restored",
+        "safety"
+      ],
+      "properties": {
+        "restored": {
+          "$ref": "#/definitions/CheckpointRestoredDetail"
+        },
+        "safety": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckpointRestoredDetail": {
+      "type": "object",
+      "required": [
+        "code",
+        "conversation"
+      ],
+      "properties": {
+        "code": {
+          "type": "boolean"
+        },
+        "conversation": true,
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "ClientFrame": {
       "type": "object",
       "required": [
@@ -545,6 +1060,13 @@
         }
       }
     },
+    "CommentSide": {
+      "type": "string",
+      "enum": [
+        "new",
+        "old"
+      ]
+    },
     "ComputerCap": {
       "anyOf": [
         {
@@ -558,6 +1080,22 @@
         }
       ]
     },
+    "ConnectionScope": {
+      "type": "string",
+      "enum": [
+        "full",
+        "texthelper"
+      ]
+    },
+    "DeviceAuthErrorCode": {
+      "description": "Device authentication failure codes returned in HTTP 401 bodies (03-hub.md section 6).",
+      "type": "string",
+      "enum": [
+        "DEVICE_UNKNOWN",
+        "DEVICE_REVOKED",
+        "DEVICE_EXPIRED"
+      ]
+    },
     "DeviceKind": {
       "type": "string",
       "enum": [
@@ -566,11 +1104,52 @@
         "pc"
       ]
     },
+    "DeviceRenameParams": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "DeviceRenewParams": {
+      "type": "object",
+      "required": [
+        "csr"
+      ],
+      "properties": {
+        "csr": {
+          "type": "string"
+        }
+      }
+    },
+    "DeviceRenewResult": {
+      "type": "object",
+      "required": [
+        "certificate"
+      ],
+      "properties": {
+        "certificate": {
+          "type": "string"
+        }
+      }
+    },
     "DeviceRole": {
       "type": "string",
       "enum": [
         "operator",
         "viewer"
+      ]
+    },
+    "DiffScope": {
+      "type": "string",
+      "enum": [
+        "turn",
+        "uncommitted",
+        "branch"
       ]
     },
     "EnvCapabilities": {
@@ -723,6 +1302,17 @@
         }
       }
     },
+    "EnvUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "env"
+      ],
+      "properties": {
+        "env": {
+          "$ref": "#/definitions/EnvState"
+        }
+      }
+    },
     "ErrorBody": {
       "type": "object",
       "required": [
@@ -852,6 +1442,294 @@
         }
       }
     },
+    "FsListParams": {
+      "type": "object",
+      "required": [
+        "path",
+        "projectId"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FsListResult": {
+      "type": "object",
+      "required": [
+        "entries"
+      ],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FsEntry"
+          }
+        }
+      }
+    },
+    "FsReadParams": {
+      "type": "object",
+      "required": [
+        "path",
+        "projectId"
+      ],
+      "properties": {
+        "maxBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "path": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FsReadResult": {
+      "type": "object",
+      "required": [
+        "truncated"
+      ],
+      "properties": {
+        "blob": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lang": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FsSearchParams": {
+      "type": "object",
+      "required": [
+        "projectId",
+        "query"
+      ],
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FsSearchResult": {
+      "type": "object",
+      "required": [
+        "paths"
+      ],
+      "properties": {
+        "partial": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "GitCommitParams": {
+      "type": "object",
+      "required": [
+        "message",
+        "sid"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "GitCommitResult": {
+      "type": "object",
+      "required": [
+        "commit",
+        "git"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "git": {
+          "$ref": "#/definitions/GitState"
+        }
+      }
+    },
+    "GitDiffFile": {
+      "type": "object",
+      "required": [
+        "added",
+        "binary",
+        "op",
+        "path",
+        "removed"
+      ],
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "binary": {
+          "type": "boolean"
+        },
+        "op": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GitDiffParams": {
+      "type": "object",
+      "required": [
+        "scope",
+        "sid"
+      ],
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/definitions/DiffScope"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "GitDiffResult": {
+      "type": "object",
+      "required": [
+        "files",
+        "truncated"
+      ],
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GitDiffFile"
+          }
+        },
+        "patch": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "GitDraftResult": {
+      "type": "object",
+      "required": [
+        "message"
+      ],
+      "properties": {
+        "fallback": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
     "GitFile": {
       "type": "object",
       "required": [
@@ -911,6 +1789,54 @@
         },
         "url": {
           "type": "string"
+        }
+      }
+    },
+    "GitPrParams": {
+      "type": "object",
+      "required": [
+        "sid",
+        "title"
+      ],
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "GitPrResult": {
+      "type": "object",
+      "properties": {
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitPr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -976,6 +1902,28 @@
         }
       }
     },
+    "GitStateResult": {
+      "type": "object",
+      "required": [
+        "git"
+      ],
+      "properties": {
+        "git": {
+          "$ref": "#/definitions/GitState"
+        }
+      }
+    },
+    "GitUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "git"
+      ],
+      "properties": {
+        "git": {
+          "$ref": "#/definitions/GitState"
+        }
+      }
+    },
     "GitWorktree": {
       "type": "object",
       "required": [
@@ -988,6 +1936,25 @@
         },
         "path": {
           "type": "string"
+        }
+      }
+    },
+    "HandoffCarry": {
+      "type": "object",
+      "required": [
+        "summary",
+        "todos",
+        "worktree"
+      ],
+      "properties": {
+        "summary": {
+          "type": "boolean"
+        },
+        "todos": {
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "boolean"
         }
       }
     },
@@ -1081,6 +2048,37 @@
         }
       }
     },
+    "HarnessModelsParams": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "HarnessModelsResult": {
+      "type": "object",
+      "required": [
+        "models"
+      ],
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelInfo"
+          }
+        }
+      }
+    },
     "HarnessState": {
       "type": "string",
       "enum": [
@@ -1089,6 +2087,83 @@
         "error",
         "missing"
       ]
+    },
+    "HarnessUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessInfo"
+        }
+      }
+    },
+    "HelloClientInfo": {
+      "type": "object",
+      "required": [
+        "app",
+        "device",
+        "locale",
+        "version"
+      ],
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "HelloDeviceSummary": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "role"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/DeviceRole"
+        }
+      }
+    },
+    "HelloResumeReq": {
+      "type": "object",
+      "required": [
+        "seq"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "HelloResumeResult": {
+      "type": "object",
+      "required": [
+        "ok"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
     },
     "HostOs": {
       "type": "string",
@@ -1125,6 +2200,86 @@
         },
         "textHelper": {
           "type": "boolean"
+        }
+      }
+    },
+    "HubHelloParams": {
+      "type": "object",
+      "required": [
+        "client",
+        "protocol"
+      ],
+      "properties": {
+        "client": {
+          "$ref": "#/definitions/HelloClientInfo"
+        },
+        "protocol": {
+          "$ref": "#/definitions/ProtocolRange"
+        },
+        "resume": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HelloResumeReq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConnectionScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "HubHelloResult": {
+      "type": "object",
+      "required": [
+        "device",
+        "harnesses",
+        "hub",
+        "protocol",
+        "quotas",
+        "resume",
+        "seq"
+      ],
+      "properties": {
+        "device": {
+          "$ref": "#/definitions/HelloDeviceSummary"
+        },
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessInfo"
+          }
+        },
+        "hub": {
+          "$ref": "#/definitions/HubInfo"
+        },
+        "protocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "quotas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Quota"
+          }
+        },
+        "resume": {
+          "$ref": "#/definitions/HelloResumeResult"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
         }
       }
     },
@@ -1185,6 +2340,42 @@
         }
       }
     },
+    "HubStateResult": {
+      "type": "object",
+      "required": [
+        "harnesses",
+        "hub",
+        "quotas"
+      ],
+      "properties": {
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessInfo"
+          }
+        },
+        "hub": {
+          "$ref": "#/definitions/HubInfo"
+        },
+        "quotas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Quota"
+          }
+        }
+      }
+    },
+    "HubUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "hub"
+      ],
+      "properties": {
+        "hub": {
+          "$ref": "#/definitions/HubInfo"
+        }
+      }
+    },
     "ImageCap": {
       "anyOf": [
         {
@@ -1197,6 +2388,31 @@
           ]
         }
       ]
+    },
+    "InlineComment": {
+      "type": "object",
+      "required": [
+        "line",
+        "path",
+        "side",
+        "text"
+      ],
+      "properties": {
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "path": {
+          "type": "string"
+        },
+        "side": {
+          "$ref": "#/definitions/CommentSide"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
     },
     "Item": {
       "type": "object",
@@ -1690,6 +2906,38 @@
         }
       }
     },
+    "ItemDeltaEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "off",
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "off": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "ItemEvent": {
+      "type": "object",
+      "required": [
+        "item"
+      ],
+      "properties": {
+        "item": {
+          "$ref": "#/definitions/Item"
+        }
+      }
+    },
     "ItemStatus": {
       "type": "string",
       "enum": [
@@ -1698,6 +2946,19 @@
         "failed",
         "cancelled"
       ]
+    },
+    "ItemUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "patch"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "patch": true
+      }
     },
     "MethodName": {
       "description": "All RPC method names defined in Hub Protocol v2 (02-protocol.md section 8).",
@@ -1870,6 +3131,49 @@
         "info",
         "warn",
         "error"
+      ]
+    },
+    "OpReadParams": {
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "type": "string"
+        }
+      }
+    },
+    "OpReadResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": true,
+        "state": {
+          "$ref": "#/definitions/OpState"
+        }
+      }
+    },
+    "OpState": {
+      "type": "string",
+      "enum": [
+        "running",
+        "done",
+        "failed",
+        "unknown",
+        "not_found"
       ]
     },
     "PairAddress": {
@@ -2108,6 +3412,13 @@
         }
       }
     },
+    "PendingResolutionKind": {
+      "type": "string",
+      "enum": [
+        "approval",
+        "question"
+      ]
+    },
     "PlanState": {
       "type": "string",
       "enum": [
@@ -2161,6 +3472,62 @@
         }
       }
     },
+    "ProjectBrowseEntry": {
+      "type": "object",
+      "required": [
+        "dir",
+        "name"
+      ],
+      "properties": {
+        "dir": {
+          "type": "boolean"
+        },
+        "hasSessions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "isRepo": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "ProjectBrowseParams": {
+      "type": "object",
+      "required": [
+        "path",
+        "root"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      }
+    },
+    "ProjectBrowseResult": {
+      "type": "object",
+      "required": [
+        "entries"
+      ],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProjectBrowseEntry"
+          }
+        }
+      }
+    },
     "ProjectGit": {
       "type": "object",
       "required": [
@@ -2173,6 +3540,20 @@
         },
         "dirty": {
           "type": "boolean"
+        }
+      }
+    },
+    "ProjectListResult": {
+      "type": "object",
+      "required": [
+        "projects"
+      ],
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Project"
+          }
         }
       }
     },
@@ -2212,6 +3593,28 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "QuestionAnswerParams": {
+      "type": "object",
+      "required": [
+        "answers",
+        "questionId",
+        "sid"
+      ],
+      "properties": {
+        "answers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/QuestionAnswer"
+          }
+        },
+        "questionId": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
         }
       }
     },
@@ -2282,6 +3685,21 @@
         "native"
       ]
     },
+    "QueueRemoveParams": {
+      "type": "object",
+      "required": [
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
     "Quota": {
       "type": "object",
       "required": [
@@ -2347,6 +3765,41 @@
         }
       }
     },
+    "QuotaReadParams": {
+      "type": "object",
+      "properties": {
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refresh": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "QuotaReadResult": {
+      "type": "object",
+      "required": [
+        "quotas"
+      ],
+      "properties": {
+        "quotas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Quota"
+          }
+        }
+      }
+    },
     "QuotaState": {
       "type": "string",
       "enum": [
@@ -2354,6 +3807,17 @@
         "unavailable",
         "needs_run"
       ]
+    },
+    "QuotaUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "quota"
+      ],
+      "properties": {
+        "quota": {
+          "$ref": "#/definitions/Quota"
+        }
+      }
     },
     "QuotaUsage": {
       "type": "object",
@@ -2466,6 +3930,52 @@
         }
       ]
     },
+    "SendInput": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "attachments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "comments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/InlineComment"
+          }
+        },
+        "refs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "SendWhen": {
+      "type": "string",
+      "enum": [
+        "now",
+        "steer",
+        "queue"
+      ]
+    },
     "ServerFrame": {
       "anyOf": [
         {
@@ -2534,6 +4044,109 @@
         }
       ]
     },
+    "SessionAgentItemsParams": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "sid"
+      ],
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionAgentItemsResult": {
+      "type": "object",
+      "required": [
+        "items",
+        "more"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        },
+        "more": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SessionAgentsResult": {
+      "type": "object",
+      "required": [
+        "agents"
+      ],
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        }
+      }
+    },
+    "SessionArtifactsResult": {
+      "type": "object",
+      "required": [
+        "artifacts"
+      ],
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        }
+      }
+    },
+    "SessionBgResult": {
+      "type": "object",
+      "required": [
+        "bg"
+      ],
+      "properties": {
+        "bg": {
+          "$ref": "#/definitions/BgState"
+        }
+      }
+    },
+    "SessionBgStopParams": {
+      "type": "object",
+      "required": [
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
     "SessionChange": {
       "type": "object",
       "required": [
@@ -2592,6 +4205,81 @@
         }
       }
     },
+    "SessionConfigParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fast": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionConfigPatch": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fast": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SessionConfigResult": {
+      "type": "object",
+      "required": [
+        "config"
+      ],
+      "properties": {
+        "config": {
+          "$ref": "#/definitions/SessionConfig"
+        }
+      }
+    },
     "SessionControl": {
       "type": "string",
       "enum": [
@@ -2600,6 +4288,214 @@
         "external",
         "archived"
       ]
+    },
+    "SessionCreateParams": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "first": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SendInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WorktreeOption"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SessionEnvResult": {
+      "type": "object",
+      "required": [
+        "env"
+      ],
+      "properties": {
+        "env": {
+          "$ref": "#/definitions/EnvState"
+        }
+      }
+    },
+    "SessionForkParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "atItem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionHandoffParams": {
+      "type": "object",
+      "required": [
+        "carry",
+        "sid",
+        "to"
+      ],
+      "properties": {
+        "carry": {
+          "$ref": "#/definitions/HandoffCarry"
+        },
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sid": {
+          "type": "string"
+        },
+        "to": {
+          "$ref": "#/definitions/HarnessId"
+        }
+      }
+    },
+    "SessionListFilter": {
+      "type": "object",
+      "properties": {
+        "archived": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "control": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionControl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SessionListParams": {
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionListFilter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SessionListResult": {
+      "type": "object",
+      "required": [
+        "sessions"
+      ],
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SessionSummary"
+          }
+        }
+      }
     },
     "SessionLive": {
       "type": "object",
@@ -2653,6 +4549,100 @@
           "type": "string"
         },
         "name": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionReadParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sid": {
+          "type": "string"
+        },
+        "tail": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "SessionReadResult": {
+      "type": "object",
+      "required": [
+        "items",
+        "more",
+        "seq",
+        "session",
+        "turns"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        },
+        "more": {
+          "type": "boolean"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "session": {
+          "$ref": "#/definitions/SessionSummary"
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Turn"
+          }
+        }
+      }
+    },
+    "SessionRemovedEvent": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionRenameParams": {
+      "type": "object",
+      "required": [
+        "sid",
+        "title"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        },
+        "title": {
           "type": "string"
         }
       }
@@ -2781,6 +4771,44 @@
         }
       }
     },
+    "SessionTakeParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fork": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionUpsertedEvent": {
+      "type": "object",
+      "required": [
+        "session"
+      ],
+      "properties": {
+        "session": {
+          "$ref": "#/definitions/SessionSummary"
+        }
+      }
+    },
     "SessionUsage": {
       "type": "object",
       "required": [
@@ -2815,6 +4843,20 @@
         }
       }
     },
+    "SessionWatchParams": {
+      "type": "object",
+      "required": [
+        "sids"
+      ],
+      "properties": {
+        "sids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "SessionWorktree": {
       "type": "object",
       "required": [
@@ -2830,13 +4872,69 @@
         }
       }
     },
+    "SidParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SidResult": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SpectateStateEvent": {
+      "type": "object",
+      "required": [
+        "active"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "StateResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      }
+    },
     "StreamingCap": {
       "anyOf": [
         {
-          "type": "null"
+          "type": "boolean",
+          "enum": [
+            true
+          ]
         },
         {
-          "type": "null"
+          "type": "string",
+          "enum": [
+            "coarse"
+          ]
         }
       ]
     },
@@ -3270,6 +5368,63 @@
         }
       }
     },
+    "TurnEvent": {
+      "type": "object",
+      "required": [
+        "turn"
+      ],
+      "properties": {
+        "turn": {
+          "$ref": "#/definitions/Turn"
+        }
+      }
+    },
+    "TurnSendParams": {
+      "type": "object",
+      "required": [
+        "input",
+        "sid",
+        "when"
+      ],
+      "properties": {
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "$ref": "#/definitions/SendInput"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "when": {
+          "$ref": "#/definitions/SendWhen"
+        }
+      }
+    },
+    "TurnSendResult": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "TurnStatus": {
       "type": "string",
       "enum": [
@@ -3292,6 +5447,17 @@
         }
       ]
     },
+    "UsageUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "usage"
+      ],
+      "properties": {
+        "usage": {
+          "$ref": "#/definitions/SessionUsage"
+        }
+      }
+    },
     "UserVia": {
       "type": "string",
       "enum": [
@@ -3302,6 +5468,46 @@
         "comments",
         "handoff"
       ]
+    },
+    "WorktreeOption": {
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WorktreeRemoveParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "force": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
     }
   }
 }

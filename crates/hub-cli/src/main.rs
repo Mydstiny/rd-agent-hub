@@ -1,5 +1,17 @@
 use anyhow::{Context, Result, bail};
-use hub_core::{HubPaths, HubRuntime, MdnsAdvertiser, RuntimeTuning, init_logging, start_server};
+use hub_core::diagnostics::{
+    DiagnosticBundle, StorageStats, build_diagnostic_bundle_read_only,
+    compute_storage_stats_read_only,
+};
+use hub_core::env::capture_login_env;
+use hub_core::network::{current_host_os, discover_local_addresses};
+use hub_core::paths::write_private_file;
+use hub_core::probe::{DoctorHarnessReport, has_gh_cli, probe_harnesses_read_only};
+use hub_core::storage::Database;
+use hub_core::{
+    CompatMatrix, HubConfig, HubPaths, HubRuntime, InstanceLock, MdnsAdvertiser, PkiManager,
+    RuntimeTuning, init_logging, query_ipc, start_ipc_server, start_server,
+};
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -96,9 +108,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(other) => {
-            eprintln!("Command '{other}' is scheduled for upcoming milestones.");
+            eprintln!("Unknown command: '{other}'");
             print_usage();
-            Ok(())
+            bail!("unknown command: {other}");
         }
     }
 }
@@ -110,14 +122,35 @@ fn print_usage() {
     );
 }
 
+fn open_db_read_only_if_exists(paths: &HubPaths) -> Result<Option<Database>> {
+    let db_path = paths.db_file();
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(Database::open_read_only(&db_path)?))
+}
+
+fn ensure_not_running_for_mutating_cmd(paths: &HubPaths, cmd: &str) -> Result<()> {
+    if InstanceLock::is_held(paths) {
+        bail!(
+            "RD Agent Hub daemon is currently running for {}; refusing mutating command '{}'. Use the running app or stop the daemon first.",
+            paths.root().display(),
+            cmd
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_storage(args: CliArgs) -> Result<()> {
     let paths = resolve_paths(args.data_dir)?;
-    let tuning = RuntimeTuning {
-        skip_login_env_capture: true,
-        ..RuntimeTuning::default()
+    let stats: StorageStats = if let Some(val) = query_ipc(&paths, "storage").await? {
+        serde_json::from_value(val).context("invalid IPC storage response")?
+    } else {
+        let cfg = HubConfig::load_read_only(&paths)?;
+        let db = open_db_read_only_if_exists(&paths)?;
+        compute_storage_stats_read_only(&paths, &cfg, db.as_ref())?
     };
-    let rt = HubRuntime::start(paths, tuning).await?;
-    let stats = rt.storage_stats()?;
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&stats)?);
     } else {
@@ -145,8 +178,19 @@ async fn cmd_export_diagnostics(args: CliArgs) -> Result<()> {
         .first()
         .context("export-diagnostics requires an <output-path> argument")?;
     let paths = resolve_paths(args.data_dir)?;
-    let rt = HubRuntime::start(paths, RuntimeTuning::default()).await?;
-    let bundle = rt.export_diagnostics(std::path::Path::new(out_path))?;
+    let bundle: DiagnosticBundle =
+        if let Some(val) = query_ipc(&paths, "export-diagnostics").await? {
+            serde_json::from_value(val).context("invalid IPC diagnostics response")?
+        } else {
+            let cfg = HubConfig::load_read_only(&paths)?;
+            let db = open_db_read_only_if_exists(&paths)?;
+            let compat = CompatMatrix::load_default();
+            let env = capture_login_env().await;
+            let reports = probe_harnesses_read_only(&cfg, &compat, &env).await;
+            build_diagnostic_bundle_read_only(&paths, &cfg, db.as_ref(), reports)?
+        };
+    let json_bytes = serde_json::to_vec_pretty(&bundle)?;
+    write_private_file(std::path::Path::new(out_path), &json_bytes)?;
     println!(
         "Exported redacted diagnostics ({} log excerpts, {} tables) to {}",
         bundle.logs.len(),
@@ -158,61 +202,124 @@ async fn cmd_export_diagnostics(args: CliArgs) -> Result<()> {
 
 async fn cmd_doctor(args: CliArgs) -> Result<()> {
     let paths = resolve_paths(args.data_dir)?;
-    let rt = HubRuntime::start(paths.clone(), RuntimeTuning::default()).await?;
-    let reports = rt.doctor_reports();
-    let cfg = rt.config.read().unwrap().clone();
-    let devices = rt.db.list_devices()?;
-    let roots = rt.db.list_roots()?;
-    let tables = rt.db.table_names()?;
-    let hub_info = rt.build_hub_info(None);
+    let report = if let Some(val) = query_ipc(&paths, "doctor").await? {
+        val
+    } else {
+        let cfg = HubConfig::load_read_only(&paths)?;
+        let db = open_db_read_only_if_exists(&paths)?;
+        let compat = CompatMatrix::load_default();
+        let env = capture_login_env().await;
+        let reports = probe_harnesses_read_only(&cfg, &compat, &env).await;
+        let (instance, server_name, devices, roots, tables, schema_ver, journal_mode) = match db {
+            Some(ref d) => {
+                let inst = d
+                    .get_meta("instance_id")?
+                    .unwrap_or_else(|| "uninitialized".to_string());
+                let sname = if inst == "uninitialized" {
+                    "-".to_string()
+                } else {
+                    format!("hub-{inst}.rdhub.internal")
+                };
+                (
+                    inst,
+                    sname,
+                    d.list_devices()?,
+                    d.list_roots()?,
+                    d.table_names()?,
+                    d.schema_version()?,
+                    d.journal_mode()?,
+                )
+            }
+            None => (
+                "uninitialized".to_string(),
+                "-".to_string(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0u32,
+                "-".to_string(),
+            ),
+        };
+        let ca_fp = PkiManager::read_ca_fingerprint_b64url_read_only(&paths)
+            .unwrap_or_else(|| "-".to_string());
 
-    let report = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "protocol": hub_proto::PROTOCOL_VERSION,
-        "instance": rt.pki.instance_id(),
-        "serverName": rt.pki.server_name(),
-        "caFingerprint": rt.pki.ca_fingerprint_b64url(),
-        "dataDir": paths.root().to_string_lossy(),
-        "port": cfg.port,
-        "os": hub_info.os,
-        "ghAvailable": hub_info.features.gh,
-        "addresses": hub_info.addresses,
-        "rootsCount": roots.len(),
-        "pairedDevicesCount": devices.iter().filter(|d| !d.revoked).count(),
-        "schemaVersion": rt.db.schema_version()?,
-        "tableCount": tables.len(),
-        "harnesses": reports,
-    });
+        serde_json::json!({
+            "running": false,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": hub_proto::PROTOCOL_VERSION,
+            "instance": instance,
+            "serverName": server_name,
+            "caFingerprint": ca_fp,
+            "dataDir": paths.root().to_string_lossy(),
+            "port": cfg.port,
+            "os": current_host_os(),
+            "ghAvailable": has_gh_cli(&env),
+            "addresses": discover_local_addresses(),
+            "rootsCount": roots.len(),
+            "pairedDevicesCount": devices.iter().filter(|d| !d.revoked).count(),
+            "schemaVersion": schema_ver,
+            "tableCount": tables.len(),
+            "journalMode": journal_mode,
+            "harnesses": reports,
+        })
+    };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("RD Agent Hub doctor v{}", env!("CARGO_PKG_VERSION"));
-        println!("  Data dir    : {}", paths.root().display());
-        println!("  Instance ID : {}", rt.pki.instance_id());
-        println!("  Server Name : {}", rt.pki.server_name());
-        println!("  CA SHA-256  : {}", rt.pki.ca_fingerprint_b64url());
+        println!(
+            "  Daemon      : {}",
+            if report["running"].as_bool().unwrap_or(false) {
+                "running (via local IPC)"
+            } else {
+                "stopped (read-only inspection)"
+            }
+        );
+        println!(
+            "  Data dir    : {}",
+            report["dataDir"].as_str().unwrap_or("-")
+        );
+        println!(
+            "  Instance ID : {}",
+            report["instance"].as_str().unwrap_or("-")
+        );
+        println!(
+            "  Server Name : {}",
+            report["serverName"].as_str().unwrap_or("-")
+        );
+        println!(
+            "  CA SHA-256  : {}",
+            report["caFingerprint"].as_str().unwrap_or("-")
+        );
         println!(
             "  Database    : schema v{} ({} tables, WAL={})",
-            rt.db.schema_version()?,
-            tables.len(),
-            rt.db.journal_mode()?
+            report["schemaVersion"].as_u64().unwrap_or(0),
+            report["tableCount"].as_u64().unwrap_or(0),
+            report["journalMode"].as_str().unwrap_or("-")
         );
         println!(
             "  Paired devs : {}",
-            devices.iter().filter(|d| !d.revoked).count()
+            report["pairedDevicesCount"].as_u64().unwrap_or(0)
         );
-        println!("  Roots       : {}", roots.len());
+        println!(
+            "  Roots       : {}",
+            report["rootsCount"].as_u64().unwrap_or(0)
+        );
         println!("  Harnesses   :");
-        for h in &reports {
-            println!(
-                "    - {:6} installed={:<5} adapter={:<5} version={:<14} untested={}",
-                format!("{:?}", h.id).to_lowercase(),
-                h.installed,
-                h.adapter_registered,
-                h.version.as_deref().unwrap_or("-"),
-                h.untested
-            );
+        if let Ok(harnesses) =
+            serde_json::from_value::<Vec<DoctorHarnessReport>>(report["harnesses"].clone())
+        {
+            for h in &harnesses {
+                println!(
+                    "    - {:6} installed={:<5} adapter={:<5} version={:<14} untested={}",
+                    format!("{:?}", h.id).to_lowercase(),
+                    h.installed,
+                    h.adapter_registered,
+                    h.version.as_deref().unwrap_or("-"),
+                    h.untested
+                );
+            }
         }
     }
     Ok(())
@@ -220,50 +327,96 @@ async fn cmd_doctor(args: CliArgs) -> Result<()> {
 
 async fn cmd_status(args: CliArgs) -> Result<()> {
     let paths = resolve_paths(args.data_dir)?;
-    let tuning = RuntimeTuning {
-        skip_login_env_capture: true,
-        ..RuntimeTuning::default()
-    };
-    let rt = HubRuntime::start(paths.clone(), tuning).await?;
-    let cfg = rt.config.read().unwrap().clone();
-    let devices = rt.db.list_devices()?;
-    let sessions = rt.db.list_sessions()?;
-    let roots = rt.db.list_roots()?;
+    let status = if let Some(val) = query_ipc(&paths, "status").await? {
+        val
+    } else {
+        let cfg = HubConfig::load_read_only(&paths)?;
+        let db = open_db_read_only_if_exists(&paths)?;
+        let (instance, server_name, devices, sessions, roots) = match db {
+            Some(ref d) => {
+                let inst = d
+                    .get_meta("instance_id")?
+                    .unwrap_or_else(|| "uninitialized".to_string());
+                let sname = if inst == "uninitialized" {
+                    "-".to_string()
+                } else {
+                    format!("hub-{inst}.rdhub.internal")
+                };
+                (
+                    inst,
+                    sname,
+                    d.list_devices()?,
+                    d.list_sessions()?,
+                    d.list_roots()?,
+                )
+            }
+            None => (
+                "uninitialized".to_string(),
+                "-".to_string(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
 
-    let status = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "protocol": hub_proto::PROTOCOL_VERSION,
-        "instance": rt.pki.instance_id(),
-        "serverName": rt.pki.server_name(),
-        "port": cfg.port,
-        "paused": cfg.paused,
-        "discoveryPairing": cfg.discovery_pairing,
-        "activeDevices": devices.iter().filter(|d| !d.revoked).count(),
-        "sessions": sessions.len(),
-        "roots": roots,
-        "addresses": rt.advertised_addresses(),
-    });
+        serde_json::json!({
+            "running": false,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": hub_proto::PROTOCOL_VERSION,
+            "instance": instance,
+            "serverName": server_name,
+            "port": cfg.port,
+            "paused": cfg.paused,
+            "discoveryPairing": cfg.discovery_pairing,
+            "activeDevices": devices.iter().filter(|d| !d.revoked).count(),
+            "totalDevices": devices.len(),
+            "sessions": sessions.len(),
+            "roots": roots,
+            "addresses": discover_local_addresses(),
+        })
+    };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
         println!("RD Agent Hub status v{}", env!("CARGO_PKG_VERSION"));
-        println!("  Instance   : {}", rt.pki.instance_id());
-        println!("  ServerName : {}", rt.pki.server_name());
-        println!("  Port       : {}", cfg.port);
+        println!(
+            "  Daemon     : {}",
+            if status["running"].as_bool().unwrap_or(false) {
+                "running (via local IPC)"
+            } else {
+                "stopped (read-only inspection)"
+            }
+        );
+        println!(
+            "  Instance   : {}",
+            status["instance"].as_str().unwrap_or("-")
+        );
+        println!(
+            "  ServerName : {}",
+            status["serverName"].as_str().unwrap_or("-")
+        );
+        println!("  Port       : {}", status["port"].as_u64().unwrap_or(0));
         println!(
             "  Devices    : {} active / {} total",
-            devices.iter().filter(|d| !d.revoked).count(),
-            devices.len()
+            status["activeDevices"].as_u64().unwrap_or(0),
+            status["totalDevices"].as_u64().unwrap_or(0),
         );
-        println!("  Sessions   : {}", sessions.len());
-        println!("  Roots      : {}", roots.len());
+        println!(
+            "  Sessions   : {}",
+            status["sessions"].as_u64().unwrap_or(0)
+        );
+        println!(
+            "  Roots      : {}",
+            status["roots"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
     }
     Ok(())
 }
 
 async fn cmd_pair(args: CliArgs) -> Result<()> {
     let paths = resolve_paths(args.data_dir)?;
+    ensure_not_running_for_mutating_cmd(&paths, "pair")?;
     let tuning = RuntimeTuning {
         skip_login_env_capture: true,
         ..RuntimeTuning::default()
@@ -281,7 +434,9 @@ async fn cmd_pair(args: CliArgs) -> Result<()> {
 
 async fn cmd_serve(args: CliArgs) -> Result<()> {
     let paths = resolve_paths(args.data_dir)?;
-    let _log_guard = init_logging(&paths, "info");
+    ensure_not_running_for_mutating_cmd(&paths, "serve")?;
+    let initial_cfg = HubConfig::load_read_only(&paths).unwrap_or_default();
+    let _log_guard = init_logging(&paths, &initial_cfg.log_level);
     let rt = HubRuntime::start(paths.clone(), RuntimeTuning::default()).await?;
 
     for root in &args.roots {
@@ -293,6 +448,13 @@ async fn cmd_serve(args: CliArgs) -> Result<()> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     let server = start_server(rt.clone(), bind_addr).await?;
     let actual_port = server.local_addr.port();
+    let ipc_server = match start_ipc_server(rt.clone()) {
+        Ok(ipc) => Some(ipc),
+        Err(e) => {
+            eprintln!("Warning: local IPC socket unavailable: {e}");
+            None
+        }
+    };
 
     let mdns = if args.no_mdns {
         None
@@ -425,6 +587,9 @@ async fn cmd_serve(args: CliArgs) -> Result<()> {
     println!("\nShutting down RD Agent Hub...");
     if let Some(adv) = mdns {
         adv.stop();
+    }
+    if let Some(ipc) = ipc_server {
+        ipc.shutdown().await;
     }
     server.shutdown().await;
     rt.close_all_sessions().await;

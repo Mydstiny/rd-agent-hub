@@ -47,6 +47,7 @@ pub const TEXT_HELPER_MAX_LEASES_GLOBAL: usize = 32;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HubProtocolV2Schema {
+    // Pairing REST DTOs
     pub pair_invite: PairInvitePayload,
     pub pair_request: PairRequest,
     pub pair_response: PairResponse,
@@ -56,8 +57,17 @@ pub struct HubProtocolV2Schema {
     pub pair_reveal_response: PairRevealResponse,
     pub pair_finish_request: PairFinishRequest,
     pub pair_finish_pending: PairFinishPendingResponse,
+
+    // Wire frames & enums
     pub client_frame: ClientFrame,
     pub server_frame: ServerFrame,
+    pub method_name: MethodName,
+    pub event_kind: EventKind,
+    pub error_code: ErrorCode,
+    pub device_auth_error_code: DeviceAuthErrorCode,
+    pub notice_code: NoticeCode,
+
+    // Core models
     pub hub_info: HubInfo,
     pub harness_info: HarnessInfo,
     pub project: Project,
@@ -70,15 +80,103 @@ pub struct HubProtocolV2Schema {
     pub bg_state: BgState,
     pub env_state: EnvState,
     pub fs_entry: FsEntry,
-    pub method_name: MethodName,
-    pub event_kind: EventKind,
-    pub error_code: ErrorCode,
-    pub notice_code: NoticeCode,
+
+    // 8.1 Connection & global RPC DTOs
+    pub hub_hello_params: HubHelloParams,
+    pub hub_hello_result: HubHelloResult,
+    pub blob_begin_params: BlobBeginParams,
+    pub blob_begin_result: BlobBeginResult,
+    pub hub_state_result: HubStateResult,
+    pub op_read_params: OpReadParams,
+    pub op_read_result: OpReadResult,
+    pub device_renew_params: DeviceRenewParams,
+    pub device_renew_result: DeviceRenewResult,
+    pub device_rename_params: DeviceRenameParams,
+    pub harness_models_params: HarnessModelsParams,
+    pub harness_models_result: HarnessModelsResult,
+    pub quota_read_params: QuotaReadParams,
+    pub quota_read_result: QuotaReadResult,
+
+    // 8.2 Projects & files RPC DTOs
+    pub project_list_result: ProjectListResult,
+    pub project_browse_params: ProjectBrowseParams,
+    pub project_browse_result: ProjectBrowseResult,
+    pub fs_list_params: FsListParams,
+    pub fs_list_result: FsListResult,
+    pub fs_read_params: FsReadParams,
+    pub fs_read_result: FsReadResult,
+    pub fs_search_params: FsSearchParams,
+    pub fs_search_result: FsSearchResult,
+
+    // 8.3 Sessions & 8.4 Turns RPC DTOs
+    pub send_input: SendInput,
+    pub session_config_patch: SessionConfigPatch,
+    pub session_list_params: SessionListParams,
+    pub session_list_result: SessionListResult,
+    pub session_read_params: SessionReadParams,
+    pub session_read_result: SessionReadResult,
+    pub session_watch_params: SessionWatchParams,
+    pub session_create_params: SessionCreateParams,
+    pub sid_result: SidResult,
+    pub sid_params: SidParams,
+    pub session_take_params: SessionTakeParams,
+    pub session_rename_params: SessionRenameParams,
+    pub session_fork_params: SessionForkParams,
+    pub session_config_params: SessionConfigParams,
+    pub session_config_result: SessionConfigResult,
+    pub session_handoff_params: SessionHandoffParams,
+    pub session_agents_result: SessionAgentsResult,
+    pub session_agent_items_params: SessionAgentItemsParams,
+    pub session_agent_items_result: SessionAgentItemsResult,
+    pub session_artifacts_result: SessionArtifactsResult,
+    pub session_bg_result: SessionBgResult,
+    pub session_bg_stop_params: SessionBgStopParams,
+    pub session_env_result: SessionEnvResult,
+    pub turn_send_params: TurnSendParams,
+    pub turn_send_result: TurnSendResult,
+    pub queue_remove_params: QueueRemoveParams,
+    pub approval_answer_params: ApprovalAnswerParams,
+    pub state_result: StateResult,
+    pub question_answer_params: QuestionAnswerParams,
+
+    // 8.5 Git, worktrees & checkpoints RPC DTOs
+    pub git_state_result: GitStateResult,
+    pub git_diff_params: GitDiffParams,
+    pub git_diff_result: GitDiffResult,
+    pub git_draft_result: GitDraftResult,
+    pub git_commit_params: GitCommitParams,
+    pub git_commit_result: GitCommitResult,
+    pub git_pr_params: GitPrParams,
+    pub git_pr_result: GitPrResult,
+    pub worktree_remove_params: WorktreeRemoveParams,
+    pub checkpoint_list_result: CheckpointListResult,
+    pub checkpoint_restore_params: CheckpointRestoreParams,
+    pub checkpoint_restore_result: CheckpointRestoreResult,
+
+    // 8.6 Text Input Helper RPC DTOs
     pub text_helper_bind_params: TextHelperBindParams,
     pub text_helper_bind_result: TextHelperBindResult,
     pub text_helper_snapshot_params: TextHelperSnapshotParams,
     pub text_helper_snapshot_result: TextHelperSnapshotResult,
     pub text_helper_release_params: TextHelperReleaseParams,
+
+    // 10 Event payload DTOs
+    pub session_upserted_event: SessionUpsertedEvent,
+    pub session_removed_event: SessionRemovedEvent,
+    pub approval_pending_event: ApprovalPendingEvent,
+    pub approval_resolved_event: ApprovalResolvedEvent,
+    pub quota_updated_event: QuotaUpdatedEvent,
+    pub harness_updated_event: HarnessUpdatedEvent,
+    pub hub_updated_event: HubUpdatedEvent,
+    pub turn_event: TurnEvent,
+    pub item_event: ItemEvent,
+    pub item_updated_event: ItemUpdatedEvent,
+    pub item_delta_event: ItemDeltaEvent,
+    pub usage_updated_event: UsageUpdatedEvent,
+    pub git_updated_event: GitUpdatedEvent,
+    pub bg_updated_event: BgUpdatedEvent,
+    pub env_updated_event: EnvUpdatedEvent,
+    pub spectate_state_event: SpectateStateEvent,
 }
 
 #[cfg(test)]

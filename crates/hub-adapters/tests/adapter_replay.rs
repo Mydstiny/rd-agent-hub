@@ -80,10 +80,11 @@ async fn codex_adapter_fixture_replay_end_to_end() {
     assert_eq!(probe.state, HarnessState::Ready);
     assert!(probe.caps.steer && probe.caps.quota_windows && probe.caps.spectate);
 
-    // Passive quota BEFORE daemon starts must return NeedsRun without spawning
+    // On-demand quota starts the app-server daemon automatically and reads live rate limits (P1-16)
     let pre_q = adapter.quota().await.unwrap();
-    assert_eq!(pre_q.quota.state, QuotaState::NeedsRun);
-    assert!(spawner.captured_spawns().is_empty());
+    assert_eq!(pre_q.quota.state, QuotaState::Ok);
+    assert_eq!(pre_q.quota.plan.as_deref(), Some("Plus"));
+    assert_eq!(spawner.captured_spawns().len(), 1);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sess = adapter

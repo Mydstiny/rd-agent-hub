@@ -10,6 +10,7 @@
     qrPair = null,
     copiedLink,
     onPickFolder,
+    onAddRoot,
     onRemoveRoot,
     onRefreshQr,
     onCopyLink,
@@ -20,6 +21,7 @@
     qrPair?: QrPairDto | null;
     copiedLink: boolean;
     onPickFolder: () => void;
+    onAddRoot: (path: string) => void;
     onRemoveRoot: (path: string) => void;
     onRefreshQr: () => void;
     onCopyLink: () => void;
@@ -32,6 +34,7 @@
     if (step === 1) step = 2;
     else if (step === 2) step = 3;
     else if (step === 3) {
+      if (snapshot.roots.length === 0) return;
       step = 4;
       if (!qrPair) onRefreshQr();
     } else {
@@ -46,7 +49,10 @@
   }
 
   function compactPath(p: string): string {
-    return p.replace(/^\/Users\/[^/]+/, '~');
+    return p
+      .replace(/^\/Users\/[^/]+/, '~')
+      .replace(/^\/home\/[^/]+/, '~')
+      .replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~');
   }
 </script>
 
@@ -120,6 +126,26 @@
         <Icon name="plus" size={14} />
         {dict.addFolder}
       </button>
+      {#if snapshot.suggestedRoots.length > 0}
+        <div class="suggested-wrap">
+          <div class="suggested-label">{dict.onbSuggestedDirs}</div>
+          <div class="suggested-chips">
+            {#each snapshot.suggestedRoots as dir (dir)}
+              <button
+                type="button"
+                class="suggested-chip mono"
+                onclick={() => onAddRoot(dir)}
+              >
+                <Icon name="plus" size={11} />
+                <span class="truncate">{compactPath(dir)}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+      {#if snapshot.roots.length === 0}
+        <div class="need-root-hint">{dict.onbNeedRoot}</div>
+      {/if}
     {:else}
       <h2 class="onb-title">{dict.onb4Title}</h2>
       <p class="onb-desc">{dict.onb4Body}</p>
@@ -147,7 +173,12 @@
         {dict.onbBack}
       </button>
     {/if}
-    <button type="button" class="btn accent lg flex-1" onclick={goNext}>
+    <button
+      type="button"
+      class="btn accent lg flex-1"
+      disabled={step === 3 && snapshot.roots.length === 0}
+      onclick={goNext}
+    >
       {step === 4 ? dict.onbDone : dict.onbNext}
     </button>
   </div>
@@ -354,6 +385,46 @@
   .onb-foot {
     display: flex;
     gap: 8px;
+  }
+
+  .suggested-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .suggested-label {
+    font-size: 10.5px;
+    color: var(--text-3);
+    font-weight: 500;
+  }
+  .suggested-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .suggested-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    max-width: 100%;
+    padding: 0 8px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 0.5px solid var(--border);
+    font-size: 11px;
+    color: var(--text-2);
+  }
+  .suggested-chip:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+  }
+  .need-root-hint {
+    font-size: 11px;
+    color: var(--warn);
+    text-align: center;
   }
 
   .flex-1 {

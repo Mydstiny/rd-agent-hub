@@ -5,7 +5,33 @@ use hub_proto::TextHelperRect;
 pub const ASPECT_RATIO_TOLERANCE: f64 = 0.005;
 /// Maximum allowed physical-pixel drift when verifying an enrolled capture frame against live displays (appendix-a B4).
 pub const CAPTURE_FRAME_EPSILON: f64 = 0.001;
+/// Maximum allowed backing-scale delta across displays before logical-to-pixel mapping risks overlapping (P1-19).
+pub const MIXED_DPI_SCALE_EPSILON: f64 = 0.001;
 pub const MAX_COORD_DIMENSION: f64 = 32_768.0;
+
+/// Returns `true` if active displays have inconsistent backing scales (delta > `0.001`) or
+/// invalid/anisotropic scales where logical-origin multiplication could overlap across screens.
+pub fn has_mixed_dpi_scales(displays: &[DisplayGeometry]) -> bool {
+    let Some(first) = displays.first() else {
+        return false;
+    };
+    for d in displays {
+        if !d.scale_x.is_finite()
+            || !d.scale_y.is_finite()
+            || d.scale_x <= 0.0
+            || d.scale_y <= 0.0
+            || (d.scale_x - d.scale_y).abs() > MIXED_DPI_SCALE_EPSILON
+        {
+            return true;
+        }
+        if (d.scale_x - first.scale_x).abs() > MIXED_DPI_SCALE_EPSILON
+            || (d.scale_y - first.scale_y).abs() > MIXED_DPI_SCALE_EPSILON
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Computes the union bounding box of all active displays in global physical pixels.
 pub fn compute_desktop_rect(displays: &[DisplayGeometry]) -> Option<TextHelperRect> {

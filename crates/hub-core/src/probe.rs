@@ -2,7 +2,7 @@ use crate::config::{CompatMatrix, HubConfig};
 use hub_adapters::{HarnessAdapter, LoginEnv, ProbeResult};
 use hub_proto::{Capabilities, HarnessError, HarnessId, HarnessInfo, HarnessState};
 use semver::Version;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,7 +20,7 @@ pub const REAL_HARNESSES: [HarnessId; 5] = [
     HarnessId::Dsh,
 ];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoctorHarnessReport {
     pub id: HarnessId,
@@ -49,9 +49,12 @@ pub fn harness_binary_name(id: HarnessId) -> Option<&'static str> {
 /// Locates a binary passively using manual override -> captured PATH -> standard candidate directories.
 pub fn locate_binary(bin_name: &str, manual_path: Option<&str>, env: &LoginEnv) -> Option<PathBuf> {
     if let Some(manual) = manual_path {
-        let p = PathBuf::from(manual);
-        if is_executable_file(&p) {
-            return Some(p);
+        let trimmed = manual.trim();
+        if !trimmed.is_empty() {
+            let p = crate::paths::expand_tilde(trimmed);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
         }
     }
 
@@ -92,7 +95,7 @@ fn fallback_bin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -275,4 +278,62 @@ fn probe_result_to_info(pr: ProbeResult, enabled: bool) -> HarnessInfo {
 
 pub fn has_gh_cli(env: &LoginEnv) -> bool {
     locate_binary("gh", None, env).is_some()
+}
+
+/// Passively probes all built-in harnesses strictly read-only (no DB writes, no lock required).
+pub async fn probe_harnesses_read_only(
+    config: &HubConfig,
+    compat: &CompatMatrix,
+    env: &LoginEnv,
+) -> Vec<DoctorHarnessReport> {
+    let mut adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>> = HashMap::new();
+    adapters.insert(
+        HarnessId::Codex,
+        Arc::new(hub_adapters::codex::CodexAdapter::new(
+            config
+                .manual_harness_path(HarnessId::Codex)
+                .map(ToString::to_string),
+        )),
+    );
+    adapters.insert(
+        HarnessId::Claude,
+        Arc::new(hub_adapters::claude::ClaudeAdapter::new(
+            config
+                .manual_harness_path(HarnessId::Claude)
+                .map(ToString::to_string),
+        )),
+    );
+    adapters.insert(
+        HarnessId::Pi,
+        Arc::new(hub_adapters::pi::PiAdapter::new(
+            config
+                .manual_harness_path(HarnessId::Pi)
+                .map(ToString::to_string),
+        )),
+    );
+    adapters.insert(
+        HarnessId::Agy,
+        Arc::new(hub_adapters::agy::AgyAdapter::new(
+            config
+                .manual_harness_path(HarnessId::Agy)
+                .map(ToString::to_string),
+        )),
+    );
+    adapters.insert(
+        HarnessId::Dsh,
+        Arc::new(hub_adapters::dsh::DshAdapter::new(
+            config
+                .manual_harness_path(HarnessId::Dsh)
+                .map(ToString::to_string),
+        )),
+    );
+    #[cfg(feature = "dev-echo")]
+    {
+        adapters.insert(
+            HarnessId::Echo,
+            Arc::new(hub_adapters::testing::echo::EchoAdapter::new()),
+        );
+    }
+    let (_, reports) = probe_all_harnesses(config, compat, env, &adapters).await;
+    reports
 }

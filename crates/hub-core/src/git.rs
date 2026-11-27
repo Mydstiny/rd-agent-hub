@@ -194,9 +194,10 @@ struct TempIndexGuard {
 }
 
 impl TempIndexGuard {
-    fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("rdhub-idx-{}", Ulid::new()));
-        Self { path: p }
+    fn new_in(temp_dir: &Path) -> HubResult<Self> {
+        let _ = crate::paths::create_private_dir(temp_dir);
+        let p = temp_dir.join(format!("rdhub-idx-{}", Ulid::new()));
+        Ok(Self { path: p })
     }
 }
 
@@ -207,11 +208,15 @@ impl Drop for TempIndexGuard {
 }
 
 /// Builds a git tree OID capturing the full working directory (including untracked files,
-/// respecting `.gitignore`) using an isolated temporary `GIT_INDEX_FILE`.
+/// respecting `.gitignore`) using an isolated temporary `GIT_INDEX_FILE` inside `temp_dir`.
 /// NEVER touches the user's real `.git/index` or `HEAD` (03-hub.md section 9.4).
-pub async fn build_temp_snapshot_tree(cwd: &Path, env: &LoginEnv) -> HubResult<String> {
+pub async fn build_temp_snapshot_tree_in(
+    cwd: &Path,
+    env: &LoginEnv,
+    temp_dir: &Path,
+) -> HubResult<String> {
     ensure_git_repo(cwd, env).await?;
-    let guard = TempIndexGuard::new();
+    let guard = TempIndexGuard::new_in(temp_dir)?;
     let idx_str = guard.path.to_string_lossy().into_owned();
     let extra = [("GIT_INDEX_FILE", idx_str.as_str())];
 
@@ -228,6 +233,10 @@ pub async fn build_temp_snapshot_tree(cwd: &Path, env: &LoginEnv) -> HubResult<S
     run_git_checked(cwd, env, &["add", "-A"], GIT_DEFAULT_TIMEOUT, &extra).await?;
     let tree = run_git_checked(cwd, env, &["write-tree"], GIT_DEFAULT_TIMEOUT, &extra).await?;
     Ok(tree.trim().to_string())
+}
+
+pub async fn build_temp_snapshot_tree(cwd: &Path, env: &LoginEnv) -> HubResult<String> {
+    build_temp_snapshot_tree_in(cwd, env, &std::env::temp_dir()).await
 }
 
 /// Collects complete `GitState` for a session's working directory.
@@ -281,12 +290,14 @@ pub async fn collect_git_state(
         None
     };
 
-    let (ahead, behind) = if let Some(ref up) = upstream {
+    let (ahead, behind) = if let Some(ref up) = upstream
+        && validate_git_ref(up).is_ok()
+    {
         let range = format!("{up}...HEAD");
         let lr = run_git(
             cwd,
             env,
-            &["rev-list", "--left-right", "--count", &range],
+            &["rev-list", "--left-right", "--count", &range, "--"],
             GIT_DEFAULT_TIMEOUT,
             &[],
         )
@@ -352,37 +363,41 @@ async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResult<Vec<GitF
     let mut files = Vec::new();
     let has_head = has_head_commit(cwd, env).await;
 
-    // 1. Staged changes
-    if has_head {
-        let staged_numstat = run_git(
-            cwd,
-            env,
-            &["diff", "--cached", "--numstat"],
-            GIT_DEFAULT_TIMEOUT,
-            &[],
-        )
-        .await?;
-        let staged_status = run_git(
-            cwd,
-            env,
-            &["diff", "--cached", "--name-status"],
-            GIT_DEFAULT_TIMEOUT,
-            &[],
-        )
-        .await?;
-        if staged_numstat.success && staged_status.success {
-            for df in merge_numstat_and_status(
-                &String::from_utf8_lossy(&staged_numstat.stdout),
-                &String::from_utf8_lossy(&staged_status.stdout),
-            ) {
-                files.push(GitFile {
-                    path: df.path,
-                    op: df.op,
-                    added: df.added,
-                    removed: df.removed,
-                    staged: true,
-                });
-            }
+    // 1. Staged changes (supports both normal HEAD and unborn HEAD via empty tree)
+    let staged_args_numstat: &[&str] = if has_head {
+        &["diff", "--cached", "--numstat"]
+    } else {
+        &[
+            "diff",
+            "--cached",
+            "--numstat",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        ]
+    };
+    let staged_args_status: &[&str] = if has_head {
+        &["diff", "--cached", "--name-status"]
+    } else {
+        &[
+            "diff",
+            "--cached",
+            "--name-status",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        ]
+    };
+    let staged_numstat = run_git(cwd, env, staged_args_numstat, GIT_DEFAULT_TIMEOUT, &[]).await?;
+    let staged_status = run_git(cwd, env, staged_args_status, GIT_DEFAULT_TIMEOUT, &[]).await?;
+    if staged_numstat.success && staged_status.success {
+        for df in merge_numstat_and_status(
+            &String::from_utf8_lossy(&staged_numstat.stdout),
+            &String::from_utf8_lossy(&staged_status.stdout),
+        ) {
+            files.push(GitFile {
+                path: df.path,
+                op: df.op,
+                added: df.added,
+                removed: df.removed,
+                staged: true,
+            });
         }
     }
 
@@ -443,6 +458,13 @@ async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResult<Vec<GitF
 }
 
 fn count_text_lines_if_small(path: &Path) -> u32 {
+    const MAX_UNTRACKED_COUNT_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() > MAX_UNTRACKED_COUNT_BYTES {
+        return 0;
+    }
     let Ok(bytes) = fs::read(path) else {
         return 0;
     };
@@ -488,10 +510,12 @@ pub async fn compute_diff_between_refs(
     blobs: &BlobStore,
     db: &Database,
 ) -> HubResult<GitDiffResult> {
+    validate_git_ref(base_ref)?;
+    validate_git_ref(target_ref)?;
     let numstat = run_git_checked(
         cwd,
         env,
-        &["diff", "--numstat", base_ref, target_ref],
+        &["diff", "--numstat", base_ref, target_ref, "--"],
         GIT_DEFAULT_TIMEOUT,
         &[],
     )
@@ -499,13 +523,14 @@ pub async fn compute_diff_between_refs(
     let name_status = run_git_checked(
         cwd,
         env,
-        &["diff", "--name-status", base_ref, target_ref],
+        &["diff", "--name-status", base_ref, target_ref, "--"],
         GIT_DEFAULT_TIMEOUT,
         &[],
     )
     .await?;
     let files = merge_numstat_and_status(&numstat, &name_status);
 
+    let mut truncated = false;
     let patch = if let Some(rel_path) = path_opt {
         validate_relative_repo_path(cwd, rel_path)?;
         let is_binary = files
@@ -520,7 +545,7 @@ pub async fn compute_diff_between_refs(
                 env,
                 &["diff", "-U3", base_ref, target_ref, "--", rel_path],
                 GIT_DEFAULT_TIMEOUT,
-                &[],
+                &[("GIT_LITERAL_PATHSPECS", "1")],
             )
             .await?;
             if !out.success {
@@ -528,6 +553,7 @@ pub async fn compute_diff_between_refs(
             }
             let mut patch_bytes = out.stdout;
             if patch_bytes.len() > MAX_DIFF_BYTES {
+                truncated = true;
                 let marker = b"\n... [diff truncated at 2 MiB]\n";
                 let keep = MAX_DIFF_BYTES.saturating_sub(marker.len());
                 patch_bytes.truncate(keep);
@@ -546,7 +572,11 @@ pub async fn compute_diff_between_refs(
         None
     };
 
-    Ok(GitDiffResult { files, patch })
+    Ok(GitDiffResult {
+        files,
+        patch,
+        truncated,
+    })
 }
 
 /// Computes `DiffScope::Branch` merge-base ref against explicit base or common default branch.
@@ -558,7 +588,7 @@ pub async fn resolve_branch_merge_base(
     ensure_git_repo(cwd, env).await?;
     let mut candidates = Vec::new();
     if let Some(b) = preferred_base {
-        candidates.push(b.to_string());
+        candidates.push(validate_git_ref(b)?);
     }
     candidates.push("origin/main".to_string());
     candidates.push("main".to_string());
@@ -605,10 +635,121 @@ pub async fn resolve_branch_merge_base(
     Ok("HEAD".to_string())
 }
 
-/// Pure local heuristic commit message drafter (NEVER calls any LLM or harness).
-pub async fn draft_commit_message(cwd: &Path, env: &LoginEnv) -> HubResult<GitDraftResult> {
+const GIT_DRAFT_PROMPT: &str = include_str!("git/draft_prompt.txt");
+const MAX_DRAFT_DIFF_BYTES: usize = 60 * 1024;
+
+/// Builds a bounded prompt for `git.draft` (uncommitted diff capped at 60 KiB + recent 10 commit subjects).
+/// Returns `Ok(None)` when the working tree has no uncommitted changes.
+pub async fn build_git_draft_prompt_in(
+    cwd: &Path,
+    env: &LoginEnv,
+    temp_dir: &Path,
+) -> HubResult<Option<String>> {
     ensure_git_repo(cwd, env).await?;
-    let tree = build_temp_snapshot_tree(cwd, env).await?;
+    let tree = build_temp_snapshot_tree_in(cwd, env, temp_dir).await?;
+    let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let has_head = has_head_commit(cwd, env).await;
+    let base = if has_head { "HEAD" } else { empty_tree };
+
+    let diff_out = run_git(
+        cwd,
+        env,
+        &["diff", "--no-color", "-U3", base, &tree, "--"],
+        GIT_DEFAULT_TIMEOUT,
+        &[],
+    )
+    .await?;
+    if !diff_out.success {
+        return Err(git_failed_err(&diff_out.stderr));
+    }
+    if diff_out.stdout.is_empty() {
+        return Ok(None);
+    }
+
+    let diff_truncated = diff_out.stdout.len() > MAX_DRAFT_DIFF_BYTES;
+    let diff_slice = if diff_truncated {
+        &diff_out.stdout[..MAX_DRAFT_DIFF_BYTES]
+    } else {
+        &diff_out.stdout
+    };
+    let diff_text = String::from_utf8_lossy(diff_slice);
+
+    let recent_commits = if has_head {
+        run_git(
+            cwd,
+            env,
+            &["log", "-n", "10", "--pretty=format:%s"],
+            GIT_DEFAULT_TIMEOUT,
+            &[],
+        )
+        .await
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let mut prompt = String::from(GIT_DRAFT_PROMPT.trim());
+    if let Some(commits) = recent_commits {
+        prompt.push_str("\n\nRecent commits:\n");
+        prompt.push_str(&commits);
+    }
+    prompt.push_str("\n\nUncommitted diff:\n");
+    prompt.push_str(&diff_text);
+    if diff_truncated {
+        prompt.push_str("\n... [diff truncated at 60 KiB]\n");
+    }
+    Ok(Some(prompt))
+}
+
+/// Cleans a raw oneshot commit message (strips optional markdown fences and clamps first line <= 72 chars).
+pub fn sanitize_oneshot_commit_message(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
+        after_lang
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+    if unfenced.is_empty() {
+        return None;
+    }
+    let mut lines = unfenced.lines();
+    let first = truncate_chars(lines.next()?.trim(), 72);
+    if first.is_empty() {
+        return None;
+    }
+    let mut out = vec![first];
+    for line in lines {
+        out.push(line.trim_end().to_string());
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    Some(out.join("\n"))
+}
+
+/// Pure local heuristic commit message drafter (fallback when oneshot is unavailable or fails).
+pub async fn draft_commit_message(cwd: &Path, env: &LoginEnv) -> HubResult<GitDraftResult> {
+    draft_commit_message_in(cwd, env, &std::env::temp_dir()).await
+}
+
+pub async fn draft_commit_message_in(
+    cwd: &Path,
+    env: &LoginEnv,
+    temp_dir: &Path,
+) -> HubResult<GitDraftResult> {
+    ensure_git_repo(cwd, env).await?;
+    let tree = build_temp_snapshot_tree_in(cwd, env, temp_dir).await?;
     let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     let base = if has_head_commit(cwd, env).await {
         "HEAD"
@@ -618,7 +759,7 @@ pub async fn draft_commit_message(cwd: &Path, env: &LoginEnv) -> HubResult<GitDr
     let numstat = run_git_checked(
         cwd,
         env,
-        &["diff", "--numstat", base, &tree],
+        &["diff", "--numstat", base, &tree, "--"],
         GIT_DEFAULT_TIMEOUT,
         &[],
     )
@@ -626,7 +767,7 @@ pub async fn draft_commit_message(cwd: &Path, env: &LoginEnv) -> HubResult<GitDr
     let status = run_git_checked(
         cwd,
         env,
-        &["diff", "--name-status", base, &tree],
+        &["diff", "--name-status", base, &tree, "--"],
         GIT_DEFAULT_TIMEOUT,
         &[],
     )
@@ -717,7 +858,14 @@ pub async fn git_commit(
         let mut args = vec!["add", "--"];
         let refs: Vec<&str> = list.iter().map(String::as_str).collect();
         args.extend(refs);
-        run_git_checked(cwd, env, &args, GIT_DEFAULT_TIMEOUT, &[]).await?;
+        run_git_checked(
+            cwd,
+            env,
+            &args,
+            GIT_DEFAULT_TIMEOUT,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+        )
+        .await?;
     } else {
         run_git_checked(cwd, env, &["add", "-A"], GIT_DEFAULT_TIMEOUT, &[]).await?;
     }
@@ -739,10 +887,11 @@ pub async fn git_commit(
         ));
     }
 
+    let message_arg = format!("--message={trimmed}");
     let commit_out = run_git(
         cwd,
         env,
-        &["commit", "-m", trimmed],
+        &["commit", &message_arg],
         GIT_DEFAULT_TIMEOUT,
         &[],
     )
@@ -774,10 +923,12 @@ pub async fn git_push(
         ));
     };
 
+    let remote = validate_git_remote(&remote)?;
+    let branch = validate_git_ref(&state.branch)?;
     let out = run_git(
         cwd,
         env,
-        &["push", "-u", &remote, &state.branch],
+        &["push", "-u", "--", &remote, &branch],
         GIT_PUSH_TIMEOUT,
         &[],
     )
@@ -819,17 +970,23 @@ pub async fn git_pr(
         ));
     }
 
+    let validated_base = match base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(validate_git_ref(b)?),
+        None => None,
+    };
     let state = collect_git_state(cwd, env, stored_worktree).await?;
-    let Some(remote) = state.remote.clone() else {
+    let Some(remote_raw) = state.remote.clone() else {
         return Err(HubError::protocol(
             ErrorCode::NoRemote,
             "repository has no configured remote",
         ));
     };
+    let remote = validate_git_remote(&remote_raw)?;
+    let branch = validate_git_ref(&state.branch)?;
     let remote_url = run_git_checked(
         cwd,
         env,
-        &["remote", "get-url", &remote],
+        &["remote", "get-url", "--", &remote],
         GIT_DEFAULT_TIMEOUT,
         &[],
     )
@@ -845,17 +1002,15 @@ pub async fn git_pr(
         let mut cmd = Command::new(&gh_exe);
         cmd.arg("pr")
             .arg("create")
-            .arg("--title")
-            .arg(title.trim())
-            .arg("--body")
-            .arg(body.unwrap_or(""))
+            .arg(format!("--title={}", title.trim()))
+            .arg(format!("--body={}", body.unwrap_or("")))
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(b) = base {
-            cmd.arg("--base").arg(b);
+        if let Some(ref b) = validated_base {
+            cmd.arg(format!("--base={b}"));
         }
         if env.get("PATH").is_some() {
             cmd.env_clear();
@@ -863,40 +1018,58 @@ pub async fn git_pr(
                 cmd.env(k, v);
             }
         }
-        if let Ok(Ok(out)) = tokio::time::timeout(GIT_DEFAULT_TIMEOUT, cmd.output()).await
-            && out.status.success()
-        {
-            let pr_url = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .rev()
-                .find(|l| l.starts_with("http"))
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let number = pr_url
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            return Ok(GitPrResult {
-                pr: Some(GitPr {
-                    number,
-                    url: pr_url,
-                    title: title.trim().to_string(),
-                    state: "open".to_string(),
-                    checks: None,
-                }),
-                url: None,
-            });
+        match tokio::time::timeout(GIT_DEFAULT_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let pr_url = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .rev()
+                    .find(|l| l.starts_with("http"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let number = pr_url
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                return Ok(GitPrResult {
+                    pr: Some(GitPr {
+                        number,
+                        url: pr_url,
+                        title: title.trim().to_string(),
+                        state: "open".to_string(),
+                        checks: None,
+                    }),
+                    url: None,
+                });
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let msg = if stderr.trim().is_empty() {
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                } else {
+                    stderr.into_owned()
+                };
+                return Err(git_failed_err(&msg));
+            }
+            Ok(Err(e)) => {
+                return Err(git_failed_err(&format!("failed to invoke gh: {e}")));
+            }
+            Err(_) => {
+                return Err(git_failed_err("gh pr create timed out"));
+            }
         }
     }
 
     // Fallback to web compare URL for GitHub or Gitee (03-hub.md section 9.3)
     if let Some((owner, repo)) = parse_github_owner_repo(&remote_url) {
-        let base_branch = base.unwrap_or("main");
+        let base_branch = validated_base.as_deref().unwrap_or("main");
         let url = format!(
-            "https://github.com/{owner}/{repo}/compare/{base_branch}...{}?expand=1",
-            state.branch
+            "https://github.com/{}/{}/compare/{}...{}?expand=1",
+            percent_encode_url_segment(&owner),
+            percent_encode_url_segment(&repo),
+            percent_encode_git_ref_url_path(base_branch),
+            percent_encode_git_ref_url_path(&branch),
         );
         return Ok(GitPrResult {
             pr: None,
@@ -904,7 +1077,12 @@ pub async fn git_pr(
         });
     }
     if let Some((owner, repo)) = parse_gitee_owner_repo(&remote_url) {
-        let url = format!("https://gitee.com/{owner}/{repo}/pull/new/{}", state.branch);
+        let url = format!(
+            "https://gitee.com/{}/{}/pull/new/{}",
+            percent_encode_url_segment(&owner),
+            percent_encode_url_segment(&repo),
+            percent_encode_git_ref_url_path(&branch),
+        );
         return Ok(GitPrResult {
             pr: None,
             url: Some(url),
@@ -970,8 +1148,122 @@ fn parse_host_owner_repo(remote_url: &str, host: &str) -> Option<(String, String
     Some((owner.to_string(), repo.to_string()))
 }
 
+/// Strictly validates a git ref / revision name (branch, base ref, commit OID, `HEAD`, `origin/main`).
+/// Rejects leading `-`, `.`, `..`, `@{`, control chars, whitespace, git ref special chars,
+/// and invalid component prefixes/suffixes (`.` / `.lock`).
+pub fn validate_git_ref(raw: &str) -> HubResult<String> {
+    if raw.is_empty() || raw.len() > 200 {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git ref name",
+        ));
+    }
+    if raw == "@"
+        || raw.starts_with('-')
+        || raw.starts_with('.')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.ends_with('.')
+        || raw.ends_with(".lock")
+        || raw.contains("..")
+        || raw.contains("//")
+        || raw.contains("@{")
+    {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git ref name",
+        ));
+    }
+    if raw.chars().any(|c| {
+        c.is_ascii_control()
+            || c.is_whitespace()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git ref name",
+        ));
+    }
+    for part in raw.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.starts_with('.')
+            || part.ends_with(".lock")
+        {
+            return Err(HubError::protocol(
+                ErrorCode::BadRequest,
+                "invalid git ref name",
+            ));
+        }
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates a git ref lexically AND via `git check-ref-format`.
+pub async fn validate_git_ref_checked(
+    cwd: &Path,
+    env: &LoginEnv,
+    raw: &str,
+    as_branch: bool,
+) -> HubResult<String> {
+    let valid = validate_git_ref(raw)?;
+    let args: [&str; 3] = if as_branch {
+        ["check-ref-format", "--branch", &valid]
+    } else {
+        ["check-ref-format", "--allow-onelevel", &valid]
+    };
+    let out = run_git(cwd, env, &args, Duration::from_secs(5), &[]).await?;
+    if !out.success {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git ref format",
+        ));
+    }
+    Ok(valid)
+}
+
+/// Strictly validates a git remote name (rejects leading `-`, whitespace, control chars, separators).
+pub fn validate_git_remote(raw: &str) -> HubResult<String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || raw.chars().any(|c| {
+            c.is_ascii_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | ':' | '?' | '*' | '[')
+        })
+    {
+        return Err(HubError::protocol(
+            ErrorCode::BadRequest,
+            "invalid git remote name",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn percent_encode_url_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn percent_encode_git_ref_url_path(s: &str) -> String {
+    s.split('/')
+        .map(percent_encode_url_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub fn validate_relative_repo_path(repo_root: &Path, rel: &str) -> HubResult<()> {
-    if rel.is_empty() || rel.contains('\0') {
+    if rel.is_empty() || rel.contains('\0') || rel.starts_with(':') {
         return Err(HubError::protocol(ErrorCode::BadRequest, "invalid path"));
     }
     let p = Path::new(rel);

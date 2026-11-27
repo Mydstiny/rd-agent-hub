@@ -3,6 +3,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 /// Maximum line length for line-delimited JSON protocols (32 MiB, 04-adapters.md section 1).
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum retained bytes for lossy stderr lines before discarding remaining bytes up to `\n`.
+pub const MAX_LOSSY_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LineReadError {
@@ -73,6 +75,46 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         let s = String::from_utf8(std::mem::take(&mut self.buf))?;
         Ok(Some(s))
     }
+
+    /// Reads the next `\n`-terminated line lossily for draining stderr pipes:
+    /// - Never aborts on invalid UTF-8 (replaces invalid sequences with U+FFFD).
+    /// - Never aborts on over-long lines (retains up to `min(max_bytes, MAX_LOSSY_LINE_BYTES)` and drains to `\n`).
+    pub async fn next_line_lossy(&mut self) -> Result<Option<String>, std::io::Error> {
+        let cap = self.max_bytes.min(MAX_LOSSY_LINE_BYTES);
+        self.buf.clear();
+        let mut saw_any = false;
+        loop {
+            let chunk = self.inner.fill_buf().await?;
+            if chunk.is_empty() {
+                if !saw_any {
+                    return Ok(None);
+                }
+                break;
+            }
+            saw_any = true;
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let take = cap.saturating_sub(self.buf.len()).min(pos);
+                if take > 0 {
+                    self.buf.extend_from_slice(&chunk[..take]);
+                }
+                self.inner.consume(pos + 1);
+                break;
+            } else {
+                let len = chunk.len();
+                let take = cap.saturating_sub(self.buf.len()).min(len);
+                if take > 0 {
+                    self.buf.extend_from_slice(&chunk[..take]);
+                }
+                self.inner.consume(len);
+            }
+        }
+        if self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
+        }
+        let s = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        Ok(Some(s))
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +138,19 @@ mod tests {
         let mut reader = LineReader::with_max_bytes(&input[..], 8);
         let err = reader.next_line().await.unwrap_err();
         assert!(matches!(err, LineReadError::LineTooLong { max: 8 }));
+    }
+
+    #[tokio::test]
+    async fn lossy_drains_invalid_utf8_and_oversized_lines_without_aborting() {
+        let input = b"bad-\xff\xfe-utf8\n0123456789abcdef\nafter\n";
+        let mut reader = LineReader::with_max_bytes(&input[..], 8);
+        let l1 = reader.next_line_lossy().await.unwrap().unwrap();
+        assert!(l1.starts_with("bad-"));
+        assert!(l1.contains('\u{FFFD}'));
+        let l2 = reader.next_line_lossy().await.unwrap().unwrap();
+        assert_eq!(l2, "01234567");
+        let l3 = reader.next_line_lossy().await.unwrap().unwrap();
+        assert_eq!(l3, "after");
+        assert!(reader.next_line_lossy().await.unwrap().is_none());
     }
 }

@@ -87,10 +87,14 @@ impl PairingManager {
 
     /// Enforces 5 requests/minute per peer IP on `/v2/pair` and `/v2/pair/start` (03-hub.md section 6).
     pub fn check_rate_limit(&self, peer_ip: IpAddr) -> HubResult<()> {
+        let normalized_ip = match peer_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer_ip),
+            IpAddr::V4(_) => peer_ip,
+        };
         let now = Instant::now();
         let window = Duration::from_secs(60);
         let mut map = self.rate_limiter.lock().unwrap();
-        let entries = map.entry(peer_ip).or_default();
+        let entries = map.entry(normalized_ip).or_default();
         while let Some(&front) = entries.front() {
             if now.duration_since(front) >= window {
                 entries.pop_front();
@@ -239,10 +243,10 @@ impl PairingManager {
         let now = now_secs();
         let mut slot = self.pending_pair.lock().unwrap();
         if let Some(existing) = slot.as_ref() {
-            if existing.expires_at > now && existing.decision == PendingPairDecision::Pending {
+            if existing.expires_at > now {
                 return Err(HubError::protocol(
                     ErrorCode::PairBusy,
-                    "another discovery pairing request is already pending",
+                    "another discovery pairing request is already active",
                 ));
             }
             *slot = None;
@@ -309,6 +313,12 @@ impl PairingManager {
             return Err(HubError::protocol(
                 ErrorCode::PairExpired,
                 "pairing session expired",
+            ));
+        }
+        if pending.decision != PendingPairDecision::Pending {
+            return Err(HubError::protocol(
+                ErrorCode::BadRequest,
+                "pairing session has already been decided",
             ));
         }
 
@@ -532,7 +542,12 @@ fn finalize_new_device(
         last_seen_at: now,
         revoked: false,
     };
-    db.insert_device(&rec)?;
+    if !db.insert_device_if_under_limit(&rec, MAX_PAIRED_DEVICES)? {
+        return Err(HubError::protocol(
+            ErrorCode::PairLimit,
+            "maximum paired devices limit (16) reached",
+        ));
+    }
 
     Ok(PairResponse {
         device_id,

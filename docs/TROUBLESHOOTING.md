@@ -1,0 +1,104 @@
+# Troubleshooting RD Agent Hub
+
+## 1. Port `9450` Already in Use
+
+RD Agent Hub listens on TCP port `9450` by default. If another process is bound to `9450`, the tray icon switches to the error indicator and mDNS discovery is disabled until resolved.
+
+### Check what is using port `9450`
+- **macOS / Linux**:
+  ```sh
+  lsof -nP -iTCP:9450 -sTCP:LISTEN
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  Get-NetTCPConnection -LocalPort 9450 -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess
+  ```
+
+### Fix
+- Stop the conflicting process, **or**
+- Open **RD Agent Hub → Settings → Port**, pick a free port (for example `9451`), and restart the Hub. Paired devices can reconnect after updating the host port or re-scanning discovery.
+
+---
+
+## 2. Firewall & Network Connectivity (LAN / Tailscale / EasyTier)
+
+RD Agent Hub only accepts peer connections from loopback (`127.0.0.0/8`, `::1`), RFC 1918 private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT / virtual mesh (`100.64.0.0/10`, used by Tailscale and EasyTier), and IPv6 ULA (`fc00::/7`). Public internet peers are rejected.
+
+### macOS Firewall
+1. Open **System Settings → Network → Firewall → Options**.
+2. Ensure **RD Agent Hub** is set to **Allow incoming connections**.
+3. If your Mac has multiple interfaces, verify both devices are on the same LAN subnet or the same Tailscale / EasyTier virtual network.
+
+### Windows Firewall
+1. Open **Windows Security → Firewall & network protection → Allow an app through firewall**.
+2. Ensure **RD Agent Hub** is checked for **Private** networks.
+3. For Tailscale / EasyTier virtual adapters, ensure the virtual network profile is set to **Private** (or add an inbound TCP rule for port `9450` scoped to `100.64.0.0/10` / your LAN subnet):
+   ```powershell
+   New-NetFirewallRule -DisplayName "RD Agent Hub" -Direction Inbound -Protocol TCP -LocalPort 9450 -RemoteAddress LocalSubnet,100.64.0.0/10 -Action Allow
+   ```
+
+### Linux Firewall (`ufw` / `firewalld`)
+- **`ufw`**:
+  ```sh
+  sudo ufw allow from 192.168.0.0/16 to any port 9450 proto tcp
+  sudo ufw allow from 100.64.0.0/10 to any port 9450 proto tcp
+  ```
+- **`firewalld`**:
+  ```sh
+  sudo firewall-cmd --add-rich-rule='rule family="ipv4" source address="100.64.0.0/10" port protocol="tcp" port="9450" accept' --permanent
+  sudo firewall-cmd --reload
+  ```
+
+### Built-in Self-Test
+Open **Settings → Network** inside the tray popover and run the firewall self-check, or run `hub-cli status` to verify listening addresses and rejected-peer counts.
+
+---
+
+## 3. Harness Not Detected, Wrong `PATH`, or `HARNESS_NOT_LOGGED_IN`
+
+RD Agent Hub captures your interactive login shell `PATH` once at startup (macOS/Linux) so binaries installed via Homebrew, nvm, volta, fnm, mise, or `~/.local/bin` are discovered automatically.
+
+### Harness shows "Not installed"
+1. Verify the CLI works in your regular terminal:
+   ```sh
+   which codex claude pi agy dsh
+   ```
+2. In the RD Agent Hub tray popover, expand that harness row:
+   - Enter the full executable path manually (for example `/opt/homebrew/bin/codex` or `~/.local/bin/agy`), **or**
+   - Click **Re-detect** to recapture your login shell environment and re-probe all harnesses.
+3. Run `hub-cli doctor` from a terminal to inspect detected executable paths, versions, and capabilities.
+
+### Harness shows `HARNESS_NOT_LOGGED_IN`
+RD Agent Hub **never** reads, stores, or refreshes agent credentials. Sign in directly in the harness's own CLI on your computer, then click **Re-detect** in RD Agent Hub:
+- **Codex**: run `codex` (or `codex login`) in Terminal.
+- **Claude Code**: run `claude` and complete its login flow.
+- **pi**: configure your provider inside `pi` locally.
+- **Antigravity (`agy`)**: sign in via the Antigravity CLI/IDE on this computer.
+- **DSH**: sign in / configure your provider via `dsh` locally.
+
+---
+
+## 4. Remote Text Input Helper (`hub-texthelper`) Issues
+
+- **Reason `denied` (macOS)**: Grant Accessibility permission in **System Settings → Privacy & Security → Accessibility** for **RD Agent Hub** (if already checked after an app update, uncheck and re-check it).
+- **Reason `screen_locked` / `locked`**: Unlock the host desktop screen; TextHelper intentionally blocks snapshots while the login window or lock screen is active.
+- **Reason `unsupported`**:
+  - On **macOS**, mixed-DPI multi-monitor arrangements whose backing scale factors differ by more than `0.001` are rejected to avoid overlapping coordinate projections. Use matching display scales or bind a uniform display layout.
+  - On **Linux**, only **X11** sessions with AT-SPI2 are supported; Wayland returns `unsupported`.
+- **Reason `TEXT_BINDING_PENDING`**: Look at the host RD Agent Hub tray popover and approve the pending display binding card within 120 seconds.
+
+---
+
+## 5. Exporting Diagnostics
+
+When reporting an issue, export a sanitized diagnostics bundle instead of manually copying files from the data directory:
+
+- **Tray Popover**: Click **Export Diagnostics** at the bottom of the popover.
+- **CLI**:
+  ```sh
+  hub-cli export-diagnostics ~/Downloads/rd-agent-hub-diagnostics.json
+  ```
+
+### What Is Included & Excluded
+- **Included**: OS/Hub version, `hub-cli doctor` harness probe summary, listening status, paired device count, SQLite table row counts, and the last 3 days of sanitized `hub.log*` files (paths, tokens, fingerprints, and SAS codes redacted).
+- **Never Included**: Conversation contents, SQLite database files, attachment blobs, private keys, client certificates, environment variable values, or agent credentials.

@@ -1,7 +1,9 @@
 # Sanitized Codex app-server replay fixture (zero real credentials or PII)
-{"dir":"in","expect":{"method":"initialize"}}
+{"dir":"in","expect":{"method":"initialize","params":{"clientInfo":{"name":"rd_agent_hub"}}}}
 {"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"userAgent":"codex-cli/0.171.0"}}}
 {"dir":"in","expect":{"method":"initialized"}}
+{"dir":"in","expect":{"method":"account/rateLimits/read"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"rateLimits":{"planType":"Plus","primary":{"usedPercent":15.0,"resetsAt":1800000000},"secondary":{"usedPercent":30.0,"resetsAt":1800500000}}}}}
 {"dir":"in","expect":{"method":"thread/start"}}
 {"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"thread":{"id":"thr_fixture_01"},"model":"gpt-5.4","reasoningEffort":"medium"}}}
 {"dir":"in","expect":{"method":"turn/start"}}

@@ -1,6 +1,8 @@
 use crate::error::HubResult;
+use crate::probe::REAL_HARNESSES;
 use crate::runtime::HubRuntime;
 use crate::storage::{Database, now_ms};
+use chrono::{Duration as ChronoDuration, Local};
 use hub_proto::{
     EventKind, HarnessId, NoticeCode, NoticeLevel, Quota, QuotaReadParams, QuotaReadResult,
     QuotaState, QuotaUpdatedEvent, QuotaUsage, SessionStatus,
@@ -8,23 +10,22 @@ use hub_proto::{
 use serde_json::json;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use time::{Duration as TimeDuration, OffsetDateTime};
 
 const QUOTA_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Returns today's calendar date in the host's local timezone (`YYYY-MM-DD`).
+pub fn local_day_string() -> String {
+    Local::now().date_naive().format("%Y-%m-%d").to_string()
+}
+
 /// Aggregates local `usage_daily` into a 7-day `QuotaUsage` summary for a harness
-/// (03-hub.md section 11).
+/// using the host's local timezone calendar dates (03-hub.md section 11).
 pub fn aggregate_usage_7d(db: &Database, harness: HarnessId) -> HubResult<Option<QuotaUsage>> {
-    let today = OffsetDateTime::now_utc().date();
+    let today = Local::now().date_naive();
     let mut days = Vec::with_capacity(7);
     for offset in (0..7).rev() {
-        let d = today - TimeDuration::days(offset);
-        days.push(format!(
-            "{:04}-{:02}-{:02}",
-            d.year(),
-            d.month() as u8,
-            d.day()
-        ));
+        let d = today - ChronoDuration::days(offset);
+        days.push(d.format("%Y-%m-%d").to_string());
     }
 
     let rows = db.list_daily_usage(harness, &days[0])?;
@@ -63,8 +64,8 @@ pub fn aggregate_usage_7d(db: &Database, harness: HarnessId) -> HubResult<Option
 
 /// Enriches a persisted or newly fetched `Quota` with local 7-day usage ledger data.
 pub fn enrich_quota_with_usage(db: &Database, mut quota: Quota) -> HubResult<Quota> {
-    if quota.usage.is_none() {
-        quota.usage = aggregate_usage_7d(db, quota.harness)?;
+    if let Some(usage) = aggregate_usage_7d(db, quota.harness)? {
+        quota.usage = Some(usage);
     }
     if quota.windows.is_empty() && quota.usage.is_some() && quota.state == QuotaState::Unavailable {
         quota.state = QuotaState::Ok;
@@ -73,6 +74,66 @@ pub fn enrich_quota_with_usage(db: &Database, mut quota: Quota) -> HubResult<Quo
 }
 
 impl HubRuntime {
+    /// Lists all persisted quotas merged with local `usage_daily` 7-day ledger data.
+    pub fn list_enriched_quotas(&self, filter_harness: Option<HarnessId>) -> HubResult<Vec<Quota>> {
+        let mut quotas_by_harness: HashMap<HarnessId, Quota> = self
+            .db
+            .list_quotas()?
+            .into_iter()
+            .map(|q| (q.harness, q))
+            .collect();
+
+        let mut harnesses_to_check: Vec<HarnessId> = match filter_harness {
+            Some(h) => vec![h],
+            None => REAL_HARNESSES.to_vec(),
+        };
+        if filter_harness.is_none()
+            && self.adapters.contains_key(&HarnessId::Echo)
+            && !harnesses_to_check.contains(&HarnessId::Echo)
+        {
+            harnesses_to_check.push(HarnessId::Echo);
+        }
+
+        for h in harnesses_to_check {
+            if let Some(existing) = quotas_by_harness.remove(&h) {
+                let enriched = enrich_quota_with_usage(&self.db, existing)?;
+                quotas_by_harness.insert(h, enriched);
+            } else if let Some(usage) = aggregate_usage_7d(&self.db, h)? {
+                quotas_by_harness.insert(
+                    h,
+                    Quota {
+                        harness: h,
+                        plan: None,
+                        updated_at: now_ms(),
+                        windows: Vec::new(),
+                        usage: Some(usage),
+                        state: QuotaState::Ok,
+                        limited: None,
+                    },
+                );
+            }
+        }
+
+        let mut quotas: Vec<Quota> = quotas_by_harness
+            .into_values()
+            .filter(|q| filter_harness.is_none_or(|h| q.harness == h))
+            .filter(|q| {
+                q.harness != HarnessId::Echo || self.adapters.contains_key(&HarnessId::Echo)
+            })
+            .collect();
+        quotas.sort_by_key(|q| format!("{:?}", q.harness));
+        Ok(quotas)
+    }
+
+    /// Passively refreshes quotas across all registered adapters (called every 10 min when clients connected).
+    pub async fn refresh_all_quotas_passive(&self) {
+        for adapter in self.adapters.values() {
+            if let Ok(snap) = adapter.quota().await {
+                let _ = self.record_quota_snapshot(snap.quota).await;
+            }
+        }
+    }
+
     /// Handles `quota.read` (02-protocol.md section 8.1, 03-hub.md section 11).
     /// Passive only: never reads credential files or sends LLM prompts.
     pub(crate) async fn handle_quota_read(
@@ -107,52 +168,7 @@ impl HubRuntime {
             }
         }
 
-        let mut quotas_by_harness: HashMap<HarnessId, Quota> = self
-            .db
-            .list_quotas()?
-            .into_iter()
-            .map(|q| (q.harness, q))
-            .collect();
-
-        // Include usage-only entries for harnesses that have daily usage logged even without window snapshots
-        let harnesses_to_check: Vec<HarnessId> = match params.harness {
-            Some(h) => vec![h],
-            None => vec![
-                HarnessId::Codex,
-                HarnessId::Claude,
-                HarnessId::Pi,
-                HarnessId::Agy,
-                HarnessId::Dsh,
-                HarnessId::Echo,
-            ],
-        };
-
-        for h in harnesses_to_check {
-            if let Some(existing) = quotas_by_harness.remove(&h) {
-                let enriched = enrich_quota_with_usage(&self.db, existing)?;
-                quotas_by_harness.insert(h, enriched);
-            } else if let Some(usage) = aggregate_usage_7d(&self.db, h)? {
-                quotas_by_harness.insert(
-                    h,
-                    Quota {
-                        harness: h,
-                        plan: None,
-                        updated_at: now_ms(),
-                        windows: Vec::new(),
-                        usage: Some(usage),
-                        state: QuotaState::Ok,
-                        limited: None,
-                    },
-                );
-            }
-        }
-
-        let mut quotas: Vec<Quota> = quotas_by_harness
-            .into_values()
-            .filter(|q| params.harness.is_none_or(|h| q.harness == h))
-            .collect();
-        quotas.sort_by_key(|q| format!("{:?}", q.harness));
-
+        let quotas = self.list_enriched_quotas(params.harness)?;
         Ok(QuotaReadResult { quotas })
     }
 

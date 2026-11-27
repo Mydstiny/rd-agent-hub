@@ -2,6 +2,7 @@ use crate::error::{HubError, HubResult};
 use crate::paths::{HubPaths, write_private_file};
 use crate::pki::sha256_hex;
 use crate::storage::{BlobRow, Database, now_ms};
+use crate::worktree::dir_size_bytes;
 use hub_proto::{
     BlobBeginParams, BlobBeginResult, BlobRef, ErrorCode, MAX_BLOB_DOWNLOAD_BYTES,
     MAX_FILE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_BYTES,
@@ -13,6 +14,9 @@ use std::sync::Mutex;
 use ulid::Ulid;
 
 const PENDING_UPLOAD_TTL_MS: i64 = 3600 * 1000;
+const MAX_PENDING_UPLOADS_TOTAL: usize = 64;
+const MAX_PENDING_UPLOADS_PER_DEVICE: usize = 16;
+const MAX_BLOBS_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct PendingUpload {
@@ -37,26 +41,25 @@ impl BlobStore {
         }
     }
 
-    pub fn is_allowed_mime(mime: &str) -> bool {
-        let base = mime
-            .split(';')
+    fn base_mime(mime: &str) -> String {
+        mime.split(';')
             .next()
             .unwrap_or("")
             .trim()
-            .to_ascii_lowercase();
+            .to_ascii_lowercase()
+    }
+
+    pub fn is_allowed_mime(mime: &str) -> bool {
+        let base = Self::base_mime(mime);
         matches!(
             base.as_str(),
-            "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "application/pdf"
-        ) || base.starts_with("text/")
+            "image/png" | "image/jpeg" | "image/webp" | "application/pdf"
+        ) || (cfg!(target_os = "macos") && base == "image/heic")
+            || base.starts_with("text/")
     }
 
     pub fn is_image_mime(mime: &str) -> bool {
-        let base = mime
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let base = Self::base_mime(mime);
         matches!(
             base.as_str(),
             "image/png" | "image/jpeg" | "image/webp" | "image/heic"
@@ -68,6 +71,13 @@ impl BlobStore {
         device_id: &str,
         params: BlobBeginParams,
     ) -> HubResult<BlobBeginResult> {
+        let base_mime = Self::base_mime(&params.mime);
+        if base_mime == "image/heic" && !cfg!(target_os = "macos") {
+            return Err(HubError::protocol(
+                ErrorCode::BlobRejected,
+                "image/heic is not supported on this platform",
+            ));
+        }
         if !Self::is_allowed_mime(&params.mime) {
             return Err(HubError::protocol(
                 ErrorCode::BlobRejected,
@@ -103,6 +113,15 @@ impl BlobStore {
         let upload_id = Ulid::new().to_string();
         let mut guard = self.pending.lock().unwrap();
         guard.retain(|_, v| now.saturating_sub(v.created_at) < PENDING_UPLOAD_TTL_MS);
+        let device_count = guard.values().filter(|v| v.device_id == device_id).count();
+        if guard.len() >= MAX_PENDING_UPLOADS_TOTAL
+            || device_count >= MAX_PENDING_UPLOADS_PER_DEVICE
+        {
+            return Err(HubError::protocol(
+                ErrorCode::TooManyRequests,
+                "too many pending blob uploads",
+            ));
+        }
         guard.insert(
             upload_id.clone(),
             PendingUpload {
@@ -126,21 +145,20 @@ impl BlobStore {
     ) -> HubResult<BlobRef> {
         let pending = {
             let mut guard = self.pending.lock().unwrap();
-            let Some(item) = guard.remove(upload_id) else {
+            let Some(item) = guard.get(upload_id) else {
                 return Err(HubError::protocol(
                     ErrorCode::NotFound,
                     "unknown or expired uploadId",
                 ));
             };
-            item
+            if item.device_id != device_id {
+                return Err(HubError::protocol(
+                    ErrorCode::Forbidden,
+                    "uploadId belongs to another device",
+                ));
+            }
+            guard.remove(upload_id).unwrap()
         };
-
-        if pending.device_id != device_id {
-            return Err(HubError::protocol(
-                ErrorCode::Forbidden,
-                "uploadId belongs to another device",
-            ));
-        }
 
         if now_ms().saturating_sub(pending.created_at) >= PENDING_UPLOAD_TTL_MS {
             return Err(HubError::protocol(
@@ -168,16 +186,48 @@ impl BlobStore {
             ));
         }
 
-        let target = self.blob_path(&actual_sha);
+        let base_mime = Self::base_mime(&pending.mime);
+        let (final_mime, final_bytes, final_sha, final_name) = if base_mime == "image/heic" {
+            let converted = convert_heic_to_jpeg(&self.blobs_dir, bytes)?;
+            if converted.len() > MAX_IMAGE_UPLOAD_BYTES {
+                return Err(HubError::protocol(
+                    ErrorCode::FileTooLarge,
+                    "converted JPEG exceeds maximum image upload size",
+                ));
+            }
+            let sha = sha256_hex(&converted);
+            let name = if pending.name.to_ascii_lowercase().ends_with(".heic") {
+                format!("{}.jpg", &pending.name[..pending.name.len() - 5])
+            } else {
+                pending.name.clone()
+            };
+            ("image/jpeg".to_string(), converted, sha, name)
+        } else {
+            (
+                pending.mime.clone(),
+                bytes.to_vec(),
+                actual_sha,
+                pending.name.clone(),
+            )
+        };
+
+        let target = self.blob_path(&final_sha);
         if !target.exists() {
-            write_private_file(&target, bytes)?;
+            let current_total = dir_size_bytes(&self.blobs_dir);
+            if current_total.saturating_add(final_bytes.len() as u64) > MAX_BLOBS_TOTAL_BYTES {
+                return Err(HubError::protocol(
+                    ErrorCode::BlobRejected,
+                    "blob storage quota exceeded (512 MiB)",
+                ));
+            }
+            write_private_file(&target, &final_bytes)?;
         }
 
         let row = BlobRow {
-            id: actual_sha.clone(),
-            mime: pending.mime.clone(),
-            size: pending.size,
-            name: Some(pending.name.clone()),
+            id: final_sha,
+            mime: final_mime,
+            size: final_bytes.len() as u64,
+            name: Some(final_name),
             created_at: now_ms(),
             ref_count: 0,
             upload_state: "ready".to_string(),
@@ -220,4 +270,57 @@ impl BlobStore {
 
 pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(target_os = "macos")]
+fn convert_heic_to_jpeg(work_dir: &std::path::Path, heic_bytes: &[u8]) -> HubResult<Vec<u8>> {
+    struct CleanupPaths(Vec<PathBuf>);
+    impl Drop for CleanupPaths {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    let id = Ulid::new().to_string();
+    let in_path = work_dir.join(format!(".tmp-heic-{id}.heic"));
+    let out_path = work_dir.join(format!(".tmp-heic-{id}.jpg"));
+    let _cleanup = CleanupPaths(vec![in_path.clone(), out_path.clone()]);
+    write_private_file(&in_path, heic_bytes)?;
+
+    let status = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "jpeg"])
+        .arg(&in_path)
+        .arg("--out")
+        .arg(&out_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| {
+            HubError::protocol(
+                ErrorCode::BlobRejected,
+                format!("HEIC conversion failed: {e}"),
+            )
+        })?;
+    if !status.success() {
+        return Err(HubError::protocol(
+            ErrorCode::BlobRejected,
+            "failed to convert image/heic to JPEG",
+        ));
+    }
+    fs::read(&out_path).map_err(|_| {
+        HubError::protocol(
+            ErrorCode::BlobRejected,
+            "converted JPEG output missing after sips",
+        )
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn convert_heic_to_jpeg(_work_dir: &std::path::Path, _heic_bytes: &[u8]) -> HubResult<Vec<u8>> {
+    Err(HubError::protocol(
+        ErrorCode::BlobRejected,
+        "image/heic is not supported on this platform",
+    ))
 }

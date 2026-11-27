@@ -1,9 +1,11 @@
 use crate::classify::classify_tool;
 use crate::common::{
-    EXTERNAL_ACTIVITY_WINDOW, ProcessSpawner, ProcessTerminator, RPC_REQUEST_TIMEOUT,
-    RealProcessSpawner, SpawnRequest, classify_harness_error, encode_claude_project_slug,
-    is_file_recently_modified, locate_binary, make_id, now_ms, probe_binary_version,
-    read_jsonl_or_zstd, stable_id, write_ndjson_line,
+    EXTERNAL_ACTIVITY_WINDOW, IncrementalJsonlCursor, ProcessSpawner, ProcessTerminator,
+    RPC_REQUEST_TIMEOUT, RealProcessSpawner, SPECTATE_FALLBACK_POLL, SpawnRequest,
+    VERSION_PROBE_TIMEOUT, classify_harness_error, encode_claude_project_slug, file_mtime_ms,
+    global_downgrade_cache, is_file_recently_modified, locate_binary, make_id, now_ms,
+    probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
+    watch_path_changes, write_ndjson_line,
 };
 use crate::line_reader::LineReader;
 use crate::{
@@ -28,12 +30,23 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWrite;
+use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 pub fn claude_capabilities() -> Capabilities {
+    let mut reasons = BTreeMap::new();
+    reasons.insert(
+        "fork".to_string(),
+        "cap.claude.fork_unsupported".to_string(),
+    );
+    reasons.insert(
+        "rewindConversation".to_string(),
+        "cap.claude.rewind_unsupported".to_string(),
+    );
     Capabilities {
         streaming: StreamingCap::Full,
         approvals: ApprovalCap::Bool(true),
@@ -74,10 +87,10 @@ pub fn claude_capabilities() -> Capabilities {
         fast: true,
         steer: true,
         interrupt: true,
-        fork: true,
+        fork: false,
         compact: true,
         rename: true,
-        native_queue: NativeQueueCap::Bool(false),
+        native_queue: NativeQueueCap::Bool(true),
         subagents: ReadCap::Bool(true),
         computer: ComputerCap::Actions,
         plan: true,
@@ -89,24 +102,133 @@ pub fn claude_capabilities() -> Capabilities {
             mcp: true,
             commands: true,
         },
-        rewind_conversation: RewindCap::Bool(true),
+        rewind_conversation: RewindCap::Bool(false),
         quota_windows: true,
         usage: UsageCap::Bool(true),
         spectate: true,
         images: ImageCap::Bool(true),
         files: true,
-        reasons: BTreeMap::new(),
+        reasons,
     }
 }
 
 fn map_claude_mode(mode: &str) -> (&'static str, NormMode) {
     match mode {
         "plan" | "read_only" => ("plan", NormMode::Plan),
-        "default" | "ask" => ("default", NormMode::Ask),
+        "default" | "ask" | "manual" => ("default", NormMode::Ask),
         "auto" => ("auto", NormMode::Other),
         "bypassPermissions" | "full" => ("bypassPermissions", NormMode::Full),
         _ => ("acceptEdits", NormMode::AutoEdit),
     }
+}
+
+/// Filters incoming Claude `permission_suggestions` so `AllowTurn` NEVER escalates beyond
+/// the session's active permission mode cap and NEVER persists edits to settings files (`P1-15`).
+pub fn filter_safe_claude_suggestions(suggestions: &[Value], session_norm: NormMode) -> Vec<Value> {
+    if matches!(session_norm, NormMode::ReadOnly | NormMode::Plan) {
+        return Vec::new();
+    }
+    let max_rank = session_norm.rank();
+    suggestions
+        .iter()
+        .filter(|s| {
+            // Reject any suggestion targeting persistent settings files
+            if let Some(dest) = s.get("destination").and_then(Value::as_str)
+                && matches!(dest, "userSettings" | "projectSettings" | "localSettings")
+            {
+                return false;
+            }
+            match s.get("type").and_then(Value::as_str) {
+                Some("setMode") => {
+                    let Some(target_mode) = s.get("mode").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let (_, target_norm) = map_claude_mode(target_mode);
+                    target_norm.rank() <= max_rank
+                }
+                Some("addRules" | "replaceRules" | "addDirectories") => true,
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn default_claude_models() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            id: "claude-opus-4-6".to_string(),
+            label: "Claude Opus 4.6".to_string(),
+            efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+            ],
+            default_effort: Some("high".into()),
+            fast: Some(true),
+            images: Some(true),
+        },
+        ModelInfo {
+            id: "claude-sonnet-4-6".to_string(),
+            label: "Claude Sonnet 4.6".to_string(),
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: Some("medium".into()),
+            fast: Some(true),
+            images: Some(true),
+        },
+        ModelInfo {
+            id: "claude-haiku-4-5".to_string(),
+            label: "Claude Haiku 4.5".to_string(),
+            efforts: vec!["low".into(), "medium".into()],
+            default_effort: Some("low".into()),
+            fast: Some(true),
+            images: Some(true),
+        },
+    ]
+}
+
+fn parse_claude_models_array(arr: &[Value]) -> Vec<ModelInfo> {
+    arr.iter()
+        .filter_map(|m| {
+            let id = m
+                .get("value")
+                .or_else(|| m.get("id"))
+                .or_else(|| m.get("model"))
+                .and_then(Value::as_str)?;
+            let label = m
+                .get("displayName")
+                .or_else(|| m.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string();
+            let efforts: Vec<String> = m
+                .get("supportedEffortLevels")
+                .or_else(|| m.get("efforts"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = m
+                .get("defaultEffortLevel")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let fast = m.get("supportsFastMode").and_then(Value::as_bool);
+            Some(ModelInfo {
+                id: id.to_string(),
+                label,
+                efforts,
+                default_effort,
+                fast,
+                images: Some(true),
+            })
+        })
+        .collect()
 }
 
 type PendingControlMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
@@ -116,11 +238,12 @@ struct PendingClaudeControl {
     request_id: String,
     item_id: String,
     tool_input: Value,
+    permission_suggestions: Vec<Value>,
 }
 
 /// Claude Code adapter (`claude -p --input-format stream-json --output-format stream-json ...`, 04-adapters.md section 3).
 pub struct ClaudeAdapter {
-    manual_path: Option<String>,
+    manual_paths: crate::SharedManualPaths,
     spawner: Arc<dyn ProcessSpawner>,
     fake_exe: Option<PathBuf>,
     config_dir_override: Option<PathBuf>,
@@ -128,12 +251,20 @@ pub struct ClaudeAdapter {
     active_sessions: Arc<Mutex<HashSet<String>>>,
     last_quota: Arc<Mutex<Option<Quota>>>,
     last_env_snapshot: Arc<Mutex<EnvState>>,
+    cached_models: Arc<Mutex<Vec<ModelInfo>>>,
 }
 
 impl ClaudeAdapter {
     pub fn new(manual_path: Option<String>) -> Self {
-        Self {
+        Self::with_shared_manual_paths(crate::shared_manual_path_single(
+            HarnessId::Claude,
             manual_path,
+        ))
+    }
+
+    pub fn with_shared_manual_paths(manual_paths: crate::SharedManualPaths) -> Self {
+        Self {
+            manual_paths,
             spawner: Arc::new(RealProcessSpawner),
             fake_exe: None,
             config_dir_override: None,
@@ -141,6 +272,7 @@ impl ClaudeAdapter {
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             last_quota: Arc::new(Mutex::new(None)),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -150,7 +282,7 @@ impl ClaudeAdapter {
         config_dir_override: Option<PathBuf>,
     ) -> Self {
         Self {
-            manual_path: None,
+            manual_paths: crate::new_shared_manual_paths(),
             spawner,
             fake_exe: Some(fake_exe),
             config_dir_override,
@@ -158,6 +290,7 @@ impl ClaudeAdapter {
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             last_quota: Arc::new(Mutex::new(None)),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
+            cached_models: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -177,7 +310,13 @@ impl ClaudeAdapter {
         if let Some(ref fake) = self.fake_exe {
             return Some(fake.clone());
         }
-        locate_binary("claude", self.manual_path.as_deref(), env)
+        let manual = self
+            .manual_paths
+            .read()
+            .unwrap()
+            .get(&HarnessId::Claude)
+            .map(|p| p.to_string_lossy().into_owned());
+        locate_binary("claude", manual.as_deref(), env)
     }
 
     fn discover_session_files(&self, cwd_filter: Option<&Path>) -> Vec<PathBuf> {
@@ -257,6 +396,11 @@ impl HarnessAdapter for ClaudeAdapter {
         };
 
         let version = probe_binary_version(&exe, env).await;
+        let mut caps = claude_capabilities();
+        if let Some(ref v) = version {
+            global_downgrade_cache().clear_for_version_change(HarnessId::Claude, v);
+            global_downgrade_cache().apply_to_capabilities(HarnessId::Claude, v, &mut caps);
+        }
         ProbeResult {
             id: HarnessId::Claude,
             installed: true,
@@ -265,8 +409,8 @@ impl HarnessAdapter for ClaudeAdapter {
             untested: false,
             state: HarnessState::Ready,
             error: None,
-            caps: claude_capabilities(),
-            models: Vec::new(),
+            caps,
+            models: self.cached_models.lock().unwrap().clone(),
         }
     }
 
@@ -277,16 +421,43 @@ impl HarnessAdapter for ClaudeAdapter {
                 next: None,
             });
         }
-        let mut metas = Vec::new();
-        for path in self.discover_session_files(q.cwd.as_deref()) {
-            if let Some(meta) = parse_claude_session_meta(&path) {
-                metas.push(meta);
+        let config_dir = self.config_dir();
+        let want_cwd = q.cwd.clone();
+        let limit = if q.limit == 0 { 200 } else { q.limit.min(500) };
+        let metas = tokio::task::spawn_blocking(move || {
+            let Some(root) = config_dir.map(|d| d.join("projects")) else {
+                return Vec::new();
+            };
+            let mut files = Vec::new();
+            if let Some(cwd) = want_cwd.as_deref() {
+                let slug = encode_claude_project_slug(cwd);
+                collect_jsonl_in_dir(&root.join(slug), &mut files);
+            } else if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        collect_jsonl_in_dir(&entry.path(), &mut files);
+                    }
+                }
             }
-        }
-        metas.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        if q.limit > 0 && metas.len() > q.limit {
-            metas.truncate(q.limit);
-        }
+            let mut dated: Vec<(i64, PathBuf)> =
+                files.into_iter().map(|p| (file_mtime_ms(&p), p)).collect();
+            dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+
+            let max_scan = limit.saturating_mul(2).clamp(64, 400);
+            let mut metas = Vec::new();
+            for (_, path) in dated.into_iter().take(max_scan) {
+                if let Some(meta) = parse_claude_session_meta(&path) {
+                    metas.push(meta);
+                    if metas.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            metas.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            metas
+        })
+        .await
+        .unwrap_or_default();
         Ok(Page {
             items: metas,
             next: None,
@@ -323,7 +494,12 @@ impl HarnessAdapter for ClaudeAdapter {
 
         let env = self.last_env.lock().unwrap().clone();
         let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
-        let (mode_id, norm) = map_claude_mode(spec.config.mode.as_deref().unwrap_or("acceptEdits"));
+        let is_native_mode = matches!(spec.config.mode.as_deref(), None | Some("native"));
+        let (mode_id, norm) = if is_native_mode {
+            ("native", NormMode::Native)
+        } else {
+            map_claude_mode(spec.config.mode.as_deref().unwrap_or("acceptEdits"))
+        };
 
         let session_id = match (&spec.native_id, spec.fork) {
             (Some(id), false) => id.clone(),
@@ -338,11 +514,15 @@ impl HarnessAdapter for ClaudeAdapter {
             "stream-json".to_string(),
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
+            "--forward-subagent-text".to_string(),
             "--permission-prompt-tool".to_string(),
             "stdio".to_string(),
-            "--permission-mode".to_string(),
-            mode_id.to_string(),
         ];
+        // Native mode preserves user's default settings without overriding `--permission-mode` (P1-15)
+        if !is_native_mode {
+            args.push("--permission-mode".to_string());
+            args.push(mode_id.to_string());
+        }
 
         match (&spec.native_id, spec.fork) {
             (Some(orig), true) => {
@@ -391,13 +571,14 @@ impl HarnessAdapter for ClaudeAdapter {
         let seq = Arc::new(AtomicU64::new(0));
         let turn_index = Arc::new(AtomicU64::new(0));
         let current_turn = Arc::new(Mutex::new(None::<String>));
+        let session_norm = Arc::new(Mutex::new(norm));
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         if let Some(stderr) = io.stderr {
             let buf = Arc::clone(&stderr_buf);
             tokio::spawn(async move {
                 let mut lr = LineReader::new(stderr);
-                while let Ok(Some(line)) = lr.next_line().await {
+                while let Ok(Some(line)) = lr.next_line_lossy().await {
                     let mut g = buf.lock().unwrap();
                     if g.len() < 4096 {
                         if !g.is_empty() {
@@ -413,11 +594,13 @@ impl HarnessAdapter for ClaudeAdapter {
             sink: sink.clone(),
             seq: Arc::clone(&seq),
             current_turn: Arc::clone(&current_turn),
+            session_norm: Arc::clone(&session_norm),
             pending_controls: Arc::clone(&pending_controls),
             pending_approvals: Arc::clone(&pending_approvals),
             pending_questions: Arc::clone(&pending_questions),
             last_quota: Arc::clone(&self.last_quota),
             last_env_snapshot: Arc::clone(&self.last_env_snapshot),
+            cached_models: Arc::clone(&self.cached_models),
             stderr_buf,
         };
         tokio::spawn(run_claude_reader(io.stdout, reader_ctx));
@@ -431,10 +614,12 @@ impl HarnessAdapter for ClaudeAdapter {
             seq,
             turn_index,
             current_turn,
+            session_norm,
             pending_controls,
             pending_approvals,
             pending_questions,
             active_sessions: Arc::clone(&self.active_sessions),
+            native_queue: Vec::new(),
             config: SessionConfig {
                 model: spec.config.model,
                 effort: spec.config.effort,
@@ -444,30 +629,70 @@ impl HarnessAdapter for ClaudeAdapter {
             },
         };
 
-        // Send initialize control request (non-fatal if CLI does not require explicit initialize)
-        let _ = session
+        // Send initialize control request and harvest discovered models if present
+        if let Ok(init_resp) = session
             .send_control_request(json!({ "subtype": "initialize" }))
-            .await;
+            .await
+            && let Some(models_arr) = init_resp.get("models").and_then(Value::as_array)
+        {
+            let parsed = parse_claude_models_array(models_arr);
+            if !parsed.is_empty() {
+                *self.cached_models.lock().unwrap() = parsed;
+            }
+        }
 
         Ok(Box::new(session))
     }
 
     async fn external_activity(&self) -> AdapterResult<Vec<ExternalActivity>> {
         let active_set = self.active_sessions.lock().unwrap().clone();
-        let mut out = Vec::new();
+        let mut by_id: HashMap<String, ExternalActivity> = HashMap::new();
+
+        // 1. Query `claude agents --json` (bounded 5s timeout, fail-safe, P1-15)
+        if self.fake_exe.is_none() {
+            let env = self.last_env.lock().unwrap().clone();
+            if let Some(exe) = self.resolve_exe(&env) {
+                let mut cmd = Command::new(&exe);
+                cmd.args(["agents", "--json"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if env.get("PATH").is_some() {
+                    cmd.env_clear();
+                    for (k, v) in env.iter() {
+                        cmd.env(k, v);
+                    }
+                }
+                if let Ok(Ok(out)) = tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output()).await
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for act in parse_claude_agents_json(&text) {
+                        if !active_set.contains(&act.native_id) {
+                            by_id.insert(act.native_id.clone(), act);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Merge recently modified local JSONL sessions
         for path in self.discover_session_files(None) {
             if is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW)
                 && let Some(meta) = parse_claude_session_meta(&path)
                 && !active_set.contains(&meta.native_id)
             {
-                out.push(ExternalActivity {
-                    native_id: meta.native_id,
-                    pid: None,
-                    busy: true,
-                });
+                by_id
+                    .entry(meta.native_id.clone())
+                    .or_insert(ExternalActivity {
+                        native_id: meta.native_id,
+                        pid: None,
+                        busy: true,
+                    });
             }
         }
-        Ok(out)
+        Ok(by_id.into_values().collect())
     }
 
     async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle> {
@@ -477,18 +702,36 @@ impl HarnessAdapter for ClaudeAdapter {
         let owned_id = native_id.to_string();
         let (tx, mut rx) = oneshot::channel();
         tokio::spawn(async move {
+            let (_watcher, mut fs_rx) = watch_path_changes(&path);
+            let mut cursor = IncrementalJsonlCursor::new(path.clone());
+            let mut all_entries: Vec<Value> = Vec::new();
             let mut seen = HashSet::new();
             loop {
-                if let Ok(items) = parse_claude_history_items(&path, &owned_id) {
-                    for item in items {
-                        if seen.insert(item.id.clone()) {
-                            let _ = sink.send(AdapterEvent::ItemCompleted { item });
+                if let Ok((new_vals, was_reset)) = cursor.poll_new_values() {
+                    if was_reset {
+                        all_entries.clear();
+                        seen.clear();
+                    }
+                    if !new_vals.is_empty() || was_reset {
+                        all_entries.extend(new_vals);
+                        let mut items =
+                            parse_claude_entries_to_items(&all_entries, &owned_id, None);
+                        items.extend(parse_claude_subagent_items(&path, &owned_id));
+                        for item in items {
+                            if seen.insert(item.id.clone()) {
+                                let _ = sink.send(AdapterEvent::ItemCompleted { item });
+                            }
                         }
                     }
                 }
                 tokio::select! {
                     _ = &mut rx => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    maybe_ev = fs_rx.recv() => {
+                        if maybe_ev.is_none() {
+                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
                 }
             }
         });
@@ -496,32 +739,11 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
-        Ok(vec![
-            ModelInfo {
-                id: "claude-opus-4-6".to_string(),
-                label: "Claude Opus 4.6".to_string(),
-                efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
-                default_effort: Some("high".into()),
-                fast: Some(true),
-                images: Some(true),
-            },
-            ModelInfo {
-                id: "claude-sonnet-4-6".to_string(),
-                label: "Claude Sonnet 4.6".to_string(),
-                efforts: vec!["low".into(), "medium".into(), "high".into()],
-                default_effort: Some("medium".into()),
-                fast: Some(true),
-                images: Some(true),
-            },
-            ModelInfo {
-                id: "claude-haiku-4-5".to_string(),
-                label: "Claude Haiku 4.5".to_string(),
-                efforts: vec!["low".into(), "medium".into()],
-                default_effort: Some("low".into()),
-                fast: Some(true),
-                images: Some(true),
-            },
-        ])
+        let cached = self.cached_models.lock().unwrap().clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+        Ok(default_claude_models())
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
@@ -551,9 +773,81 @@ impl HarnessAdapter for ClaudeAdapter {
         Err(AdapterError::Unsupported("archive".to_string()))
     }
 
-    async fn oneshot(&self, _req: OneShotReq) -> AdapterResult<String> {
-        Err(AdapterError::Unsupported("oneshot".to_string()))
+    async fn oneshot(&self, req: OneShotReq) -> AdapterResult<String> {
+        let env = self.last_env.lock().unwrap().clone();
+        let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        let args = vec![
+            "-p".to_string(),
+            req.prompt,
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--permission-mode".to_string(),
+            "plan".to_string(),
+            "--no-session-persistence".to_string(),
+        ];
+        let stdout = run_cli_oneshot(&exe, &args, &req.cwd, &env, &[], req.timeout_secs).await?;
+        let trimmed = stdout.trim();
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(text) = val
+                .get("result")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Ok(text.to_string());
+        }
+        if trimmed.is_empty() {
+            return Err(AdapterError::Protocol(
+                "claude oneshot returned empty output".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
     }
+}
+
+pub fn parse_claude_agents_json(stdout: &str) -> Vec<ExternalActivity> {
+    let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .as_array()
+        .or_else(|| val.get("agents").and_then(Value::as_array))
+        .or_else(|| val.get("sessions").and_then(Value::as_array))
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|entry| {
+            let sid = entry
+                .get("sessionId")
+                .or_else(|| entry.get("session_id"))
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let pid = entry
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok());
+            let explicit_active = entry
+                .get("active")
+                .or_else(|| entry.get("running"))
+                .and_then(Value::as_bool);
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("busy");
+            let busy = match explicit_active {
+                Some(v) => v,
+                None => !matches!(status, "idle" | "completed" | "stopped" | "exited"),
+            };
+            Some(ExternalActivity {
+                native_id: sid,
+                pid,
+                busy,
+            })
+        })
+        .collect()
 }
 
 struct ClaudeSession {
@@ -565,10 +859,12 @@ struct ClaudeSession {
     seq: Arc<AtomicU64>,
     turn_index: Arc<AtomicU64>,
     current_turn: Arc<Mutex<Option<String>>>,
+    session_norm: Arc<Mutex<NormMode>>,
     pending_controls: PendingControlMap,
     pending_approvals: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     pending_questions: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    native_queue: Vec<QueuedMessage>,
     config: SessionConfig,
 }
 
@@ -629,9 +925,54 @@ impl LiveSession for ClaudeSession {
     }
 
     async fn send(&mut self, input: UserInput, mode: SendMode) -> AdapterResult<TurnRef> {
-        if mode == SendMode::NativeQueue {
-            return Err(AdapterError::Unsupported("nativeQueue".to_string()));
+        // Build content array with optional base64 images
+        let mut content_blocks = Vec::new();
+        for (blob, path) in &input.attachment_paths {
+            if blob.mime.starts_with("image/")
+                && let Ok(bytes) = std::fs::read(path)
+            {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                content_blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": blob.mime,
+                        "data": b64,
+                    }
+                }));
+            }
         }
+        content_blocks.push(json!({ "type": "text", "text": input.text }));
+
+        let content_val = if content_blocks.len() == 1 {
+            Value::String(input.text.clone())
+        } else {
+            Value::Array(content_blocks)
+        };
+
+        // Native Claude queue using `priority: "later"` semantics (P1-15, decision 32 #9)
+        if mode == SendMode::NativeQueue {
+            let msg_uuid = make_uuid_v4();
+            let frame = json!({
+                "type": "user",
+                "uuid": msg_uuid,
+                "session_id": self.native_id,
+                "priority": "later",
+                "message": {
+                    "role": "user",
+                    "content": content_val,
+                }
+            });
+            let mut guard = self.stdin.lock().await;
+            write_ndjson_line(&mut *guard, &frame).await?;
+            self.native_queue.push(QueuedMessage {
+                id: msg_uuid.clone(),
+                text: input.text,
+                ts: now_ms(),
+            });
+            return Ok(TurnRef { turn_id: msg_uuid });
+        }
+
         let turn_id = make_id("turn");
         let idx = self.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1;
         *self.current_turn.lock().unwrap() = Some(turn_id.clone());
@@ -673,32 +1014,7 @@ impl LiveSession for ClaudeSession {
             .sink
             .send(AdapterEvent::ItemCompleted { item: user_item });
 
-        // Build content array with optional base64 images
-        let mut content_blocks = Vec::new();
-        for (blob, path) in &input.attachment_paths {
-            if blob.mime.starts_with("image/")
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                content_blocks.push(json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": blob.mime,
-                        "data": b64,
-                    }
-                }));
-            }
-        }
-        content_blocks.push(json!({ "type": "text", "text": input.text }));
-
-        let content_val = if content_blocks.len() == 1 {
-            Value::String(input.text)
-        } else {
-            Value::Array(content_blocks)
-        };
-
-        let frame = json!({
+        let mut frame = json!({
             "type": "user",
             "session_id": self.native_id,
             "message": {
@@ -706,17 +1022,32 @@ impl LiveSession for ClaudeSession {
                 "content": content_val,
             }
         });
+        if mode == SendMode::Steer {
+            frame["priority"] = Value::String("now".to_string());
+        }
         let mut guard = self.stdin.lock().await;
         write_ndjson_line(&mut *guard, &frame).await?;
         Ok(TurnRef { turn_id })
     }
 
     async fn native_queue(&mut self) -> AdapterResult<Vec<QueuedMessage>> {
-        Ok(Vec::new())
+        Ok(self.native_queue.clone())
     }
 
-    async fn remove_native_queued(&mut self, _id: &str) -> AdapterResult<()> {
-        Err(AdapterError::Unsupported("nativeQueue".to_string()))
+    async fn remove_native_queued(&mut self, id: &str) -> AdapterResult<()> {
+        let _ = self
+            .send_control_request(json!({
+                "subtype": "cancel_async_message",
+                "message_uuid": id,
+            }))
+            .await;
+        let before = self.native_queue.len();
+        self.native_queue.retain(|q| q.id != id);
+        if self.native_queue.len() == before {
+            Err(AdapterError::NotFound(id.to_string()))
+        } else {
+            Ok(())
+        }
     }
 
     async fn interrupt(&mut self) -> AdapterResult<()> {
@@ -739,11 +1070,26 @@ impl LiveSession for ClaudeSession {
                 "behavior": "allow",
                 "updatedInput": pending.tool_input,
             }),
-            ApprovalOption::AllowTurn => json!({
-                "behavior": "allow",
-                "updatedInput": pending.tool_input,
-                "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits" }],
-            }),
+            ApprovalOption::AllowTurn => {
+                // Constrain AllowTurn strictly to safe `permission_suggestions` within current mode cap
+                // — NEVER hardcode `setMode: acceptEdits` that would bypass `Ask`! (P1-15)
+                let safe = filter_safe_claude_suggestions(
+                    &pending.permission_suggestions,
+                    self.config.norm,
+                );
+                if safe.is_empty() {
+                    json!({
+                        "behavior": "allow",
+                        "updatedInput": pending.tool_input,
+                    })
+                } else {
+                    json!({
+                        "behavior": "allow",
+                        "updatedInput": pending.tool_input,
+                        "updatedPermissions": safe,
+                    })
+                }
+            }
             ApprovalOption::Deny => json!({
                 "behavior": "deny",
                 "message": d.note.unwrap_or_else(|| "Denied by user".to_string()),
@@ -821,6 +1167,7 @@ impl LiveSession for ClaudeSession {
                 .await;
             self.config.mode = mode_id.to_string();
             self.config.norm = norm;
+            *self.session_norm.lock().unwrap() = norm;
         }
         if let Some(model) = patch.model {
             let _ = self
@@ -831,11 +1178,22 @@ impl LiveSession for ClaudeSession {
                 .await;
             self.config.model = Some(model);
         }
+        let mut flag_settings = serde_json::Map::new();
         if let Some(effort) = patch.effort {
+            flag_settings.insert("effortLevel".to_string(), Value::String(effort.clone()));
             self.config.effort = Some(effort);
         }
         if let Some(fast) = patch.fast {
+            flag_settings.insert("fastMode".to_string(), Value::Bool(fast));
             self.config.fast = Some(fast);
+        }
+        if !flag_settings.is_empty() {
+            let _ = self
+                .send_control_request(json!({
+                    "subtype": "apply_flag_settings",
+                    "settings": Value::Object(flag_settings),
+                }))
+                .await;
         }
         let _ = self.sink.send(AdapterEvent::ConfigChanged {
             config: self.config.clone(),
@@ -876,35 +1234,17 @@ impl LiveSession for ClaudeSession {
     }
 
     async fn fork(&mut self, _at: Option<ItemRef>) -> AdapterResult<NativeSessionMeta> {
-        let now = now_ms();
-        Ok(NativeSessionMeta {
-            native_id: make_uuid_v4(),
-            cwd: self.cwd.clone(),
-            title: None,
-            created_at: now,
-            updated_at: now,
-            turn_count: self.turn_index.load(Ordering::SeqCst) as u32,
-            config: self.config.clone(),
-            archived: false,
-        })
+        // Live stream-json session fork is not supported; NEVER fabricate a fake UUID (P1-15)
+        let _ = &self.cwd;
+        Err(AdapterError::Unsupported("fork".to_string()))
     }
 
     async fn rewind_conversation(
         &mut self,
         _before_turn: &TurnRef,
     ) -> AdapterResult<RewindOutcome> {
-        let _ = self.sink.send(AdapterEvent::Notice {
-            turn_id: self
-                .current_turn
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| "turn_0".to_string()),
-            level: NoticeLevel::Info,
-            code: NoticeCode::Rewound,
-            data: None,
-        });
-        Ok(RewindOutcome::InPlace)
+        // NEVER return fake `InPlace` on a no-op (would delete SQLite history in rpc_services.rs, P1-15)
+        Ok(RewindOutcome::Unsupported)
     }
 
     async fn background(&mut self) -> AdapterResult<BgSnapshot> {
@@ -936,11 +1276,13 @@ struct ClaudeReaderCtx {
     sink: EventSink,
     seq: Arc<AtomicU64>,
     current_turn: Arc<Mutex<Option<String>>>,
+    session_norm: Arc<Mutex<NormMode>>,
     pending_controls: PendingControlMap,
     pending_approvals: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     pending_questions: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     last_quota: Arc<Mutex<Option<Quota>>>,
     last_env_snapshot: Arc<Mutex<EnvState>>,
+    cached_models: Arc<Mutex<Vec<ModelInfo>>>,
     stderr_buf: Arc<Mutex<String>>,
 }
 
@@ -1007,6 +1349,11 @@ async fn run_claude_reader(
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
                     let tool_input = req.get("input").cloned().unwrap_or(json!({}));
+                    let permission_suggestions: Vec<Value> = req
+                        .get("permission_suggestions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
                     let item_id = make_id("it");
 
                     if tool_name == "AskUserQuestion" {
@@ -1018,6 +1365,7 @@ async fn run_claude_reader(
                                 request_id: request_id.to_string(),
                                 item_id: item_id.clone(),
                                 tool_input,
+                                permission_suggestions: Vec::new(),
                             },
                         );
                         let _ = ctx.sink.send(AdapterEvent::QuestionAsked {
@@ -1055,6 +1403,7 @@ async fn run_claude_reader(
                                 request_id: request_id.to_string(),
                                 item_id: item_id.clone(),
                                 tool_input,
+                                permission_suggestions: Vec::new(),
                             },
                         );
                         let _ = ctx.sink.send(AdapterEvent::ApprovalRequested {
@@ -1081,12 +1430,22 @@ async fn run_claude_reader(
                             .and_then(Value::as_str)
                             .map(ToString::to_string)
                             .unwrap_or_else(|| tool_input.to_string());
+                        let cur_norm = *ctx.session_norm.lock().unwrap();
+                        let has_safe_suggestions =
+                            !filter_safe_claude_suggestions(&permission_suggestions, cur_norm)
+                                .is_empty();
+                        let mut options = vec![ApprovalOption::Deny];
+                        if has_safe_suggestions {
+                            options.push(ApprovalOption::AllowTurn);
+                        }
+                        options.push(ApprovalOption::Allow);
                         ctx.pending_approvals.lock().unwrap().insert(
                             approval_id.clone(),
                             PendingClaudeControl {
                                 request_id: request_id.to_string(),
                                 item_id: item_id.clone(),
                                 tool_input,
+                                permission_suggestions,
                             },
                         );
                         let _ = ctx.sink.send(AdapterEvent::ApprovalRequested {
@@ -1097,11 +1456,7 @@ async fn run_claude_reader(
                             title: format!("Allow {tool_name}"),
                             body,
                             preview: None,
-                            options: vec![
-                                ApprovalOption::Deny,
-                                ApprovalOption::AllowTurn,
-                                ApprovalOption::Allow,
-                            ],
+                            options,
                         });
                     }
                 }
@@ -1110,6 +1465,12 @@ async fn run_claude_reader(
                 let subtype = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
                 match subtype {
                     "init" => {
+                        if let Some(models_arr) = msg.get("models").and_then(Value::as_array) {
+                            let parsed = parse_claude_models_array(models_arr);
+                            if !parsed.is_empty() {
+                                *ctx.cached_models.lock().unwrap() = parsed;
+                            }
+                        }
                         let env_state = parse_claude_init_env(&msg);
                         *ctx.last_env_snapshot.lock().unwrap() = env_state.clone();
                         let _ = ctx.sink.send(AdapterEvent::EnvChanged { env: env_state });
@@ -1679,9 +2040,11 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
 
 fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
     let native_id = path.file_stem()?.to_str()?.to_string();
-    let entries = read_jsonl_or_zstd(path).ok()?;
+    let entries = read_jsonl_or_zstd_head(path, 128).ok()?;
     let mut cwd = None;
-    let mut title = None;
+    let mut custom_title = None;
+    let mut summary_title = None;
+    let mut first_user_title = None;
     let mut turns = 0u32;
 
     for v in &entries {
@@ -1690,29 +2053,37 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
         {
             cwd = Some(PathBuf::from(c));
         }
-        if v.get("type").and_then(Value::as_str) == Some("user")
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "custom-title"
+            && let Some(t) = v
+                .get("customTitle")
+                .or_else(|| v.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            custom_title = Some(t.to_string());
+        } else if ty == "summary"
+            && let Some(s) = v
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            summary_title = Some(s.to_string());
+        } else if ty == "user"
             && v.get("isMeta").and_then(Value::as_bool) != Some(true)
+            && let Some(txt) = extract_claude_user_text(v).filter(|s| !s.trim().is_empty())
         {
             turns += 1;
-            if title.is_none() {
-                title = extract_claude_user_text(v)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(60).collect());
+            if first_user_title.is_none() {
+                first_user_title = Some(txt.trim().chars().take(60).collect());
             }
-        }
-        if v.get("type").and_then(Value::as_str) == Some("summary")
-            && let Some(s) = v.get("summary").and_then(Value::as_str)
-        {
-            title = Some(s.to_string());
         }
     }
 
-    let mtime_ms = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_else(now_ms);
+    let title = custom_title.or(summary_title).or(first_user_title);
+    let mtime_ms = file_mtime_ms(path);
 
     Some(NativeSessionMeta {
         native_id,
@@ -1724,8 +2095,8 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
         config: SessionConfig {
             model: None,
             effort: None,
-            mode: "acceptEdits".to_string(),
-            norm: NormMode::AutoEdit,
+            mode: "native".to_string(),
+            norm: NormMode::Native,
             fast: None,
         },
         archived: false,
@@ -1734,15 +2105,135 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
 
 pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult<Vec<Item>> {
     let entries = read_jsonl_or_zstd(path)?;
-    let mut items = Vec::new();
+    let mut items = parse_claude_entries_to_items(&entries, native_id, None);
+    let sub_items = parse_claude_subagent_items(path, native_id);
+    let mut next_seq = items.last().map(|i| i.seq).unwrap_or(0);
+    for mut it in sub_items {
+        next_seq += 1;
+        it.seq = next_seq;
+        items.push(it);
+    }
+    Ok(items)
+}
+
+fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Item> {
+    let Some(parent) = session_jsonl.parent() else {
+        return Vec::new();
+    };
+    let sub_dir = parent.join(native_id).join("subagents");
+    let Ok(rd) = std::fs::read_dir(&sub_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("agent-"))
+        })
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for file in files {
+        let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let agent_id = stem.to_string();
+        let Ok(entries) = read_jsonl_or_zstd(&file) else {
+            continue;
+        };
+        let sub_items = parse_claude_entries_to_items(
+            &entries,
+            &format!("{native_id}:{agent_id}"),
+            Some(&agent_id),
+        );
+        let tool_count = sub_items
+            .iter()
+            .filter(|it| matches!(it.payload, ItemPayload::Tool { .. }))
+            .count() as u32;
+        let ts = file_mtime_ms(&file);
+        out.push(Item {
+            id: stable_id("cld_sub", &format!("{native_id}:{agent_id}")),
+            turn: "turn_1".to_string(),
+            seq: 0,
+            ts,
+            status: ItemStatus::Done,
+            agent: None,
+            payload: ItemPayload::Subagent {
+                agent_id: agent_id.clone(),
+                name: agent_id,
+                parent: None,
+                state: SubagentState::Done,
+                summary: None,
+                tools: tool_count,
+                started_at: ts,
+                ended_at: Some(ts),
+            },
+        });
+        out.extend(sub_items);
+    }
+    out
+}
+
+fn parse_claude_entries_to_items(
+    entries: &[Value],
+    native_id: &str,
+    agent_scope: Option<&str>,
+) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    let mut tool_index_by_use_id: HashMap<String, usize> = HashMap::new();
     let mut seq = 0u64;
     let mut turn_idx = 0u32;
 
     for (idx, v) in entries.iter().enumerate() {
+        // Skip internal Claude meta entries (`isMeta: true`, P3-04)
+        if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         let ts = now_ms();
+        let parent_agent = agent_scope.map(ToString::to_string).or_else(|| {
+            v.get("parent_tool_use_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        });
+
         match ty {
             "user" => {
+                // First attach any `tool_result` blocks to their matching `tool_use` items (P3-04)
+                if let Some(arr) = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                {
+                    for block in arr {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(use_id) = block.get("tool_use_id").and_then(Value::as_str)
+                            && let Some(&pos) = tool_index_by_use_id.get(use_id)
+                            && let Some(tool_item) = items.get_mut(pos)
+                        {
+                            let is_err = block
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if is_err {
+                                tool_item.status = ItemStatus::Failed;
+                            }
+                            let text = extract_tool_result_text(block.get("content"));
+                            if let ItemPayload::Tool { ref mut output, .. } = tool_item.payload {
+                                *output = Some(ToolOutput {
+                                    text,
+                                    truncated: false,
+                                    blob: None,
+                                });
+                            }
+                        }
+                    }
+                }
                 if let Some(text) = extract_claude_user_text(v)
                     && !text.is_empty()
                 {
@@ -1754,7 +2245,7 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
                         seq,
                         ts,
                         status: ItemStatus::Done,
-                        agent: None,
+                        agent: parent_agent,
                         payload: ItemPayload::User {
                             text,
                             attachments: Vec::new(),
@@ -1784,7 +2275,7 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
                                         seq,
                                         ts,
                                         status: ItemStatus::Done,
-                                        agent: None,
+                                        agent: parent_agent.clone(),
                                         payload: ItemPayload::Assistant {
                                             text: text.to_string(),
                                         },
@@ -1802,7 +2293,7 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
                                         seq,
                                         ts,
                                         status: ItemStatus::Done,
-                                        agent: None,
+                                        agent: parent_agent.clone(),
                                         payload: ItemPayload::Reasoning {
                                             text: text.to_string(),
                                         },
@@ -1810,6 +2301,10 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
                                 }
                             }
                             "tool_use" => {
+                                let use_id = block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string);
                                 let name = block
                                     .get("name")
                                     .and_then(Value::as_str)
@@ -1826,13 +2321,16 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
                                     .unwrap_or("")
                                     .to_string();
                                 seq += 1;
+                                let pos = items.len();
                                 items.push(Item {
-                                    id: stable_id("cld", &format!("{native_id}:{idx}:{bidx}")),
+                                    id: use_id.clone().unwrap_or_else(|| {
+                                        stable_id("cld", &format!("{native_id}:{idx}:{bidx}"))
+                                    }),
                                     turn: format!("turn_{}", turn_idx.max(1)),
                                     seq,
                                     ts,
                                     status: ItemStatus::Done,
-                                    agent: None,
+                                    agent: parent_agent.clone(),
                                     payload: ItemPayload::Tool {
                                         category: class.category,
                                         name,
@@ -1843,6 +2341,9 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
                                         images: None,
                                     },
                                 });
+                                if let Some(uid) = use_id {
+                                    tool_index_by_use_id.insert(uid, pos);
+                                }
                             }
                             _ => {}
                         }
@@ -1853,7 +2354,7 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
         }
     }
 
-    Ok(items)
+    items
 }
 
 fn extract_claude_user_text(entry: &Value) -> Option<String> {

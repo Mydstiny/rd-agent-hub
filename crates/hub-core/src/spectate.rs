@@ -153,6 +153,18 @@ impl SpectateManager {
     pub async fn is_active(&self, sid: &str) -> bool {
         self.active.lock().await.contains_key(sid)
     }
+
+    pub async fn stop(&self, sid: &str) -> bool {
+        let mut guard = self.active.lock().await;
+        if let Some(mut entry) = guard.remove(sid) {
+            if let Some(stop_task) = entry.stop_task.take() {
+                stop_task.abort();
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl HubRuntime {
@@ -269,13 +281,33 @@ impl HubRuntime {
 
     fn handle_spectate_event(&self, sid: &str, ev: AdapterEvent) {
         match ev {
-            AdapterEvent::ItemStarted { item } => {
+            AdapterEvent::ItemStarted { mut item } => {
+                item.seq = self
+                    .db
+                    .get_item(&item.id)
+                    .ok()
+                    .flatten()
+                    .map(|existing| existing.seq)
+                    .unwrap_or_else(|| self.db.next_item_seq(sid).unwrap_or(1));
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
                     let _ = self.publish_event(EventKind::ItemStarted, Some(sid), val);
                 }
             }
-            AdapterEvent::ItemCompleted { item } => {
+            AdapterEvent::ItemUpdated { id, patch } => {
+                let _ = self.db.patch_item(sid, &id, &patch);
+                if let Ok(val) = serde_json::to_value(hub_proto::ItemUpdatedEvent { id, patch }) {
+                    let _ = self.publish_event(EventKind::ItemUpdated, Some(sid), val);
+                }
+            }
+            AdapterEvent::ItemCompleted { mut item } => {
+                item.seq = self
+                    .db
+                    .get_item(&item.id)
+                    .ok()
+                    .flatten()
+                    .map(|existing| existing.seq)
+                    .unwrap_or_else(|| self.db.next_item_seq(sid).unwrap_or(1));
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
                     let _ = self.publish_event(EventKind::ItemCompleted, Some(sid), val);

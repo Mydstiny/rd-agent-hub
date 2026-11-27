@@ -2,22 +2,94 @@
 
 mod commands;
 mod tray_icon;
+mod updater;
 
 use commands::{AppHubState, compute_tray_state};
-use hub_core::{HubPaths, HubRuntime, MdnsAdvertiser, RuntimeTuning, init_logging, start_server};
+use hub_core::{
+    HubConfig, HubPaths, HubRuntime, MdnsAdvertiser, RuntimeTuning, init_logging, start_ipc_server,
+    start_server,
+};
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
-use tray_icon::{TrayVisualState, build_tray_image};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tray_icon::{TrayVisualState, build_tray_image_ex};
 
 const TRAY_ID: &str = "rd-agent-hub-tray";
 const POPOVER_LABEL: &str = "popover";
-const POPOVER_WIDTH_LOGICAL: f64 = 400.0;
+const POPOVER_WIDTH_LOGICAL: f64 = 372.0;
+const POPOVER_HEIGHT_LOGICAL: f64 = 560.0;
+const IDLE_WEBVIEW_DESTROY_SECS: u64 = 60;
+const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
+
+#[derive(Clone)]
+struct PopoverLifecycle {
+    window_fallback_mode: bool,
+    show_window_on_start: bool,
+    in_modal_dialog: Arc<AtomicBool>,
+    hide_gen: Arc<AtomicU64>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_status_notifier_watcher() -> bool {
+    if env::var("RD_AGENT_HUB_NO_TRAY").is_ok_and(|v| v == "1" || v == "true") {
+        return false;
+    }
+    let check_cmd = |bin: &str, args: &[&str]| -> Option<bool> {
+        let out = std::process::Command::new(bin)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return Some(false);
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(text.contains("boolean true") || text.contains("(true,)"))
+    };
+    if let Some(has) = check_cmd(
+        "dbus-send",
+        &[
+            "--session",
+            "--dest=org.freedesktop.DBus",
+            "--type=method_call",
+            "--print-reply",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            "string:org.kde.StatusNotifierWatcher",
+        ],
+    ) {
+        return has;
+    }
+    if let Some(has) = check_cmd(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            "org.kde.StatusNotifierWatcher",
+        ],
+    ) {
+        return has;
+    }
+    false
+}
 
 fn resolve_hub_paths() -> HubPaths {
     if let Ok(dir) = env::var("RD_AGENT_HUB_DATA_DIR")
@@ -28,21 +100,62 @@ fn resolve_hub_paths() -> HubPaths {
     HubPaths::default_os().unwrap_or_else(|_| HubPaths::from_root(PathBuf::from(".rd-agent-hub")))
 }
 
-fn tray_rect_to_physical_anchor(rect: tauri::Rect, scale: f64) -> Option<(f64, f64)> {
+fn tray_rect_to_physical_anchor(rect: tauri::Rect, scale: f64) -> Option<(f64, f64, f64)> {
     match (rect.position, rect.size) {
         (tauri::Position::Physical(pos), tauri::Size::Physical(sz)) => Some((
             pos.x as f64 + sz.width as f64 / 2.0,
-            pos.y as f64 + sz.height as f64,
+            pos.y as f64,
+            sz.height as f64,
         )),
         (tauri::Position::Logical(pos), tauri::Size::Logical(sz)) => Some((
             (pos.x + sz.width / 2.0) * scale,
-            (pos.y + sz.height) * scale,
+            pos.y * scale,
+            sz.height * scale,
         )),
         _ => None,
     }
 }
 
-fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64)>) {
+fn apply_tray_icon(tray: &TrayIcon, state: TrayVisualState, running_dim: bool, is_zh: bool) {
+    let _ = tray.set_icon(Some(build_tray_image_ex(state, running_dim)));
+    #[cfg(target_os = "macos")]
+    {
+        // Always re-assert template mode after every `set_icon` on macOS (P1-24).
+        let _ = tray.set_icon_as_template(true);
+    }
+    let tip = match (state, is_zh) {
+        (TrayVisualState::Idle, true) => "RD Agent Hub",
+        (TrayVisualState::Running, true) => "RD Agent Hub · 会话运行中",
+        (TrayVisualState::Attention, true) => "RD Agent Hub · 需要确认",
+        (TrayVisualState::Paused, true) => "RD Agent Hub · 已暂停",
+        (TrayVisualState::Error, true) => "RD Agent Hub · 监听异常",
+        (TrayVisualState::Idle, false) => "RD Agent Hub",
+        (TrayVisualState::Running, false) => "RD Agent Hub · Session running",
+        (TrayVisualState::Attention, false) => "RD Agent Hub · Needs confirmation",
+        (TrayVisualState::Paused, false) => "RD Agent Hub · Paused",
+        (TrayVisualState::Error, false) => "RD Agent Hub · Listener error",
+    };
+    let _ = tray.set_tooltip(Some(tip));
+}
+
+fn detect_is_zh(lang_pref: &str) -> bool {
+    if lang_pref == "zh-CN" {
+        return true;
+    }
+    if lang_pref == "en" {
+        return false;
+    }
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = env::var(var)
+            && !val.trim().is_empty()
+        {
+            return val.to_ascii_lowercase().starts_with("zh");
+        }
+    }
+    true
+}
+
+fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64, f64)>) {
     let monitor_opt = win
         .current_monitor()
         .ok()
@@ -52,34 +165,54 @@ fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64)>) {
         .as_ref()
         .map(|m| m.scale_factor())
         .unwrap_or_else(|| win.scale_factor().unwrap_or(2.0));
-    let win_w = (POPOVER_WIDTH_LOGICAL * scale) as i32;
+    let outer_sz = win.outer_size().ok();
+    let win_w = outer_sz
+        .map(|s| s.width as i32)
+        .unwrap_or((POPOVER_WIDTH_LOGICAL * scale) as i32);
+    let win_h = outer_sz
+        .map(|s| s.height as i32)
+        .unwrap_or((POPOVER_HEIGHT_LOGICAL * scale) as i32);
     let margin = (14.0 * scale) as i32;
 
-    let (m_x, m_y, m_w) = if let Some(ref m) = monitor_opt {
-        (m.position().x, m.position().y, m.size().width as i32)
+    let (m_x, m_y, m_w, m_h) = if let Some(ref m) = monitor_opt {
+        (
+            m.position().x,
+            m.position().y,
+            m.size().width as i32,
+            m.size().height as i32,
+        )
     } else {
-        (0, 0, (1440.0 * scale) as i32)
+        (0, 0, (1440.0 * scale) as i32, (900.0 * scale) as i32)
     };
 
     let min_x = m_x + margin;
     let max_x = (m_x + m_w - win_w - margin).max(min_x);
-    let default_y = m_y + (34.0 * scale) as i32;
+    let min_y = m_y + margin;
+    let max_y = (m_y + m_h - win_h - margin).max(min_y);
 
-    // Validate that the tray anchor is actually near the top menu bar (ignores unlaid-out
-    // NSStatusItem rects or bottom-up Cocoa coords at startup).
-    let valid_anchor = anchor.filter(|(ax, ay)| {
-        *ax > (m_x as f64 + 8.0 * scale)
-            && *ax < (m_x as f64 + m_w as f64)
+    let (x, y) = if let Some((ax, ay_top, ah)) = anchor.filter(|(ax, ay, _)| {
+        *ax >= (m_x as f64)
+            && *ax <= (m_x as f64 + m_w as f64)
             && *ay >= (m_y as f64)
-            && *ay <= (m_y as f64 + 120.0 * scale)
-    });
-
-    let (x, y) = if let Some((ax, ay)) = valid_anchor {
+            && *ay <= (m_y as f64 + m_h as f64)
+    }) {
         let clamped_x = (ax as i32 - win_w / 2).clamp(min_x, max_x);
-        let clamped_y = (ay as i32 + (6.0 * scale) as i32)
-            .clamp(m_y + (30.0 * scale) as i32, m_y + (84.0 * scale) as i32);
-        (clamped_x, clamped_y)
+        let monitor_mid_y = m_y as f64 + m_h as f64 / 2.0;
+        let gap = (8.0 * scale) as i32;
+        let raw_y = if ay_top > monitor_mid_y {
+            // Bottom taskbar (Windows / bottom Linux panel): position ABOVE the tray icon (P1-24).
+            ay_top as i32 - win_h - gap
+        } else {
+            // Top menu bar (macOS / top Linux panel): position BELOW the tray icon.
+            (ay_top + ah) as i32 + gap
+        };
+        (clamped_x, raw_y.clamp(min_y, max_y))
+    } else if cfg!(target_os = "windows") {
+        // Default bottom-right above Windows taskbar
+        let bottom_y = (m_y + m_h - win_h - (54.0 * scale) as i32).clamp(min_y, max_y);
+        (max_x, bottom_y)
     } else {
+        let default_y = (m_y + (34.0 * scale) as i32).clamp(min_y, max_y);
         (max_x, default_y)
     };
 
@@ -88,24 +221,146 @@ fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64)>) {
     let _ = win.set_focus();
 }
 
-fn toggle_popover(app: &AppHandle, anchor: Option<(f64, f64)>) {
+fn schedule_idle_destroy(app: &AppHandle, life: &PopoverLifecycle) {
+    if life.window_fallback_mode || life.show_window_on_start {
+        return;
+    }
+    let epoch = life.hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_clone = app.clone();
+    let hide_gen = Arc::clone(&life.hide_gen);
+    let in_modal = Arc::clone(&life.in_modal_dialog);
+    life.tokio_rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(IDLE_WEBVIEW_DESTROY_SECS)).await;
+        if hide_gen.load(Ordering::SeqCst) != epoch || in_modal.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(win) = app_clone.get_webview_window(POPOVER_LABEL)
+            && !win.is_visible().unwrap_or(false)
+        {
+            let _ = win.destroy();
+        }
+    });
+}
+
+fn attach_popover_handlers(win: &WebviewWindow, app: &AppHandle, life: &PopoverLifecycle) {
+    let win_clone = win.clone();
+    let app_clone = app.clone();
+    let life_clone = life.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::Focused(false) => {
+            if !life_clone.show_window_on_start
+                && !life_clone.window_fallback_mode
+                && !life_clone.in_modal_dialog.load(Ordering::SeqCst)
+            {
+                let _ = win_clone.hide();
+                schedule_idle_destroy(&app_clone, &life_clone);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } if !life_clone.window_fallback_mode => {
+            api.prevent_close();
+            let _ = win_clone.hide();
+            schedule_idle_destroy(&app_clone, &life_clone);
+        }
+        _ => {}
+    });
+}
+
+fn apply_popover_vibrancy(win: &WebviewWindow, window_fallback_mode: bool) {
+    if window_fallback_mode {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let effects = tauri::window::EffectsBuilder::new()
+            .effect(tauri::window::Effect::Popover)
+            .state(tauri::window::EffectState::Active)
+            .radius(14.0)
+            .build();
+        let _ = win.set_effects(Some(effects));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win;
+    }
+}
+
+fn ensure_popover_window(app: &AppHandle, life: &PopoverLifecycle) -> Option<WebviewWindow> {
     if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
-        let visible = win.is_visible().unwrap_or(false);
-        if visible {
-            let _ = win.hide();
-        } else {
-            position_and_show_popover(&win, anchor);
+        return Some(win);
+    }
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, POPOVER_LABEL, WebviewUrl::App("index.html".into()))
+            .title("RD Agent Hub")
+            .inner_size(POPOVER_WIDTH_LOGICAL, POPOVER_HEIGHT_LOGICAL)
+            .resizable(false)
+            .decorations(life.window_fallback_mode)
+            .shadow(true)
+            .always_on_top(!life.window_fallback_mode)
+            .skip_taskbar(!life.window_fallback_mode)
+            .visible(false);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder.transparent(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.transparent(false);
+    }
+
+    match builder.build() {
+        Ok(win) => {
+            apply_popover_vibrancy(&win, life.window_fallback_mode);
+            attach_popover_handlers(&win, app, life);
+            Some(win)
+        }
+        Err(e) => {
+            tracing::error!("failed to recreate popover webview window: {e}");
+            None
         }
     }
 }
 
-fn show_popover(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
-        position_and_show_popover(&win, None);
+fn toggle_popover(app: &AppHandle, life: &PopoverLifecycle, anchor: Option<(f64, f64, f64)>) {
+    if let Some(win) = app.get_webview_window(POPOVER_LABEL)
+        && win.is_visible().unwrap_or(false)
+    {
+        let _ = win.hide();
+        schedule_idle_destroy(app, life);
+        return;
+    }
+    // Cancel any pending idle destroy and show (recreating WebView on demand if destroyed).
+    life.hide_gen.fetch_add(1, Ordering::SeqCst);
+    if let Some(win) = ensure_popover_window(app, life) {
+        if life.window_fallback_mode {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        } else {
+            position_and_show_popover(&win, anchor);
+        }
+        let _ = app.emit("hub-state-changed", ());
+    }
+}
+
+fn show_popover(app: &AppHandle, life: &PopoverLifecycle, anchor: Option<(f64, f64, f64)>) {
+    life.hide_gen.fetch_add(1, Ordering::SeqCst);
+    if let Some(win) = ensure_popover_window(app, life) {
+        if life.window_fallback_mode {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        } else {
+            position_and_show_popover(&win, anchor);
+        }
+        let _ = app.emit("hub-state-changed", ());
     }
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let show_window_on_start =
         env::var("RD_AGENT_HUB_SHOW_WINDOW").is_ok_and(|v| v == "1" || v == "true");
     let disable_mdns = env::var("RD_AGENT_HUB_NO_MDNS").is_ok_and(|v| v == "1" || v == "true");
@@ -114,33 +369,62 @@ fn main() {
         .and_then(|s| s.parse::<u16>().ok());
 
     let paths = resolve_hub_paths();
-    let _log_guard = init_logging(&paths, "info");
+    let initial_cfg = HubConfig::load_read_only(&paths).unwrap_or_default();
+    let _log_guard = init_logging(&paths, &initial_cfg.log_level);
 
-    // Start dedicated Tokio runtime hosting HubRuntime, mTLS server, and mDNS advertiser.
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+    // Start dedicated Tokio runtime hosting HubRuntime, mTLS server, local IPC, and mDNS advertiser.
+    let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("failed to create tokio runtime");
+    {
+        Ok(rt) => Arc::new(rt),
+        Err(e) => {
+            eprintln!("RD Agent Hub failed to initialize async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    let (hub_runtime, mut server_handle, mut mdns_handle) = tokio_rt.block_on(async move {
-        let rt = HubRuntime::start(paths, RuntimeTuning::default())
-            .await
-            .expect("failed to start HubRuntime");
+    let startup = tokio_rt.block_on(async {
+        let tuning = RuntimeTuning {
+            defer_initial_probes: true,
+            ..RuntimeTuning::default()
+        };
+        let rt = HubRuntime::start(paths, tuning).await?;
 
         let port = port_override.unwrap_or_else(|| rt.get_config().port);
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         let server = match start_server(Arc::clone(&rt), bind_addr).await {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                rt.set_bound_port(s.local_addr.port());
+                rt.set_server_status(true, None);
+                tracing::info!(
+                    "RD Agent Hub listening on port {} (instance={})",
+                    s.local_addr.port(),
+                    rt.pki.instance_id()
+                );
+                Some(s)
+            }
             Err(e) => {
-                tracing::error!("failed to bind RD Agent Hub server on port {port}: {e}");
+                let msg = format!("port {port} bind failed: {e}");
+                tracing::error!("failed to bind RD Agent Hub server: {msg}");
+                rt.set_server_status(false, Some(msg));
                 None
             }
         };
 
-        let mdns = if disable_mdns {
-            None
-        } else {
-            let actual_port = server.as_ref().map(|s| s.local_addr.port()).unwrap_or(port);
+        let ipc = match start_ipc_server(Arc::clone(&rt)) {
+            Ok(srv) => Some(srv),
+            Err(e) => {
+                tracing::warn!("local control IPC unavailable: {e}");
+                None
+            }
+        };
+
+        // Never broadcast mDNS when the Hub server failed to bind (P1-23).
+        let mdns = if let Some(ref srv) = server
+            && !disable_mdns
+        {
+            let actual_port = srv.local_addr.port();
             let discovery = rt.get_config().discovery_pairing;
             match MdnsAdvertiser::start(
                 rt.pki.instance_id(),
@@ -154,23 +438,72 @@ fn main() {
                     None
                 }
             }
+        } else {
+            None
         };
 
-        (rt, server, mdns)
+        Ok::<_, hub_core::HubError>((rt, server, ipc, mdns))
     });
+
+    let (hub_runtime, mut server_handle, mut ipc_handle, mdns_opt) = match startup {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            tracing::error!("RD Agent Hub startup error: {e}");
+            eprintln!("RD Agent Hub could not start: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let mdns_shared = Arc::new(Mutex::new(mdns_opt));
+    let in_modal_dialog = Arc::new(AtomicBool::new(false));
+    let update_info_shared = Arc::new(RwLock::new(None));
+    let autostart_shared = Arc::new(AtomicBool::new(false));
+    let hide_gen = Arc::new(AtomicU64::new(0));
 
     let app_state = AppHubState {
         runtime: Arc::clone(&hub_runtime),
         started_at: Instant::now(),
+        mdns: Arc::clone(&mdns_shared),
+        in_modal_dialog: Arc::clone(&in_modal_dialog),
+        update_info: Arc::clone(&update_info_shared),
+        autostart_enabled: Arc::clone(&autostart_shared),
     };
+
     let monitor_rt = Arc::clone(&hub_runtime);
-    let monitor_tokio = Arc::new(tokio_rt);
-    let monitor_tokio_bg = Arc::clone(&monitor_tokio);
+    let monitor_tokio = Arc::clone(&tokio_rt);
+    let monitor_tokio_bg = Arc::clone(&tokio_rt);
+    let mdns_for_exit = Arc::clone(&mdns_shared);
+    let update_for_bg = Arc::clone(&update_info_shared);
+    let autostart_for_setup = Arc::clone(&autostart_shared);
+    let in_modal_for_setup = Arc::clone(&in_modal_dialog);
+    let hide_gen_for_setup = Arc::clone(&hide_gen);
+    let window_fallback_shared = Arc::new(AtomicBool::new(false));
+    let window_fallback_for_setup = Arc::clone(&window_fallback_shared);
+    let window_fallback_for_exit = Arc::clone(&window_fallback_shared);
+
+    let single_instance_life = Arc::new(Mutex::new(None::<PopoverLifecycle>));
+    let single_instance_life_cb = Arc::clone(&single_instance_life);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(move |app, _args, _cwd| {
+            if let Ok(guard) = single_instance_life_cb.lock()
+                && let Some(ref life) = *guard
+            {
+                show_popover(app, life, None);
+            } else if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::hub_snapshot,
+            commands::hub_storage_stats,
+            commands::clear_hub_cache,
             commands::start_qr_pair,
             commands::approve_sas_pair,
             commands::deny_sas_pair,
@@ -180,6 +513,13 @@ fn main() {
             commands::set_global_cap,
             commands::set_discovery_pairing,
             commands::set_queue_mode,
+            commands::set_hub_port,
+            commands::set_worktree_dir,
+            commands::set_log_level,
+            commands::set_language,
+            commands::set_autostart_enabled,
+            commands::check_for_updates,
+            commands::check_firewall_status,
             commands::set_harness_enabled,
             commands::set_harness_path,
             commands::refresh_engines,
@@ -192,6 +532,8 @@ fn main() {
             commands::open_accessibility_settings,
             commands::set_paused,
             commands::export_diagnostics,
+            commands::hide_popover,
+            commands::resize_popover,
             commands::quit_app,
         ])
         .setup(move |app| {
@@ -200,32 +542,78 @@ fn main() {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
-            let open_item = MenuItemBuilder::with_id("open", "Open Panel").build(app)?;
-            let pair_item = MenuItemBuilder::with_id("pair", "Pair New Device").build(app)?;
-            let pause_item = MenuItemBuilder::with_id("pause", "Pause / Resume Hub").build(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "Quit RD Agent Hub").build(app)?;
+            if let Ok(enabled) = app.autolaunch().is_enabled() {
+                autostart_for_setup.store(enabled, Ordering::Relaxed);
+            }
+
+            let is_zh = detect_is_zh(&monitor_rt.get_config().language);
+            let open_item = MenuItemBuilder::with_id(
+                "open",
+                if is_zh { "打开面板" } else { "Open Panel" },
+            )
+            .build(app)?;
+            let pair_item = MenuItemBuilder::with_id(
+                "pair",
+                if is_zh { "配对新设备" } else { "Pair New Device" },
+            )
+            .build(app)?;
+            let pause_item = MenuItemBuilder::with_id(
+                "pause",
+                if is_zh {
+                    "暂停 / 恢复服务"
+                } else {
+                    "Pause / Resume Hub"
+                },
+            )
+            .build(app)?;
+            let quit_item = MenuItemBuilder::with_id(
+                "quit",
+                if is_zh {
+                    "退出 RD Agent Hub"
+                } else {
+                    "Quit RD Agent Hub"
+                },
+            )
+            .build(app)?;
             let menu = MenuBuilder::new(app)
                 .items(&[&open_item, &pair_item, &pause_item, &quit_item])
                 .build()?;
 
             let initial_state = compute_tray_state(&monitor_rt);
+
+            // Detect tray support on Linux before wiring lifecycle
+            #[cfg(target_os = "linux")]
+            let has_tray = linux_has_status_notifier_watcher();
+            #[cfg(not(target_os = "linux"))]
+            let has_tray = true;
+
+            let life = PopoverLifecycle {
+                window_fallback_mode: !has_tray,
+                show_window_on_start,
+                in_modal_dialog: Arc::clone(&in_modal_for_setup),
+                hide_gen: Arc::clone(&hide_gen_for_setup),
+                tokio_rt: Arc::clone(&monitor_tokio_bg),
+            };
+            *single_instance_life.lock().unwrap() = Some(life.clone());
+
+            let life_menu = life.clone();
+            let life_tray = life.clone();
             let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
-                .icon(build_tray_image(initial_state))
+                .icon(build_tray_image_ex(initial_state, false))
                 .tooltip("RD Agent Hub")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event({
                     let rt_menu = Arc::clone(&monitor_rt);
                     move |app, event| match event.id().as_ref() {
-                        "open" => show_popover(app),
+                        "open" => show_popover(app, &life_menu, None),
                         "pair" => {
-                            show_popover(app);
+                            show_popover(app, &life_menu, None);
                             let _ = app.emit("hub-navigate-tab", "pair");
                         }
                         "pause" => {
                             let paused = rt_menu.get_config().paused;
                             let _ = rt_menu.set_paused(!paused);
-                            let _ = app.emit("hub-state-changed", ());
                         }
                         "quit" => {
                             app.exit(0);
@@ -233,7 +621,7 @@ fn main() {
                         _ => {}
                     }
                 })
-                .on_tray_icon_event(|tray, event| {
+                .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -247,7 +635,7 @@ fn main() {
                             .and_then(|w| w.scale_factor().ok())
                             .unwrap_or(2.0);
                         let anchor = tray_rect_to_physical_anchor(rect, scale);
-                        toggle_popover(tray.app_handle(), anchor);
+                        toggle_popover(tray.app_handle(), &life_tray, anchor);
                     }
                 });
 
@@ -256,11 +644,28 @@ fn main() {
                 tray_builder = tray_builder.icon_as_template(true);
             }
 
-            let _tray = tray_builder.build(app)?;
+            let tray_opt = if has_tray {
+                match tray_builder.build(app) {
+                    Ok(tray) => {
+                        apply_tray_icon(&tray, initial_state, false, is_zh);
+                        Some(tray)
+                    }
+                    Err(e) => {
+                        tracing::warn!("tray icon unavailable ({e}); falling back to visible window");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
-            // Auto-hide popover when focus leaves (unless RD_AGENT_HUB_SHOW_WINDOW=1).
-            // On first run (no paired devices or no allowed roots yet), open popover immediately
-            // so the user sees the menu-bar onboarding panel instead of a silent background launch.
+            let mut final_life = life;
+            if tray_opt.is_none() {
+                final_life.window_fallback_mode = true;
+                *single_instance_life.lock().unwrap() = Some(final_life.clone());
+            }
+            window_fallback_for_setup.store(final_life.window_fallback_mode, Ordering::SeqCst);
+
             let is_first_run = monitor_rt
                 .db
                 .list_devices()
@@ -270,93 +675,155 @@ fn main() {
                     .list_roots()
                     .map(|r| r.is_empty())
                     .unwrap_or(true);
+            let has_server_err = !monitor_rt.server_status().0;
+
             if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
-                if show_window_on_start || is_first_run {
+                apply_popover_vibrancy(&win, final_life.window_fallback_mode);
+                attach_popover_handlers(&win, app.handle(), &final_life);
+
+                if final_life.window_fallback_mode {
+                    let _ = win.set_decorations(true);
+                    let _ = win.set_skip_taskbar(false);
+                    let _ = win.set_always_on_top(false);
+                    let _ = win.center();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                } else if show_window_on_start || is_first_run || has_server_err {
                     let scale = win.scale_factor().unwrap_or(2.0);
-                    let anchor = _tray
-                        .rect()
-                        .ok()
-                        .flatten()
+                    let anchor = tray_opt
+                        .as_ref()
+                        .and_then(|t| t.rect().ok().flatten())
                         .and_then(|rect| tray_rect_to_physical_anchor(rect, scale));
                     position_and_show_popover(&win, anchor);
-                    if let Ok(start_tab) = env::var("RD_AGENT_HUB_START_TAB")
-                        && !start_tab.trim().is_empty()
-                    {
-                        let handle_nav = app.handle().clone();
-                        monitor_tokio_bg.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(650)).await;
-                            let _ = handle_nav.emit("hub-navigate-tab", start_tab.trim());
-                        });
-                    }
+                } else {
+                    // Not shown at launch: schedule idle WebView teardown so idle RAM stays minimal (P1-21).
+                    schedule_idle_destroy(app.handle(), &final_life);
                 }
-                let win_clone = win.clone();
-                win.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event
-                        && !show_window_on_start
-                    {
-                        let _ = win_clone.hide();
-                    }
-                });
+
+                if (final_life.window_fallback_mode || show_window_on_start || is_first_run)
+                    && let Ok(start_tab) = env::var("RD_AGENT_HUB_START_TAB")
+                    && !start_tab.trim().is_empty()
+                {
+                    let handle_nav = app.handle().clone();
+                    monitor_tokio_bg.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                        let _ = handle_nav.emit("hub-navigate-tab", start_tab.trim());
+                    });
+                }
             }
 
-            // Live background monitor: pushes tray icon state updates, emits `hub-state-changed`,
-            // and automatically pops open the panel when incoming SAS / TextHelper confirmation arrives!
+            // Event-driven background monitor: zero 900ms polling! Driven by `HubRuntime::subscribe_ui_updates()`,
+            // only emits `hub-state-changed` when the popover is actually visible, and runs 2s tray breathing
+            // ONLY when `TrayVisualState::Running` (P1-21, P3-05).
             let app_handle = app.handle().clone();
-            let rt_poll = Arc::clone(&monitor_rt);
+            let rt_events = Arc::clone(&monitor_rt);
+            let life_events = final_life.clone();
             monitor_tokio_bg.spawn(async move {
+                let mut ui_rx = rt_events.subscribe_ui_updates();
                 let mut prev_tray = initial_state;
-                let mut prev_sas_id: Option<String> = None;
-                let mut prev_th_ids: Vec<String> = Vec::new();
-                let mut prev_conn_count = 0usize;
+                let mut running_dim = false;
+                let mut prev_sas_id: Option<String> = rt_events.pending_pair_view().map(|v| v.pair_id);
+                let mut prev_th_ids: Vec<String> = rt_events
+                    .list_pending_text_bindings()
+                    .into_iter()
+                    .map(|b| b.binding_id)
+                    .collect();
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
 
                 loop {
-                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    let breathe_dur = if prev_tray == TrayVisualState::Running {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(3600)
+                    };
 
-                    let cur_tray = compute_tray_state(&rt_poll);
-                    let cur_sas_id = rt_poll.pending_pair_view().map(|v| v.pair_id);
-                    let cur_th_ids: Vec<String> = rt_poll
+                    let triggered_by_breathe = tokio::select! {
+                        res = ui_rx.recv() => {
+                            match res {
+                                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => false,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                        _ = tokio::time::sleep(breathe_dur) => true,
+                    };
+
+                    let cur_tray = compute_tray_state(&rt_events);
+                    let cur_is_zh = detect_is_zh(&rt_events.get_config().language);
+
+                    if cur_tray != prev_tray {
+                        running_dim = false;
+                        if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                            apply_tray_icon(&tray, cur_tray, running_dim, cur_is_zh);
+                        }
+                        prev_tray = cur_tray;
+                    } else if triggered_by_breathe && cur_tray == TrayVisualState::Running {
+                        running_dim = !running_dim;
+                        if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                            apply_tray_icon(&tray, cur_tray, running_dim, cur_is_zh);
+                        }
+                        continue;
+                    }
+
+                    let cur_sas_id = rt_events.pending_pair_view().map(|v| v.pair_id);
+                    let cur_th_ids: Vec<String> = rt_events
                         .list_pending_text_bindings()
                         .into_iter()
                         .map(|b| b.binding_id)
                         .collect();
-                    let cur_conn_count = rt_poll.active_connection_count();
 
-                    if cur_tray != prev_tray {
-                        if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
-                            let _ = tray.set_icon(Some(build_tray_image(cur_tray)));
-                            let tip = match cur_tray {
-                                TrayVisualState::Idle => "RD Agent Hub",
-                                TrayVisualState::Running => "RD Agent Hub · Session running",
-                                TrayVisualState::Attention => "RD Agent Hub · Needs confirmation",
-                                TrayVisualState::Paused => "RD Agent Hub · Paused",
-                            };
-                            let _ = tray.set_tooltip(Some(tip));
-                        }
-                        prev_tray = cur_tray;
-                    }
-
-                    // Auto-open popover when a brand-new SAS or TextHelper request arrives (03-hub.md §16.3)
                     let new_sas = cur_sas_id.is_some() && cur_sas_id != prev_sas_id;
                     let new_th = cur_th_ids.iter().any(|id| !prev_th_ids.contains(id));
                     if new_sas || new_th {
-                        show_popover(&app_handle);
-                    }
-
-                    if new_sas
-                        || new_th
-                        || cur_sas_id != prev_sas_id
-                        || cur_th_ids != prev_th_ids
-                        || cur_conn_count != prev_conn_count
-                    {
-                        let _ = app_handle.emit("hub-state-changed", ());
-                    } else {
-                        // Light periodic UI heartbeat for countdown bars & session status
-                        let _ = app_handle.emit("hub-state-changed", ());
+                        show_popover(&app_handle, &life_events, None);
                     }
 
                     prev_sas_id = cur_sas_id;
                     prev_th_ids = cur_th_ids;
-                    prev_conn_count = cur_conn_count;
+
+                    // Only emit `hub-state-changed` when popover exists and is visible, throttled >=250ms.
+                    let visible = app_handle
+                        .get_webview_window(POPOVER_LABEL)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if visible && (new_sas || new_th || last_emit.elapsed() >= Duration::from_millis(250)) {
+                        last_emit = Instant::now();
+                        let _ = app_handle.emit("hub-state-changed", ());
+                    }
+                }
+            });
+
+            // Passive 24h update check task (notify-only, never auto-installs; P1-22).
+            let rt_upd = Arc::clone(&monitor_rt);
+            let app_upd = app.handle().clone();
+            monitor_tokio_bg.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                loop {
+                    let active_cnt = rt_upd
+                        .list_sessions_summary()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                s.status,
+                                hub_proto::SessionStatus::Running
+                                    | hub_proto::SessionStatus::AwaitingApproval
+                                    | hub_proto::SessionStatus::AwaitingInput
+                            )
+                        })
+                        .count();
+                    let info = updater::check_for_updates(active_cnt).await;
+                    let available = info.update_available;
+                    *update_for_bg.write().unwrap() = Some(info);
+                    if available {
+                        let visible = app_upd
+                            .get_webview_window(POPOVER_LABEL)
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        if visible {
+                            let _ = app_upd.emit("hub-state-changed", ());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS)).await;
                 }
             });
 
@@ -365,15 +832,32 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error building RD Agent Hub app");
 
-    app.run(move |_handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            if let Some(adv) = mdns_handle.take() {
+    let mut log_guard_for_exit = _log_guard;
+    app.run(move |_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            // Keep the menu-bar tray daemon alive when idle WebView teardown destroys the
+            // popover window (`code == None`). Allow exit on explicit `app.exit(...)` (tray Quit)
+            // or when running in Linux window-fallback mode without a system tray.
+            if code.is_none() && !window_fallback_for_exit.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::Exit => {
+            tracing::info!("RD Agent Hub shutting down");
+            if let Ok(mut guard) = mdns_for_exit.lock()
+                && let Some(adv) = guard.take()
+            {
                 adv.stop();
+            }
+            if let Some(ipc) = ipc_handle.take() {
+                monitor_tokio.block_on(ipc.shutdown());
             }
             if let Some(srv) = server_handle.take() {
                 monitor_tokio.block_on(srv.shutdown());
             }
             monitor_tokio.block_on(hub_runtime.close_all_sessions());
+            drop(log_guard_for_exit.take());
         }
+        _ => {}
     });
 }

@@ -1,4 +1,12 @@
-import type { ExportDiagDto, HubSnapshotDto, QrPairDto } from './types';
+import type {
+  ClearCacheDto,
+  ExportDiagDto,
+  FirewallStatusDto,
+  HubSnapshotDto,
+  QrPairDto,
+  StorageStatsDto,
+  UpdateInfoDto,
+} from './types';
 
 interface TauriGlobal {
   core: {
@@ -39,6 +47,8 @@ export async function listenEvent<T>(
 
 export const ipc = {
   hubSnapshot: () => call<HubSnapshotDto>('hub_snapshot'),
+  hubStorageStats: () => call<StorageStatsDto>('hub_storage_stats'),
+  clearHubCache: () => call<ClearCacheDto>('clear_hub_cache'),
   startQrPair: () => call<QrPairDto>('start_qr_pair'),
   approveSasPair: (pairId: string) => call<void>('approve_sas_pair', { pairId }),
   denySasPair: (pairId: string) => call<void>('deny_sas_pair', { pairId }),
@@ -49,6 +59,13 @@ export const ipc = {
   setGlobalCap: (cap: string) => call<void>('set_global_cap', { cap }),
   setDiscoveryPairing: (enabled: boolean) => call<void>('set_discovery_pairing', { enabled }),
   setQueueMode: (mode: string) => call<void>('set_queue_mode', { mode }),
+  setHubPort: (port: number) => call<void>('set_hub_port', { port }),
+  setWorktreeDir: (dir: string) => call<void>('set_worktree_dir', { dir }),
+  setLogLevel: (level: string) => call<void>('set_log_level', { level }),
+  setLanguage: (language: string) => call<void>('set_language', { language }),
+  setAutostartEnabled: (enabled: boolean) => call<boolean>('set_autostart_enabled', { enabled }),
+  checkForUpdates: () => call<UpdateInfoDto>('check_for_updates'),
+  checkFirewallStatus: () => call<FirewallStatusDto>('check_firewall_status'),
   setEngineEnabled: (id: string, enabled: boolean) =>
     call<void>('set_harness_enabled', { id, enabled }),
   setEnginePath: (id: string, path: string) => call<void>('set_harness_path', { id, path }),
@@ -63,5 +80,7 @@ export const ipc = {
   openAccessibilitySettings: () => call<void>('open_accessibility_settings'),
   setPaused: (paused: boolean) => call<void>('set_paused', { paused }),
   exportDiagnostics: () => call<ExportDiagDto>('export_diagnostics'),
+  hidePopover: () => call<void>('hide_popover'),
+  resizePopover: (height: number) => call<void>('resize_popover', { height }),
   quitApp: () => call<void>('quit_app'),
 };

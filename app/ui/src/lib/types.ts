@@ -59,6 +59,7 @@ export interface ActiveSessionDto {
   pendingApprovals: number;
   pendingQuestions: number;
   updatedAt: number;
+  lastDeviceName?: string | null;
 }
 
 export interface PairedDeviceDto {
@@ -131,6 +132,30 @@ export interface StorageStatsDto {
   worktrees: { path: string; bytes: number }[];
 }
 
+export interface UpdateInfoDto {
+  currentVersion: string;
+  latestVersion?: string | null;
+  updateAvailable: boolean;
+  downloadUrl?: string | null;
+  notes?: string | null;
+  checkedAt: number;
+  activeSessionsWarning: boolean;
+  error?: string | null;
+}
+
+export interface ClearCacheDto {
+  removedBlobs: number;
+  removedCheckpoints: number;
+  storage: StorageStatsDto;
+}
+
+export interface FirewallStatusDto {
+  listening: boolean;
+  port: number;
+  firewallState: string;
+  detail: string;
+}
+
 export interface HubSnapshotDto {
   version: string;
   protocol: number;
@@ -139,6 +164,9 @@ export interface HubSnapshotDto {
   serverName: string;
   caFingerprint: string;
   port: number;
+  configuredPort: number;
+  listening: boolean;
+  serverError?: string | null;
   paused: boolean;
   uptimeSecs: number;
   devEchoEnabled: boolean;
@@ -148,7 +176,12 @@ export interface HubSnapshotDto {
   globalCap: NormMode;
   discoveryPairing: boolean;
   queueMode: QueueMode;
+  worktreeDir: string;
+  logLevel: string;
+  language: string;
+  autostartEnabled: boolean;
   roots: string[];
+  suggestedRoots: string[];
   engines: EngineRowDto[];
   activeSessionsCount: number;
   recentSessions: ActiveSessionDto[];
@@ -156,7 +189,7 @@ export interface HubSnapshotDto {
   texthelper: TextHelperUiStateDto;
   pendingSas?: PendingSasDto | null;
   pendingTextBindings: PendingTextBindingDto[];
-  storage: StorageStatsDto;
+  updateInfo?: UpdateInfoDto | null;
 }
 
 export interface QrPairDto {

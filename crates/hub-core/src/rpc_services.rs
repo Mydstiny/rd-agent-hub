@@ -1,13 +1,17 @@
-use crate::checkpoints::{list_visible_checkpoints, restore_checkpoint_code};
+use crate::checkpoints::{
+    create_checkpoint_in, list_visible_checkpoints, prune_session_checkpoints,
+    restore_checkpoint_code_in,
+};
 use crate::error::{HubError, HubResult};
 use crate::fs_service::{fs_list, fs_read, fs_search};
 use crate::git::{
-    build_temp_snapshot_tree, changed_rel_paths, collect_git_state, compute_diff_between_refs,
-    compute_session_change, draft_commit_message, ensure_git_repo, git_commit, git_pr, git_push,
-    has_head_commit, resolve_branch_merge_base,
+    build_git_draft_prompt_in, build_temp_snapshot_tree_in, changed_rel_paths, collect_git_state,
+    compute_diff_between_refs, compute_session_change, draft_commit_message_in, ensure_git_repo,
+    git_commit, git_pr, git_push, has_head_commit, is_git_repo, resolve_branch_merge_base,
+    sanitize_oneshot_commit_message,
 };
 use crate::paths::resolve_within_roots;
-use crate::runtime::HubRuntime;
+use crate::runtime::{HubRuntime, RequestContext};
 use crate::storage::now_ms;
 use crate::worktree::{StoredWorktree, remove_session_worktree};
 use hub_adapters::{RewindOutcome, TurnRef};
@@ -17,16 +21,19 @@ use hub_proto::{
     FsReadParams, FsReadResult, FsSearchParams, FsSearchResult, GitCommitParams, GitCommitResult,
     GitDiffParams, GitDiffResult, GitDraftResult, GitPrParams, GitPrResult, GitStateResult,
     GitUpdatedEvent, NoticeCode, NoticeLevel, RewindCap, SessionControl, SessionPending,
-    SessionStatus, SidParams, WorktreeRemoveParams,
+    SessionStatus, SessionTakeParams, SidParams, WorktreeRemoveParams,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use ulid::Ulid;
 
 const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 impl HubRuntime {
-    /// Resolves `(effective_cwd, project_dir, stored_worktree)` for a session.
+    /// Resolves `(effective_cwd, project_dir, stored_worktree)` for a session, enforcing that
+    /// `project_dir` still resides within current `allowed_roots` and any managed worktree
+    /// resides within the configured Hub `worktree_dir`.
     pub(crate) fn resolve_session_paths(
         &self,
         sid: &str,
@@ -39,10 +46,28 @@ impl HubRuntime {
             .db
             .get_project(&row.project_id)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "project not found"))?;
-        let project_dir = PathBuf::from(&project.path);
+        let allowed_roots: Vec<PathBuf> = self
+            .db
+            .list_roots()?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let project_dir =
+            resolve_within_roots(&allowed_roots, std::path::Path::new(&project.path), ".")?;
+
         let stored_wt = self.db.get_session_worktree_info(sid)?;
         let effective = match &stored_wt {
-            Some(wt) => PathBuf::from(&wt.path),
+            Some(wt) => {
+                let wt_root = crate::paths::expand_tilde(&self.config.read().unwrap().worktree_dir);
+                match resolve_within_roots(&[wt_root], std::path::Path::new(&wt.path), ".") {
+                    Ok(canon_wt) => canon_wt,
+                    Err(HubError::Protocol {
+                        code: ErrorCode::NotFound,
+                        ..
+                    }) => PathBuf::from(&wt.path),
+                    Err(err) => return Err(err),
+                }
+            }
             None => project_dir.clone(),
         };
         Ok((effective, project_dir, stored_wt))
@@ -52,6 +77,16 @@ impl HubRuntime {
     fn resolve_fs_base(&self, project_id: &str, sid: Option<&str>) -> HubResult<PathBuf> {
         if let Some(s) = sid {
             let (effective, _, _) = self.resolve_session_paths(s)?;
+            let row = self
+                .db
+                .get_session(s)?
+                .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+            if row.project_id != project_id {
+                return Err(HubError::protocol(
+                    ErrorCode::BadRequest,
+                    "session does not belong to specified project",
+                ));
+            }
             return Ok(effective);
         }
         let project = self
@@ -81,6 +116,7 @@ impl HubRuntime {
         let env = self.login_env.read().unwrap().clone();
         ensure_git_repo(&cwd, &env).await?;
 
+        let temp_dir = self.paths.temp_dir();
         let (base_ref, target_ref) = match params.scope {
             DiffScope::Uncommitted => {
                 let base = if has_head_commit(&cwd, &env).await {
@@ -88,7 +124,7 @@ impl HubRuntime {
                 } else {
                     EMPTY_TREE_OID.to_string()
                 };
-                let target = build_temp_snapshot_tree(&cwd, &env).await?;
+                let target = build_temp_snapshot_tree_in(&cwd, &env, &temp_dir).await?;
                 (base, target)
             }
             DiffScope::Turn => {
@@ -110,7 +146,7 @@ impl HubRuntime {
                 })?;
                 let target = match end_cp {
                     Some(c) => c.commit_sha,
-                    None => build_temp_snapshot_tree(&cwd, &env).await?,
+                    None => build_temp_snapshot_tree_in(&cwd, &env, &temp_dir).await?,
                 };
                 (start_sha, target)
             }
@@ -118,7 +154,7 @@ impl HubRuntime {
                 let base =
                     resolve_branch_merge_base(&cwd, &env, wt.as_ref().map(|w| w.base.as_str()))
                         .await?;
-                let target = build_temp_snapshot_tree(&cwd, &env).await?;
+                let target = build_temp_snapshot_tree_in(&cwd, &env, &temp_dir).await?;
                 (base, target)
             }
         };
@@ -136,10 +172,34 @@ impl HubRuntime {
     }
 
     pub(crate) async fn handle_git_draft(&self, params: SidParams) -> HubResult<GitDraftResult> {
+        let row = self
+            .db
+            .get_session(&params.sid)?
+            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        self.ensure_harness_writable(row.harness)?;
         let (cwd, _, _) = self.resolve_session_paths(&params.sid)?;
         let env = self.login_env.read().unwrap().clone();
-        // Pure local heuristic drafter — NEVER calls a real LLM or consumes quota!
-        draft_commit_message(&cwd, &env).await
+        let temp_dir = self.paths.temp_dir();
+
+        // Try read-only adapter oneshot() first (03-hub.md §9.3); fall back to local template on failure.
+        if let Some(prompt) = build_git_draft_prompt_in(&cwd, &env, &temp_dir).await?
+            && let Ok(adapter) = self.get_adapter(row.harness)
+            && let Ok(raw) = adapter
+                .oneshot(hub_adapters::OneShotReq {
+                    cwd: cwd.clone(),
+                    prompt,
+                    timeout_secs: 60,
+                })
+                .await
+            && let Some(message) = sanitize_oneshot_commit_message(&raw)
+        {
+            return Ok(GitDraftResult {
+                message,
+                fallback: None,
+            });
+        }
+
+        draft_commit_message_in(&cwd, &env, &temp_dir).await
     }
 
     pub(crate) async fn handle_git_commit(
@@ -150,6 +210,12 @@ impl HubRuntime {
             .db
             .get_session(&params.sid)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        if row.summary.control == SessionControl::External {
+            return Err(HubError::protocol(
+                ErrorCode::SessionNotManaged,
+                "cannot commit in an external session",
+            ));
+        }
         self.ensure_harness_writable(row.harness)?;
         let (cwd, _, wt) = self.resolve_session_paths(&params.sid)?;
         let env = self.login_env.read().unwrap().clone();
@@ -261,6 +327,14 @@ impl HubRuntime {
         &self,
         params: SidParams,
     ) -> HubResult<CheckpointListResult> {
+        let (cwd, _, _) = self.resolve_session_paths(&params.sid)?;
+        let env = self.login_env.read().unwrap().clone();
+        if !is_git_repo(&cwd, &env).await {
+            return Err(HubError::protocol(
+                ErrorCode::CheckpointUnavailable,
+                "project is not a git repository",
+            ));
+        }
         let row = self
             .db
             .get_session(&params.sid)?
@@ -275,13 +349,20 @@ impl HubRuntime {
     }
 
     pub(crate) async fn handle_checkpoint_restore(
-        &self,
+        self: &Arc<Self>,
+        ctx: &RequestContext,
         params: CheckpointRestoreParams,
     ) -> HubResult<CheckpointRestoreResult> {
         let row = self
             .db
             .get_session(&params.sid)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        if row.summary.control == SessionControl::External {
+            return Err(HubError::protocol(
+                ErrorCode::SessionNotManaged,
+                "cannot restore checkpoint on an external session",
+            ));
+        }
         self.ensure_harness_writable(row.harness)?;
 
         if let Some(managed) = self.sessions.get(&params.sid).await {
@@ -308,24 +389,40 @@ impl HubRuntime {
 
         let (cwd, _, wt) = self.resolve_session_paths(&params.sid)?;
         let env = self.login_env.read().unwrap().clone();
+        let temp_dir = self.paths.temp_dir();
 
         // Always create a safety checkpoint first; restore code if requested.
         let safety_cp = if params.code {
-            let safety =
-                restore_checkpoint_code(&self.db, &cwd, &env, &params.sid, &target_cp).await?;
+            let safety = restore_checkpoint_code_in(
+                &self.db,
+                &cwd,
+                &env,
+                &temp_dir,
+                &params.sid,
+                &target_cp,
+            )
+            .await?;
             if let Ok(git) = collect_git_state(&cwd, &env, wt.as_ref()).await {
                 self.broadcast_git_and_change_update(&params.sid, &git)
                     .await;
             }
             safety
         } else {
-            crate::checkpoints::create_checkpoint(
+            let latest_turn = self
+                .db
+                .list_turns(&params.sid)?
+                .last()
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| target_cp.turn.clone());
+            let safety = create_checkpoint_in(
                 &self.db,
                 &cwd,
                 &env,
+                &temp_dir,
                 &params.sid,
-                &target_cp.turn,
+                &latest_turn,
                 "safety",
+                false,
             )
             .await?
             .ok_or_else(|| {
@@ -333,55 +430,80 @@ impl HubRuntime {
                     ErrorCode::CheckpointUnavailable,
                     "project is not a git repository",
                 )
-            })?
+            })?;
+            let _ =
+                prune_session_checkpoints(&self.db, &cwd, &env, &params.sid, Some(&target_cp.id))
+                    .await;
+            safety
         };
 
         let mut conv_result = json!(false);
         let mut forked_sid: Option<String> = None;
 
-        if params.conversation
-            && let Some(managed) = self.sessions.get(&params.sid).await
-        {
-            let outcome = {
-                let mut live = managed.live.lock().await;
-                live.rewind_conversation(&TurnRef {
-                    turn_id: target_cp.turn.clone(),
-                })
-                .await
-            };
-            match outcome {
-                Ok(RewindOutcome::InPlace) => {
-                    self.db
-                        .delete_turns_and_items_from(&params.sid, &target_cp.turn)?;
-                    let _ = self.emit_notice_item(
-                        &params.sid,
-                        "",
-                        NoticeLevel::Info,
-                        NoticeCode::Rewound,
-                        Some(json!({ "checkpointId": params.id })),
-                    );
-                    let _ = self.publish_event(EventKind::SyncReset, Some(&params.sid), json!({}));
-                    conv_result = json!(true);
-                }
-                Ok(RewindOutcome::Forked { new_native_id }) => {
-                    let new_sid = Ulid::new().to_string();
-                    let now = now_ms();
-                    let mut summary = row.summary.clone();
-                    summary.sid = new_sid.clone();
-                    summary.control = SessionControl::Resumable;
-                    summary.status = SessionStatus::Idle;
-                    summary.status_since = now;
-                    summary.created_at = now;
-                    summary.updated_at = now;
-                    summary.pending = SessionPending::default();
-                    summary.queued = 0;
-                    self.db.upsert_session(&new_native_id, &summary, false)?;
-                    self.publish_session_upserted(&summary)?;
-                    conv_result = json!("forked");
-                    forked_sid = Some(new_sid);
-                }
-                Ok(RewindOutcome::Unsupported) | Err(_) => {
-                    conv_result = json!(false);
+        if params.conversation {
+            if self.sessions.get(&params.sid).await.is_none()
+                && row.summary.control == SessionControl::Resumable
+            {
+                let _ = self
+                    .handle_session_take(
+                        ctx,
+                        SessionTakeParams {
+                            sid: params.sid.clone(),
+                            fork: Some(false),
+                            config: None,
+                        },
+                    )
+                    .await?;
+            }
+
+            if let Some(managed) = self.sessions.get(&params.sid).await {
+                let outcome = {
+                    let mut live_guard = managed.live.lock().await;
+                    if let Some(live) = live_guard.as_mut() {
+                        live.rewind_conversation(&TurnRef {
+                            turn_id: target_cp.turn.clone(),
+                        })
+                        .await
+                    } else {
+                        Ok(RewindOutcome::Unsupported)
+                    }
+                };
+                match outcome {
+                    Ok(RewindOutcome::InPlace) => {
+                        self.db
+                            .delete_turns_and_items_from(&params.sid, &target_cp.turn)?;
+                        let _ = self.emit_notice_item(
+                            &params.sid,
+                            "",
+                            NoticeLevel::Info,
+                            NoticeCode::Rewound,
+                            Some(json!({ "checkpointId": params.id })),
+                        );
+                        let _ =
+                            self.publish_event(EventKind::SyncReset, Some(&params.sid), json!({}));
+                        conv_result = json!(true);
+                    }
+                    Ok(RewindOutcome::Forked { new_native_id }) => {
+                        let new_sid = Ulid::new().to_string();
+                        let now = now_ms();
+                        let mut summary = row.summary.clone();
+                        summary.sid = new_sid.clone();
+                        summary.control = SessionControl::Resumable;
+                        summary.status = SessionStatus::Idle;
+                        summary.status_since = now;
+                        summary.created_at = now;
+                        summary.updated_at = now;
+                        summary.pending = SessionPending::default();
+                        summary.queued = 0;
+                        self.db.upsert_session(&new_native_id, &summary, false)?;
+                        self.db.set_session_worktree_info(&new_sid, wt.as_ref())?;
+                        self.publish_session_upserted(&summary)?;
+                        conv_result = json!("forked");
+                        forked_sid = Some(new_sid);
+                    }
+                    Ok(RewindOutcome::Unsupported) | Err(_) => {
+                        conv_result = json!(false);
+                    }
                 }
             }
         }

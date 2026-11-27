@@ -194,7 +194,8 @@ fn h1_2_pki_ca_server_device_certs_and_csr_validation() {
     assert!((3649..=3651).contains(&ca_days));
 
     // Inspect Server cert fields & SANs
-    let (_, srv_cert) = X509Certificate::from_der(pki.server_der()).unwrap();
+    let srv_der = pki.server_der();
+    let (_, srv_cert) = X509Certificate::from_der(&srv_der).unwrap();
     assert!(!srv_cert.is_ca());
     let srv_days = (srv_cert.validity().not_after.timestamp()
         - srv_cert.validity().not_before.timestamp())
@@ -667,13 +668,29 @@ async fn h1_5_event_log_receipts_and_outbound_backpressure() {
     assert!(db.events_since(1).unwrap().is_none());
     assert_eq!(db.events_since(3).unwrap().unwrap().len(), 0);
 
-    // Receipt restart recovery: running -> unknown
+    // Receipt restart recovery: opening DB alone (or read-only) must NOT corrupt running receipts;
+    // only explicit recover_inflight_receipts() transitions running -> unknown.
     assert!(
         db.insert_running_receipt("dev1", "op1", "session.create", "hash1", now_ms())
             .unwrap()
     );
+    let db_ro = Database::open_read_only(&paths.db_file()).unwrap();
+    assert_eq!(
+        db_ro.get_receipt("dev1", "op1").unwrap().unwrap().state,
+        OpState::Running
+    );
+    drop(db_ro);
     drop(db);
     let db_reopened = Database::open(&paths.db_file()).unwrap();
+    assert_eq!(
+        db_reopened
+            .get_receipt("dev1", "op1")
+            .unwrap()
+            .unwrap()
+            .state,
+        OpState::Running
+    );
+    assert_eq!(db_reopened.recover_inflight_receipts().unwrap(), 1);
     let rec = db_reopened.get_receipt("dev1", "op1").unwrap().unwrap();
     assert_eq!(rec.state, OpState::Unknown);
 

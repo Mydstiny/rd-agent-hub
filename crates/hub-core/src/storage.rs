@@ -1,10 +1,11 @@
 use crate::error::{HubError, HubResult};
-use crate::paths::enforce_file_mode_0600;
+use crate::paths::enforce_sqlite_sidecar_modes;
 use hub_proto::{
     BlobRef, DeviceKind, DeviceRole, ErrorBody, EventKind, HarnessId, Item, NormMode, OpState,
-    Project, Quota, SendInput, SessionControl, SessionStatus, SessionSummary, Turn, TurnStatus,
+    Project, Quota, SendInput, SessionControl, SessionPending, SessionStatus, SessionSummary, Turn,
+    TurnStatus,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -124,6 +125,9 @@ pub struct Database {
 }
 
 impl Database {
+    /// Opens the SQLite database read-write and migrates schema if needed.
+    /// Does NOT touch in-flight `running` receipts; only the primary daemon holding
+    /// the exclusive `InstanceLock` should call `recover_inflight_receipts()`.
     pub fn open(path: &Path) -> HubResult<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -144,17 +148,112 @@ impl Database {
             migrate_v1(&conn)?;
         }
 
-        // Convert any orphaned in-flight receipts from a prior crash/restart to `unknown` (02-protocol.md section 5.3).
-        conn.execute(
-            "UPDATE receipts SET state = 'unknown' WHERE state = 'running'",
-            [],
-        )?;
-
-        enforce_file_mode_0600(path)?;
+        enforce_sqlite_sidecar_modes(path)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Opens an existing SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
+    /// Safe for inspection tools when the daemon is stopped (never modifies schema or receipts).
+    pub fn open_read_only(path: &Path) -> HubResult<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
+
+        let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if user_version > CURRENT_SCHEMA_VERSION {
+            return Err(HubError::UnsupportedSchemaVersion {
+                found: user_version,
+                max_supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Converts orphaned in-flight receipts from a prior crash/restart to `unknown` (02-protocol.md section 5.3).
+    /// MUST ONLY be called by the single-instance primary daemon holding `InstanceLock`!
+    pub fn recover_inflight_receipts(&self) -> HubResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE receipts SET state = 'unknown' WHERE state = 'running'",
+            [],
+        )?;
+        Ok(updated)
+    }
+
+    /// Resets zombie `managed`/`running`/`awaiting_*` sessions left behind by a prior daemon crash
+    /// to `resumable`/`idle` on startup (P1-05). MUST ONLY be called while holding `InstanceLock`.
+    pub fn reset_zombie_sessions(&self) -> HubResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT sid, summary_json FROM sessions
+                 WHERE archived = 0
+                   AND (control = 'managed'
+                        OR (control != 'external' AND status IN ('running', 'awaiting_approval', 'awaiting_input')))",
+            )?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+
+        let now = now_ms();
+        let mut count = 0usize;
+        for (sid, summary_json) in rows {
+            if let Ok(mut summary) = serde_json::from_str::<SessionSummary>(&summary_json) {
+                if summary.control == SessionControl::Managed {
+                    summary.control = SessionControl::Resumable;
+                }
+                if matches!(
+                    summary.status,
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingInput
+                ) {
+                    summary.status = SessionStatus::Idle;
+                    summary.status_since = now;
+                }
+                summary.live = None;
+                summary.pending = SessionPending::default();
+                summary.updated_at = now;
+                let next_json = serde_json::to_string(&summary)?;
+                tx.execute(
+                    "UPDATE sessions
+                     SET control = ?1, status = ?2, updated_at = ?3, summary_json = ?4
+                     WHERE sid = ?5",
+                    params![
+                        encode_session_control(summary.control),
+                        encode_session_status(summary.status),
+                        now,
+                        next_json,
+                        sid,
+                    ],
+                )?;
+                count += 1;
+            }
+        }
+        // Also mark any orphaned running turns as failed
+        tx.execute(
+            "UPDATE turns SET status = 'failed', ended_at = COALESCE(ended_at, ?1) WHERE status = 'running'",
+            [now],
+        )?;
+        tx.commit()?;
+        Ok(count)
     }
 
     pub fn schema_version(&self) -> HubResult<u32> {
@@ -203,6 +302,47 @@ impl Database {
     }
 
     // --- devices ---
+
+    /// Atomically checks active device count < `max_devices` and inserts `dev` inside an IMMEDIATE transaction (P1-11).
+    pub fn insert_device_if_under_limit(
+        &self,
+        dev: &DeviceRecord,
+        max_devices: usize,
+    ) -> HubResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM devices WHERE revoked = 0", [], |r| {
+                r.get(0)
+            })?;
+        if (count as usize) >= max_devices {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO devices (
+                id, name, kind, fingerprint, expires_at,
+                next_fingerprint, next_expires_at, role, cap,
+                created_at, last_seen_at, revoked
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                dev.id,
+                dev.name,
+                encode_device_kind(dev.kind),
+                dev.fingerprint,
+                dev.expires_at,
+                dev.next_fingerprint,
+                dev.next_expires_at,
+                encode_device_role(dev.role),
+                dev.cap.map(encode_norm_mode),
+                dev.created_at,
+                dev.last_seen_at,
+                if dev.revoked { 1i64 } else { 0i64 },
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
 
     pub fn insert_device(&self, dev: &DeviceRecord) -> HubResult<()> {
         let conn = self.conn.lock().unwrap();
@@ -307,7 +447,11 @@ impl Database {
     }
 
     /// Promotes `next_fingerprint` to `fingerprint` once the renewed certificate completes `hub.hello`.
-    pub fn promote_device_next_cert(&self, device_id: &str) -> HubResult<bool> {
+    pub fn promote_device_next_cert(
+        &self,
+        device_id: &str,
+        next_fingerprint: &str,
+    ) -> HubResult<bool> {
         let conn = self.conn.lock().unwrap();
         let updated = conn.execute(
             "UPDATE devices
@@ -315,8 +459,11 @@ impl Database {
                  expires_at = next_expires_at,
                  next_fingerprint = NULL,
                  next_expires_at = NULL
-             WHERE id = ?1 AND next_fingerprint IS NOT NULL AND next_expires_at IS NOT NULL",
-            [device_id],
+             WHERE id = ?1
+               AND next_fingerprint = ?2
+               AND next_expires_at IS NOT NULL
+               AND revoked = 0",
+            params![device_id, next_fingerprint],
         )?;
         Ok(updated > 0)
     }
@@ -618,10 +765,55 @@ impl Database {
             .optional()?;
         match row {
             Some((sid, harness_str, native_id, project_id, summary_json, archived)) => {
+                let Some(harness) = decode_harness_id(&harness_str) else {
+                    return Ok(None);
+                };
                 let summary: SessionSummary = serde_json::from_str(&summary_json)?;
                 Ok(Some(SessionRow {
                     sid,
-                    harness: decode_harness_id(&harness_str),
+                    harness,
+                    native_id,
+                    project_id,
+                    summary,
+                    archived,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_session_by_native(
+        &self,
+        harness: HarnessId,
+        native_id: &str,
+    ) -> HubResult<Option<SessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT sid, harness, native_id, project_id, summary_json, archived
+                 FROM sessions WHERE harness = ?1 AND native_id = ?2",
+                params![encode_harness_id(harness), native_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((sid, harness_str, native_id, project_id, summary_json, archived)) => {
+                let Some(h) = decode_harness_id(&harness_str) else {
+                    return Ok(None);
+                };
+                let summary: SessionSummary = serde_json::from_str(&summary_json)?;
+                Ok(Some(SessionRow {
+                    sid,
+                    harness: h,
                     native_id,
                     project_id,
                     summary,
@@ -651,10 +843,13 @@ impl Database {
         let mut out = Vec::new();
         for row in raw_rows {
             let (sid, harness_str, native_id, project_id, summary_json, archived) = row?;
+            let Some(harness) = decode_harness_id(&harness_str) else {
+                continue;
+            };
             let summary: SessionSummary = serde_json::from_str(&summary_json)?;
             out.push(SessionRow {
                 sid,
-                harness: decode_harness_id(&harness_str),
+                harness,
                 native_id,
                 project_id,
                 summary,
@@ -736,6 +931,45 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    /// Merges a JSON patch object into an existing stored item and persists it (P1-02).
+    pub fn patch_item(&self, sid: &str, item_id: &str, patch: &Value) -> HubResult<bool> {
+        let Some(patch_obj) = patch.as_object() else {
+            return Ok(false);
+        };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT body_json FROM items WHERE id = ?1 AND sid = ?2",
+                params![item_id, sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw_str) = raw else {
+            return Ok(false);
+        };
+        let mut val: Value = serde_json::from_str(&raw_str)?;
+        if let Some(obj) = val.as_object_mut() {
+            for (k, v) in patch_obj {
+                // Never allow patch to corrupt immutable identity/ordering fields
+                if matches!(k.as_str(), "id" | "turn" | "seq" | "kind") {
+                    continue;
+                }
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        // Validate round-trip to Item before saving
+        let updated: Item = serde_json::from_value(val)?;
+        let body_json = serde_json::to_string(&updated)?;
+        let status = encode_item_status(updated.status);
+        tx.execute(
+            "UPDATE items SET status = ?1, body_json = ?2 WHERE id = ?3 AND sid = ?4",
+            params![status, body_json, item_id, sid],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_item(&self, item_id: &str) -> HubResult<Option<Item>> {
@@ -1235,6 +1469,7 @@ impl Database {
                mime = excluded.mime,
                size = excluded.size,
                name = COALESCE(excluded.name, blobs.name),
+               created_at = excluded.created_at,
                upload_state = excluded.upload_state",
             params![
                 blob.id,
@@ -1466,6 +1701,33 @@ impl Database {
         Ok(out)
     }
 
+    /// Allocates a strictly monotonic checkpoint sequence number per session (P1-08).
+    pub fn next_checkpoint_seq(&self, sid: &str) -> HubResult<u64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let key = format!("cp_seq:{sid}");
+        let cur: u64 = tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let existing_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM checkpoints WHERE sid = ?1",
+            [sid],
+            |r| r.get(0),
+        )?;
+        let next = cur.max(existing_count as u64) + 1;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, next.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
     pub fn count_checkpoints_all(&self, sid: &str) -> HubResult<usize> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
@@ -1494,13 +1756,47 @@ impl Database {
         Ok((start, end))
     }
 
-    pub fn prune_checkpoints(&self, sid: &str, max_keep: usize) -> HubResult<Vec<CheckpointRow>> {
-        let all = self.list_checkpoints(sid, true)?;
-        if all.len() <= max_keep {
+    /// Prunes checkpoints counting ONLY user-visible checkpoints (`kind != 'turn_end'`) toward
+    /// `max_keep` (50), while protecting `protected_id` from eviction (P1-08).
+    /// Also removes internal `turn_end` checkpoints older than the oldest surviving visible checkpoint.
+    pub fn prune_checkpoints(
+        &self,
+        sid: &str,
+        max_keep: usize,
+        protected_id: Option<&str>,
+    ) -> HubResult<Vec<CheckpointRow>> {
+        let visible = self.list_checkpoints(sid, false)?;
+        if visible.len() <= max_keep {
             return Ok(Vec::new());
         }
-        let excess = all.len() - max_keep;
-        let to_delete: Vec<CheckpointRow> = all.into_iter().take(excess).collect();
+        let excess = visible.len() - max_keep;
+        let mut to_delete = Vec::new();
+        for cp in &visible {
+            if to_delete.len() >= excess {
+                break;
+            }
+            if protected_id == Some(cp.id.as_str()) {
+                continue;
+            }
+            to_delete.push(cp.clone());
+        }
+        let deleted_ids: std::collections::HashSet<&str> =
+            to_delete.iter().map(|c| c.id.as_str()).collect();
+        let oldest_kept_ts = visible
+            .iter()
+            .find(|c| !deleted_ids.contains(c.id.as_str()))
+            .map(|c| c.created_at);
+
+        // Also prune internal `turn_end` checkpoints older than oldest kept visible checkpoint
+        if let Some(cutoff_ts) = oldest_kept_ts {
+            let all = self.list_checkpoints(sid, true)?;
+            for cp in all {
+                if cp.kind == "turn_end" && cp.created_at < cutoff_ts {
+                    to_delete.push(cp);
+                }
+            }
+        }
+
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         for cp in &to_delete {
@@ -1508,6 +1804,39 @@ impl Database {
         }
         tx.commit()?;
         Ok(to_delete)
+    }
+
+    /// Deletes checkpoints older than `older_than_ms` across all sessions (30-day retention, P2-06).
+    pub fn delete_old_checkpoints(&self, older_than_ms: i64) -> HubResult<Vec<CheckpointRow>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let rows: Vec<CheckpointRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, sid, turn, commit_sha, created_at, files, kind
+                 FROM checkpoints WHERE created_at < ?1",
+            )?;
+            let mapped = stmt.query_map([older_than_ms], |r| {
+                Ok(CheckpointRow {
+                    id: r.get(0)?,
+                    sid: r.get(1)?,
+                    turn: r.get(2)?,
+                    commit_sha: r.get(3)?,
+                    created_at: r.get(4)?,
+                    files: r.get::<_, i64>(5)? as u32,
+                    kind: r.get(6)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in mapped {
+                out.push(r?);
+            }
+            out
+        };
+        for cp in &rows {
+            tx.execute("DELETE FROM checkpoints WHERE id = ?1", [&cp.id])?;
+        }
+        tx.commit()?;
+        Ok(rows)
     }
 
     /// Removes turns and items from `turn_id` onward when rewinding conversation in-place.
@@ -1556,6 +1885,52 @@ impl Database {
         }
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// Deletes blobs older than `older_than_ms` (e.g. 30 days) that are NOT referenced by any
+    /// active (non-archived) or recently archived session's items (P2-01).
+    pub fn delete_archived_exclusive_blobs(&self, older_than_ms: i64) -> HubResult<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let candidate_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM blobs WHERE created_at < ?1")?;
+            let rows = stmt.query_map([older_than_ms], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        if candidate_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Collect body_json of all items belonging to non-archived or recently-updated sessions.
+        let active_bodies: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT i.body_json
+                 FROM items i
+                 JOIN sessions s ON s.sid = i.sid
+                 WHERE s.archived = 0 OR s.updated_at >= ?1",
+            )?;
+            let rows = stmt.query_map([older_than_ms], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut deleted = Vec::new();
+        for id in candidate_ids {
+            let still_referenced = active_bodies.iter().any(|body| body.contains(&id));
+            if !still_referenced {
+                tx.execute("DELETE FROM blobs WHERE id = ?1", [&id])?;
+                deleted.push(id);
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn table_row_counts(&self) -> HubResult<std::collections::BTreeMap<String, usize>> {
@@ -2063,14 +2438,16 @@ fn encode_harness_id(h: HarnessId) -> &'static str {
     }
 }
 
-fn decode_harness_id(s: &str) -> HarnessId {
+fn decode_harness_id(s: &str) -> Option<HarnessId> {
     match s {
-        "codex" => HarnessId::Codex,
-        "claude" => HarnessId::Claude,
-        "pi" => HarnessId::Pi,
-        "agy" => HarnessId::Agy,
-        "dsh" => HarnessId::Dsh,
-        _ => HarnessId::Echo,
+        "codex" => Some(HarnessId::Codex),
+        "claude" => Some(HarnessId::Claude),
+        "pi" => Some(HarnessId::Pi),
+        "agy" => Some(HarnessId::Agy),
+        "dsh" => Some(HarnessId::Dsh),
+        #[cfg(any(debug_assertions, test, feature = "dev-echo"))]
+        "echo" => Some(HarnessId::Echo),
+        _ => None,
     }
 }
 

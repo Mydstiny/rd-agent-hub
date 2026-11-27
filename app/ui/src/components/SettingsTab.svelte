@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { Dict, Locale } from '../lib/i18n';
-  import type { HubSnapshotDto, NormMode, QueueMode } from '../lib/types';
+  import type {
+    FirewallStatusDto,
+    HubSnapshotDto,
+    NormMode,
+    QueueMode,
+    StorageStatsDto,
+  } from '../lib/types';
   import Icon from './Icons.svelte';
   import SegmentedControl from './SegmentedControl.svelte';
   import Toggle from './Toggle.svelte';
@@ -9,6 +15,8 @@
     dict,
     locale,
     snapshot,
+    storage = null,
+    firewallStatus = null,
     busyAction,
     diagExportedPath,
     onSetGlobalCap,
@@ -19,6 +27,13 @@
     onOpenAxSettings,
     onToggleDiscovery,
     onSetQueueMode,
+    onToggleAutostart,
+    onSavePort,
+    onSaveWorktreeDir,
+    onSetLogLevel,
+    onClearCache,
+    onCheckFirewall,
+    onCheckUpdates,
     onExportDiag,
     onToggleLocale,
     onTogglePause,
@@ -27,6 +42,8 @@
     dict: Dict;
     locale: Locale;
     snapshot: HubSnapshotDto;
+    storage?: StorageStatsDto | null;
+    firewallStatus?: FirewallStatusDto | null;
     busyAction: string | null;
     diagExportedPath: string | null;
     onSetGlobalCap: (cap: NormMode) => void;
@@ -37,6 +54,13 @@
     onOpenAxSettings: () => void;
     onToggleDiscovery: (enabled: boolean) => void;
     onSetQueueMode: (mode: QueueMode) => void;
+    onToggleAutostart: (enabled: boolean) => void;
+    onSavePort: (port: number) => void;
+    onSaveWorktreeDir: (dir: string) => void;
+    onSetLogLevel: (level: string) => void;
+    onClearCache: () => void;
+    onCheckFirewall: () => void;
+    onCheckUpdates: () => void;
     onExportDiag: () => void;
     onToggleLocale: () => void;
     onTogglePause: () => void;
@@ -44,8 +68,11 @@
   } = $props();
 
   let confirmGlobalFull = $state(false);
+  let confirmRemoveRoot = $state<string | null>(null);
   let showManualPath = $state(false);
   let manualPathDraft = $state('');
+  let portDraft = $state<string | null>(null);
+  let worktreeDraft = $state<string | null>(null);
 
   let capOptions = $derived([
     { value: 'read_only', label: dict.capReadOnly },
@@ -58,6 +85,13 @@
     { value: 'hub', label: dict.queueHub },
     { value: 'native', label: dict.queueNative },
   ]);
+
+  let logLevelOptions = [
+    { value: 'error', label: 'Error' },
+    { value: 'warn', label: 'Warn' },
+    { value: 'info', label: 'Info' },
+    { value: 'debug', label: 'Debug' },
+  ];
 
   let activeCapDescription = $derived.by(() => {
     if (snapshot.globalCap === 'read_only') return dict.capDescReadOnly;
@@ -73,11 +107,14 @@
   }
 
   function compactPath(p: string): string {
-    return p.replace(/^\/Users\/[^/]+/, '~');
+    return p
+      .replace(/^\/Users\/[^/]+/, '~')
+      .replace(/^\/home\/[^/]+/, '~')
+      .replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~');
   }
 
   function folderName(p: string): string {
-    const parts = p.split('/').filter(Boolean);
+    const parts = p.split(/[/\\]/).filter(Boolean);
     return parts[parts.length - 1] ?? p;
   }
 
@@ -96,6 +133,21 @@
     onAddManualRoot(trimmed);
     manualPathDraft = '';
     showManualPath = false;
+  }
+
+  function submitPort() {
+    const parsed = Number.parseInt(portDraft ?? String(snapshot.configuredPort), 10);
+    if (Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535) {
+      onSavePort(parsed);
+      portDraft = null;
+    }
+  }
+
+  function submitWorktreeDir() {
+    const val = (worktreeDraft ?? snapshot.worktreeDir).trim();
+    if (!val) return;
+    onSaveWorktreeDir(val);
+    worktreeDraft = null;
   }
 </script>
 
@@ -140,7 +192,7 @@
     </div>
   </section>
 
-  <!-- 2. Authorized Project Folders -->
+  <!-- 2. Authorized Project Folders (with two-step remove confirmation; P1-24) -->
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.rootsTitle}</span>
@@ -170,11 +222,37 @@
               type="button"
               class="del-btn"
               title="Remove"
-              onclick={() => onRemoveRoot(root)}
+              onclick={() => {
+                confirmRemoveRoot = confirmRemoveRoot === root ? null : root;
+              }}
             >
               <Icon name="x" size={12.5} />
             </button>
           </div>
+          {#if confirmRemoveRoot === root}
+            <div class="root-confirm-bar">
+              <span class="root-confirm-text">{dict.rootRemoveHint}</span>
+              <div class="warn-actions">
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  onclick={() => (confirmRemoveRoot = null)}
+                >
+                  {dict.cancel}
+                </button>
+                <button
+                  type="button"
+                  class="btn danger-solid sm"
+                  onclick={() => {
+                    confirmRemoveRoot = null;
+                    onRemoveRoot(root);
+                  }}
+                >
+                  {dict.rootRemoveConfirm}
+                </button>
+              </div>
+            </div>
+          {/if}
         {/each}
       {/if}
 
@@ -262,9 +340,23 @@
     </div>
   </section>
 
-  <!-- 4. Connection & Queue -->
+  <!-- 4. Connection, Startup & Queue -->
   <section class="section">
     <div class="group-card">
+      <div class="setting-row">
+        <div class="setting-text">
+          <div class="setting-label">{dict.autostartTitle}</div>
+          <div class="setting-desc">{dict.autostartDesc}</div>
+        </div>
+        <Toggle
+          checked={snapshot.autostartEnabled}
+          ariaLabel={dict.autostartTitle}
+          onchange={onToggleAutostart}
+        />
+      </div>
+
+      <div class="group-divider"></div>
+
       <div class="setting-row">
         <div class="setting-text">
           <div class="setting-label">{dict.discoveryTitle}</div>
@@ -279,40 +371,146 @@
 
       <div class="group-divider"></div>
 
-      <div class="setting-row">
-        <div class="setting-label">{dict.queueModeTitle}</div>
-        <div class="queue-seg">
-          <SegmentedControl
-            options={queueOptions}
-            value={snapshot.queueMode}
-            compact={true}
-            onchange={(m) => onSetQueueMode(m as QueueMode)}
-          />
+      <div class="setting-col">
+        <div class="setting-row-inline">
+          <div class="setting-label">{dict.queueModeTitle}</div>
+          <div class="queue-seg">
+            <SegmentedControl
+              options={queueOptions}
+              value={snapshot.queueMode}
+              compact={true}
+              onchange={(m) => onSetQueueMode(m as QueueMode)}
+            />
+          </div>
+        </div>
+        <div class="setting-desc">
+          {snapshot.queueMode === 'native' ? dict.queueNativeDesc : dict.queueHubDesc}
         </div>
       </div>
     </div>
   </section>
 
-  <!-- 5. Storage & Diagnostics -->
+  <!-- 5. Network & Advanced Settings -->
+  <section class="section">
+    <div class="section-head">
+      <span class="section-title">{dict.advancedTitle}</span>
+    </div>
+    <div class="card stack-sm">
+      <div class="field-row">
+        <label class="field-label" for="hub-port-input">{dict.portLabel}</label>
+        <div class="field-inline">
+          <input
+            id="hub-port-input"
+            type="text"
+            class="text-input mono"
+            value={portDraft ?? String(snapshot.configuredPort)}
+            oninput={(e) => {
+              portDraft = (e.currentTarget as HTMLInputElement).value;
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') submitPort();
+            }}
+          />
+          <button type="button" class="btn ghost sm" onclick={submitPort}>
+            {dict.save}
+          </button>
+        </div>
+        <span class="field-hint">{dict.portRestartNote}</span>
+      </div>
+
+      <div class="field-row">
+        <label class="field-label" for="hub-wt-input">{dict.worktreeDirLabel}</label>
+        <div class="field-inline">
+          <input
+            id="hub-wt-input"
+            type="text"
+            class="text-input mono"
+            value={worktreeDraft ?? snapshot.worktreeDir}
+            oninput={(e) => {
+              worktreeDraft = (e.currentTarget as HTMLInputElement).value;
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') submitWorktreeDir();
+            }}
+          />
+          <button type="button" class="btn ghost sm" onclick={submitWorktreeDir}>
+            {dict.save}
+          </button>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <span class="field-label">{dict.logLevelLabel}</span>
+        <SegmentedControl
+          options={logLevelOptions}
+          value={snapshot.logLevel}
+          compact={true}
+          onchange={(lvl) => onSetLogLevel(lvl)}
+        />
+      </div>
+
+      <div class="field-inline">
+        <button
+          type="button"
+          class="btn ghost sm full"
+          disabled={busyAction === 'fw'}
+          onclick={onCheckFirewall}
+        >
+          <Icon name="shield" size={12} />
+          {dict.firewallCheck}
+        </button>
+      </div>
+      {#if firewallStatus}
+        <div class="fw-note mono">{firewallStatus.detail}</div>
+      {/if}
+    </div>
+  </section>
+
+  <!-- 6. Storage, Diagnostics & Updates -->
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.storageTitle}</span>
       <span class="mono subtle" style="font-size: 10.5px;">v{snapshot.version}</span>
     </div>
     <div class="card stack-sm">
-      <div class="stat-grid">
-        <div class="stat-cell">
-          <span class="stat-label">{dict.storageDb}</span>
-          <span class="stat-val mono">{formatBytes(snapshot.storage.dbBytes)}</span>
+      {#if storage}
+        <div class="stat-grid">
+          <div class="stat-cell">
+            <span class="stat-label">{dict.storageDb}</span>
+            <span class="stat-val mono">{formatBytes(storage.dbBytes)}</span>
+          </div>
+          <div class="stat-cell">
+            <span class="stat-label">{dict.storageBlobs}</span>
+            <span class="stat-val mono">{formatBytes(storage.blobsBytes)}</span>
+          </div>
+          <div class="stat-cell">
+            <span class="stat-label">{dict.storageWorktrees}</span>
+            <span class="stat-val mono">{formatBytes(storage.worktreesBytes)}</span>
+          </div>
         </div>
-        <div class="stat-cell">
-          <span class="stat-label">{dict.storageBlobs}</span>
-          <span class="stat-val mono">{formatBytes(snapshot.storage.blobsBytes)}</span>
-        </div>
-        <div class="stat-cell">
-          <span class="stat-label">{dict.storageWorktrees}</span>
-          <span class="stat-val mono">{formatBytes(snapshot.storage.worktreesBytes)}</span>
-        </div>
+      {:else}
+        <div class="subtle" style="font-size: 11px;">{dict.storageLoading}</div>
+      {/if}
+
+      <div class="btn-row-2">
+        <button
+          type="button"
+          class="btn ghost sm full"
+          disabled={busyAction === 'cache'}
+          onclick={onClearCache}
+        >
+          <Icon name="trash" size={12} />
+          {dict.clearCache}
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm full"
+          disabled={busyAction === 'upd'}
+          onclick={onCheckUpdates}
+        >
+          <Icon name="refresh" size={12} />
+          {dict.checkUpdates}
+        </button>
       </div>
 
       <button
@@ -389,6 +587,20 @@
     display: flex;
     justify-content: flex-end;
     gap: 6px;
+  }
+
+  .root-confirm-bar {
+    padding: 8px 11px 10px;
+    background: var(--err-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    animation: cardReveal 140ms var(--ease-spring);
+  }
+  .root-confirm-text {
+    font-size: 11px;
+    color: var(--err);
+    line-height: 1.4;
   }
 
   .link-btn {
@@ -491,6 +703,20 @@
     padding: 10px 12px;
   }
 
+  .setting-col {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 10px 12px;
+  }
+
+  .setting-row-inline {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
   .setting-text {
     flex: 1;
     min-width: 0;
@@ -538,8 +764,36 @@
   }
 
   .queue-seg {
-    width: 170px;
+    width: 158px;
     flex-shrink: 0;
+  }
+
+  .field-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .field-label {
+    font-size: 11px;
+    color: var(--text-2);
+    font-weight: 500;
+  }
+  .field-inline {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .field-hint {
+    font-size: 10px;
+    color: var(--text-3);
+  }
+  .fw-note {
+    font-size: 10.5px;
+    color: var(--text-2);
+    background: var(--surface);
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    line-height: 1.4;
   }
 
   .stat-grid {
@@ -566,6 +820,12 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--text-1);
+  }
+
+  .btn-row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
   }
 
   .diag-toast {

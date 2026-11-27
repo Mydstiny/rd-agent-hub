@@ -1436,6 +1436,8 @@ async fn e2e_rate_limit_timeouts_session_lifecycle_and_interrupt_queue() {
 
     // 5. Full session lifecycle & metadata queries on a fresh runtime with normal timeouts
     server.shutdown().await;
+    rt.shutdown().await;
+    drop(rt);
     let tuning2 = RuntimeTuning {
         skip_login_env_capture: true,
         ..RuntimeTuning::default()
@@ -1583,8 +1585,21 @@ async fn e2e_rate_limit_timeouts_session_lifecycle_and_interrupt_queue() {
         true
     );
 
-    // Verify native queue mode on EchoAdapter
+    // Verify native queue mode on EchoAdapter while a turn is active (P2-03 / P2-11)
+    assert_eq!(
+        ws.rpc("session.watch", json!({ "sids": [&sid] }), None)
+            .await["ok"],
+        true
+    );
     rt2.config.write().unwrap().queue_mode = hub_proto::QueueMode::Native;
+    let long_native = ws
+        .rpc(
+            "turn.send",
+            json!({ "sid": sid, "input": { "text": "/long" }, "when": "now" }),
+            Some("op_lc_long_nq"),
+        )
+        .await;
+    assert_eq!(long_native["ok"], true);
     let nq = ws
         .rpc(
             "turn.send",
@@ -1605,29 +1620,68 @@ async fn e2e_rate_limit_timeouts_session_lifecycle_and_interrupt_queue() {
         .await["ok"],
         true
     );
-
-    // Verify turn.interrupt preserves queued items and emits NoticeCode::Interrupted
-    rt2.config.write().unwrap().queue_mode = hub_proto::QueueMode::Hub;
     assert_eq!(
-        ws.rpc("session.watch", json!({ "sids": [&sid] }), None)
-            .await["ok"],
+        ws.rpc(
+            "turn.interrupt",
+            json!({ "sid": sid }),
+            Some("op_lc_int_nq")
+        )
+        .await["ok"],
         true
     );
-    // Start a /long turn and immediately queue + interrupt (or test interrupt flag directly)
-    let _ = ws
+    ws.wait_for_event(Duration::from_secs(5), |e| {
+        e["k"] == "turn.completed" && e["sid"] == sid
+    })
+    .await;
+
+    // Verify turn.interrupt preserves Hub-queued items and emits NoticeCode::Interrupted (P2-11)
+    rt2.config.write().unwrap().queue_mode = hub_proto::QueueMode::Hub;
+    let long_hub = ws
         .rpc(
             "turn.send",
             json!({ "sid": sid, "input": { "text": "/long" }, "when": "now" }),
             Some("op_lc_long"),
         )
         .await;
-    let _ = ws
+    assert_eq!(long_hub["ok"], true);
+    let hub_q = ws
+        .rpc(
+            "turn.send",
+            json!({ "sid": sid, "input": { "text": "stay queued after interrupt" }, "when": "queue" }),
+            Some("op_lc_hq"),
+        )
+        .await;
+    assert_eq!(hub_q["ok"], true);
+    assert!(hub_q["r"]["queued"].as_str().is_some());
+
+    let int_res = ws
         .rpc("turn.interrupt", json!({ "sid": sid }), Some("op_lc_int"))
         .await;
-    ws.wait_for_event(Duration::from_secs(5), |e| {
-        e["k"] == "turn.completed" && e["sid"] == sid
-    })
-    .await;
+    assert_eq!(int_res["ok"], true);
+
+    let completed_ev = ws
+        .wait_for_event(Duration::from_secs(5), |e| {
+            e["k"] == "turn.completed" && e["sid"] == sid
+        })
+        .await;
+    assert_eq!(completed_ev["d"]["turn"]["status"], "interrupted");
+
+    let notice_ev = ws
+        .wait_for_event(Duration::from_secs(5), |e| {
+            e["k"] == "item.completed"
+                && e["sid"] == sid
+                && e["d"]["item"]["kind"] == "notice"
+                && e["d"]["item"]["code"] == "interrupted"
+        })
+        .await;
+    assert_eq!(notice_ev["d"]["item"]["data"]["queued"], 1);
+
+    let bg_after_int = ws.rpc("session.bg", json!({ "sid": sid }), None).await;
+    assert_eq!(
+        bg_after_int["r"]["bg"]["queue"].as_array().unwrap().len(),
+        1,
+        "Hub queue must be preserved after turn.interrupt"
+    );
 
     server2.shutdown().await;
 }

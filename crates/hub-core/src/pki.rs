@@ -24,7 +24,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use time::{Duration, OffsetDateTime};
 use x509_parser::certification_request::X509CertificationRequest;
 use x509_parser::oid_registry;
@@ -62,6 +62,13 @@ impl PublicKeyData for RawP256PublicKey {
     }
 }
 
+#[derive(Debug)]
+struct ServerCertState {
+    key_pem: String,
+    pem: String,
+    der: Vec<u8>,
+}
+
 pub struct PkiManager {
     instance_id: String,
     server_name: String,
@@ -71,9 +78,32 @@ pub struct PkiManager {
     ca_der: Vec<u8>,
     ca_subject_raw: Vec<u8>,
     ca_pubkey_bytes: Vec<u8>,
-    server_key_pem: String,
-    server_pem: String,
-    server_der: Vec<u8>,
+    server: Arc<RwLock<ServerCertState>>,
+}
+
+#[derive(Debug)]
+struct DynamicServerCertResolver {
+    ca_der: Vec<u8>,
+    server: Arc<RwLock<ServerCertState>>,
+}
+
+impl rustls::server::ResolvesServerCert for DynamicServerCertResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let guard = self.server.read().unwrap();
+        let key_der = extract_private_key_der(&guard.key_pem).ok()?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der).ok()?;
+        let chain = vec![
+            CertificateDer::from(guard.der.clone()),
+            CertificateDer::from(self.ca_der.clone()),
+        ];
+        Some(Arc::new(rustls::sign::CertifiedKey::new(
+            chain,
+            signing_key,
+        )))
+    }
 }
 
 impl PkiManager {
@@ -89,59 +119,67 @@ impl PkiManager {
         let server_name = format!("hub-{instance_id}.rdhub.internal");
 
         // Load or generate ECDSA P-256 CA
-        let (ca_key, ca_issuer_cert, ca_pem, ca_der) =
-            if paths.ca_key().exists() && paths.ca_pem().exists() {
-                let key_pem = fs::read_to_string(paths.ca_key())?;
-                let cert_pem = fs::read_to_string(paths.ca_pem())?;
-                let ca_key = KeyPair::from_pem(&key_pem)
-                    .map_err(|e| HubError::Pki(format!("invalid ca.key: {e}")))?;
-                let ca_der = extract_first_cert_der(&cert_pem)?;
-                let params = CertificateParams::from_ca_cert_pem(&cert_pem)
-                    .map_err(|e| HubError::Pki(format!("invalid ca.pem params: {e}")))?;
-                let ca_issuer_cert = params
-                    .self_signed(&ca_key)
-                    .map_err(|e| HubError::Pki(format!("reconstruct ca issuer: {e}")))?;
-                (ca_key, ca_issuer_cert, cert_pem, ca_der)
-            } else {
-                let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-                    .map_err(|e| HubError::Pki(format!("generate ca key: {e}")))?;
-                let mut params = CertificateParams::default();
-                let mut dn = DistinguishedName::new();
-                dn.push(
-                    DnType::CommonName,
-                    format!("RD Agent Hub CA ({instance_id})"),
-                );
-                params.distinguished_name = dn;
-                params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-                params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-                let now = OffsetDateTime::now_utc();
-                params.not_before = now - Duration::minutes(5);
-                params.not_after = now + Duration::days(i64::from(CA_CERT_VALIDITY_DAYS));
+        let (ca_key, ca_issuer_cert, ca_pem, ca_der) = if paths.ca_key().exists()
+            && paths.ca_pem().exists()
+        {
+            let key_pem = fs::read_to_string(paths.ca_key())?;
+            let cert_pem = fs::read_to_string(paths.ca_pem())?;
+            let ca_key = KeyPair::from_pem(&key_pem)
+                .map_err(|e| HubError::Pki(format!("invalid ca.key: {e}")))?;
+            let ca_der = extract_first_cert_der(&cert_pem)?;
+            let (_, parsed_ca) = X509Certificate::from_der(&ca_der)
+                .map_err(|e| HubError::Pki(format!("parse ca.pem der: {e}")))?;
+            if ca_key.public_key_raw() != parsed_ca.public_key().subject_public_key.data.as_ref() {
+                return Err(HubError::Pki(
+                    "ca.key public key does not match ca.pem certificate".to_string(),
+                ));
+            }
+            let params = CertificateParams::from_ca_cert_pem(&cert_pem)
+                .map_err(|e| HubError::Pki(format!("invalid ca.pem params: {e}")))?;
+            let ca_issuer_cert = params
+                .self_signed(&ca_key)
+                .map_err(|e| HubError::Pki(format!("reconstruct ca issuer: {e}")))?;
+            (ca_key, ca_issuer_cert, cert_pem, ca_der)
+        } else {
+            let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+                .map_err(|e| HubError::Pki(format!("generate ca key: {e}")))?;
+            let mut params = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(
+                DnType::CommonName,
+                format!("RD Agent Hub CA ({instance_id})"),
+            );
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let now = OffsetDateTime::now_utc();
+            params.not_before = now - Duration::minutes(5);
+            params.not_after = now + Duration::days(i64::from(CA_CERT_VALIDITY_DAYS));
 
-                let ca_cert = params
-                    .self_signed(&ca_key)
-                    .map_err(|e| HubError::Pki(format!("self-sign ca cert: {e}")))?;
-                let cert_pem = ca_cert.pem();
-                let key_pem = ca_key.serialize_pem();
-                let ca_der = ca_cert.der().to_vec();
+            let ca_cert = params
+                .self_signed(&ca_key)
+                .map_err(|e| HubError::Pki(format!("self-sign ca cert: {e}")))?;
+            let cert_pem = ca_cert.pem();
+            let key_pem = ca_key.serialize_pem();
+            let ca_der = ca_cert.der().to_vec();
 
-                write_private_file(&paths.ca_key(), key_pem.as_bytes())?;
-                write_private_file(&paths.ca_pem(), cert_pem.as_bytes())?;
-                (ca_key, ca_cert, cert_pem, ca_der)
-            };
+            write_private_file(&paths.ca_key(), key_pem.as_bytes())?;
+            write_private_file(&paths.ca_pem(), cert_pem.as_bytes())?;
+            (ca_key, ca_cert, cert_pem, ca_der)
+        };
 
         let (_, ca_x509) = X509Certificate::from_der(&ca_der)
             .map_err(|e| HubError::Pki(format!("parse ca der: {e}")))?;
         let ca_subject_raw = ca_x509.subject().as_raw().to_vec();
         let ca_pubkey_bytes = ca_x509.public_key().subject_public_key.data.to_vec();
 
-        // Load or renew server cert (auto-renew if missing, invalid, wrong SAN, or <30 days left)
+        // Load or renew server cert (auto-renew if missing, invalid, mismatched key, wrong SAN, or <30 days left)
         let (server_key_pem, server_pem, server_der) =
             if paths.server_key().exists() && paths.server_pem().exists() {
                 let sk_pem = fs::read_to_string(paths.server_key())?;
                 let sc_pem = fs::read_to_string(paths.server_pem())?;
                 if let Ok(sc_der) = extract_first_cert_der(&sc_pem)
-                    && server_cert_is_usable(&sc_der, &server_name, &ca_pubkey_bytes)
+                    && server_cert_is_usable(&sc_der, &sk_pem, &server_name, &ca_pubkey_bytes)
                 {
                     (sk_pem, sc_pem, sc_der)
                 } else {
@@ -160,9 +198,11 @@ impl PkiManager {
             ca_der,
             ca_subject_raw,
             ca_pubkey_bytes,
-            server_key_pem,
-            server_pem,
-            server_der,
+            server: Arc::new(RwLock::new(ServerCertState {
+                key_pem: server_key_pem,
+                pem: server_pem,
+                der: server_der,
+            })),
         })
     }
 
@@ -182,12 +222,40 @@ impl PkiManager {
         &self.ca_der
     }
 
-    pub fn server_pem(&self) -> &str {
-        &self.server_pem
+    pub fn server_pem(&self) -> String {
+        self.server.read().unwrap().pem.clone()
     }
 
-    pub fn server_der(&self) -> &[u8] {
-        &self.server_der
+    pub fn server_der(&self) -> Vec<u8> {
+        self.server.read().unwrap().der.clone()
+    }
+
+    /// Checks if the current server certificate has < 30 days validity remaining (or fails checks)
+    /// and atomically renews it on disk and in memory for new TLS handshakes (P3-01).
+    pub fn renew_server_cert_if_needed(&self, paths: &HubPaths) -> HubResult<bool> {
+        let needs_renew = {
+            let guard = self.server.read().unwrap();
+            !server_cert_is_usable(
+                &guard.der,
+                &guard.key_pem,
+                &self.server_name,
+                &self.ca_pubkey_bytes,
+            )
+        };
+        if !needs_renew {
+            return Ok(false);
+        }
+        let (sk_pem, sc_pem, sc_der) = generate_and_save_server_cert(
+            paths,
+            &self.server_name,
+            &self.ca_issuer_cert,
+            &self.ca_key,
+        )?;
+        let mut guard = self.server.write().unwrap();
+        guard.key_pem = sk_pem;
+        guard.pem = sc_pem;
+        guard.der = sc_der;
+        Ok(true)
     }
 
     /// Base64url (no pad, 43 chars) SHA-256 fingerprint of CA DER for QR invite payloads (02-protocol.md section 4.1).
@@ -200,28 +268,37 @@ impl PkiManager {
         sha256_hex(&self.ca_der)
     }
 
+    /// Reads the CA SHA-256 base64url fingerprint from `ca.pem` strictly read-only without initializing PKI.
+    pub fn read_ca_fingerprint_b64url_read_only(paths: &HubPaths) -> Option<String> {
+        let cert_pem = fs::read_to_string(paths.ca_pem()).ok()?;
+        let ca_der = extract_first_cert_der(&cert_pem).ok()?;
+        Some(URL_SAFE_NO_PAD.encode(Sha256::digest(&ca_der)))
+    }
+
     /// Builds a TLS 1.3-only `rustls::ServerConfig` sending `[server_cert, ca_cert]`
     /// and using our custom optional `ClientCertVerifier` (02-protocol.md section 2, 03-hub.md section 6).
     pub fn build_tls_server_config(&self) -> HubResult<Arc<rustls::ServerConfig>> {
+        // Validate initial key parses before starting TLS listener
+        {
+            let guard = self.server.read().unwrap();
+            let _ = extract_private_key_der(&guard.key_pem)?;
+        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(HubClientCertVerifier {
             ca_subject_raw: self.ca_subject_raw.clone(),
             ca_pubkey_bytes: self.ca_pubkey_bytes.clone(),
             root_hints: vec![rustls::DistinguishedName::from(self.ca_subject_raw.clone())],
         });
-
-        let cert_chain = vec![
-            CertificateDer::from(self.server_der.clone()),
-            CertificateDer::from(self.ca_der.clone()),
-        ];
-        let key_der = extract_private_key_der(&self.server_key_pem)?;
+        let resolver = Arc::new(DynamicServerCertResolver {
+            ca_der: self.ca_der.clone(),
+            server: Arc::clone(&self.server),
+        });
 
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| HubError::Pki(format!("tls 1.3 config: {e}")))?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(cert_chain, key_der)
-            .map_err(|e| HubError::Pki(format!("server cert chain: {e}")))?;
+            .with_cert_resolver(resolver);
 
         Ok(Arc::new(cfg))
     }
@@ -328,11 +405,24 @@ fn generate_and_save_server_cert(
     Ok((sk_pem, sc_pem, sc_der))
 }
 
-fn server_cert_is_usable(server_der: &[u8], expected_dns: &str, ca_pubkey_bytes: &[u8]) -> bool {
+fn server_cert_is_usable(
+    server_der: &[u8],
+    server_key_pem: &str,
+    expected_dns: &str,
+    ca_pubkey_bytes: &[u8],
+) -> bool {
     let Ok((rem, cert)) = X509Certificate::from_der(server_der) else {
         return false;
     };
     if !rem.is_empty() {
+        return false;
+    }
+
+    // Verify server private key matches server certificate public key (P3-01)
+    let Ok(server_key) = KeyPair::from_pem(server_key_pem) else {
+        return false;
+    };
+    if server_key.public_key_raw() != cert.public_key().subject_public_key.data.as_ref() {
         return false;
     }
 

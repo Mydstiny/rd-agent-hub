@@ -432,13 +432,13 @@ async fn m2_git_state_diff_draft_commit_push_and_pr() {
     assert_eq!(bad_diff["ok"], false);
     assert_eq!(bad_diff["e"]["code"], "PATH_OUTSIDE_ROOT");
 
-    // git.draft returns pure local heuristic message (<=72 chars first line, fallback=true)
+    // git.draft invokes adapter oneshot() when available (<=72 chars first line; falls back cleanly on error)
     let draft = ws
         .rpc("git.draft", json!({ "sid": sid }), Some("op_draft"))
         .await;
     assert_eq!(draft["ok"], true);
-    assert_eq!(draft["r"]["fallback"], true);
     let draft_msg = draft["r"]["message"].as_str().unwrap();
+    assert!(!draft_msg.trim().is_empty());
     assert!(draft_msg.lines().next().unwrap().chars().count() <= 72);
 
     // git.commit commits changes cleanly; second commit with clean tree fails cleanly

@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset_suffix: macos-arm64
+          - os: macos-13
+            target: x86_64-apple-darwin
+            asset_suffix: macos-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_suffix: windows-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build UI
+        working-directory: app/ui
+        run: |
+          npm ci
+          npm run check
+          npm run build
+      - name: Build Hub CLI & Tauri Desktop App
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p hub-cli
+          cargo build --release --target ${{ matrix.target }} -p rd-agent-hub-app --features custom-protocol
+      - name: Package macOS bundle
+        if: runner.os == 'macOS'
+        env:
+          SKIP_BUILD: '1'
+          CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          mkdir -p dist target/release
+          cp target/${{ matrix.target }}/release/rd-agent-hub-app target/release/rd-agent-hub-app
+          bash tools/package-macos-app.sh "dist/RD Agent Hub.app"
+          ditto -c -k --sequesterRsrc --keepParent "dist/RD Agent Hub.app" "dist/rd-agent-hub-${{ matrix.asset_suffix }}.zip"
+          cp target/${{ matrix.target }}/release/hub-cli "dist/hub-cli-${{ matrix.asset_suffix }}"
+      - name: Package Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rd-agent-hub-app.exe" "dist/rd-agent-hub-${{ matrix.asset_suffix }}.exe"
+          Copy-Item "target/${{ matrix.target }}/release/hub-cli.exe" "dist/hub-cli-${{ matrix.asset_suffix }}.exe"
+      - name: Package Linux binaries
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/rd-agent-hub-app "dist/rd-agent-hub-${{ matrix.asset_suffix }}"
+          cp target/${{ matrix.target }}/release/hub-cli "dist/hub-cli-${{ matrix.asset_suffix }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS and latest.json
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          VERSION="${TAG_NAME#v}"
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cat > latest.json <<JSON
+          {
+            "version": "${VERSION}",
+            "pub_date": "${NOW}",
+            "notes": "RD Agent Hub ${TAG_NAME}",
+            "url": "https://github.com/${REPO}/releases/tag/${TAG_NAME}"
+          }
+          JSON
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

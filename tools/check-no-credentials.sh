@@ -13,9 +13,14 @@ PATTERNS=(
   'backend-api/wham'
   'cloudcode-pa'
   'CLAUDE_CODE_OAUTH_TOKEN'
-  'ANTHROPIC_AUTH_TOKEN'
-  'ANTHROPIC_API_KEY'
-  'OPENAI_API_KEY'
+  'ANTHROPIC_[A-Z0-9_]+'
+  'OPENAI_[A-Z0-9_]+'
+  'SecItemCopyMatching'
+  'SecKeychainFind'
+  'security-framework'
+  'secret-service'
+  '\bkeyring\b'
+  'CredRead[AW]?'
 )
 
 FAILED=0

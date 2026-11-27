@@ -12,6 +12,9 @@ pub enum HubError {
     #[error("unsupported database schema version {found} (max supported {max_supported})")]
     UnsupportedSchemaVersion { found: u32, max_supported: u32 },
 
+    #[error("another RD Agent Hub instance is already running for data directory {path}")]
+    AlreadyRunning { path: PathBuf },
+
     #[error("protocol error {code:?}: {msg}")]
     Protocol {
         code: ErrorCode,

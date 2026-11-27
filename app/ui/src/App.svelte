@@ -13,11 +13,13 @@
   import type {
     DeviceRole,
     EngineRowDto,
+    FirewallStatusDto,
     HubSnapshotDto,
     NormMode,
     PairedDeviceDto,
     QrPairDto,
     QueueMode,
+    StorageStatsDto,
   } from './lib/types';
 
   type TabId = 'overview' | 'pair' | 'devices' | 'settings';
@@ -27,6 +29,8 @@
   let activeTab = $state<TabId>('overview');
 
   let snapshot = $state<HubSnapshotDto | null>(null);
+  let storageStats = $state<StorageStatsDto | null>(null);
+  let firewallStatus = $state<FirewallStatusDto | null>(null);
   let qrPair = $state<QrPairDto | null>(null);
   let errorToast = $state<string | null>(null);
   let infoToast = $state<string | null>(null);
@@ -37,13 +41,10 @@
   let onboardingDismissed = $state<boolean>(
     typeof localStorage !== 'undefined' && localStorage.getItem('rdhub_onb_done') === '1',
   );
-
-  let showOnboarding = $derived(
-    snapshot !== null &&
-      !onboardingDismissed &&
-      snapshot.devices.length === 0 &&
-      snapshot.roots.length === 0,
-  );
+  // Explicit onboarding state initialized once from first snapshot so adding a root
+  // on Step 3 NEVER unmounts OnboardingFlow before Step 4 pairing (P1-20).
+  let onboardingActive = $state<boolean>(false);
+  let onboardingInitialized = false;
 
   let navOptions = $derived([
     { value: 'overview', label: dict.tabOverview },
@@ -61,6 +62,12 @@
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function applyConfigLocale(lang: string) {
+    if (lang === 'zh-CN') locale = 'zh-CN';
+    else if (lang === 'en') locale = 'en-US';
+    else locale = detectInitialLocale();
+  }
+
   function showError(err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     errorToast = msg;
@@ -74,13 +81,31 @@
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       infoToast = null;
-    }, 2200);
+    }, 2400);
   }
 
   async function refreshSnapshot() {
     if (!isTauriEnv()) return;
     try {
-      snapshot = await ipc.hubSnapshot();
+      const snap = await ipc.hubSnapshot();
+      snapshot = snap;
+      applyConfigLocale(snap.language);
+      if (!onboardingInitialized) {
+        onboardingInitialized = true;
+        // Align first-run condition with Rust: devices.length === 0 || roots.length === 0 (P1-20).
+        if (!onboardingDismissed && (snap.devices.length === 0 || snap.roots.length === 0)) {
+          onboardingActive = true;
+        }
+      }
+    } catch (e) {
+      showError(e);
+    }
+  }
+
+  async function loadStorageStats() {
+    if (!isTauriEnv()) return;
+    try {
+      storageStats = await ipc.hubStorageStats();
     } catch (e) {
       showError(e);
     }
@@ -115,6 +140,9 @@
     if (next === 'pair' && (!qrPair || qrPair.expiresAtMs <= Date.now() + 10_000)) {
       void generateQr();
     }
+    if (next === 'settings') {
+      void loadStorageStats();
+    }
   }
 
   async function runAction(key: string, fn: () => Promise<void>) {
@@ -130,11 +158,25 @@
   }
 
   function finishOnboarding() {
+    onboardingActive = false;
     onboardingDismissed = true;
     try {
       localStorage.setItem('rdhub_onb_done', '1');
     } catch {
       /* ignore */
+    }
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT')) {
+        target.blur();
+        return;
+      }
+      if (isTauriEnv()) {
+        void ipc.hidePopover();
+      }
     }
   }
 
@@ -161,6 +203,8 @@
     if (toastTimer) clearTimeout(toastTimer);
   });
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <main class="shell">
   <!-- Subtle Top Drag / Title Header -->
@@ -195,7 +239,7 @@
       <div class="loading-mark mono">&gt;_</div>
       <span class="subtle">{dict.loading}</span>
     </div>
-  {:else if showOnboarding}
+  {:else if onboardingActive}
     <OnboardingFlow
       {dict}
       {snapshot}
@@ -205,6 +249,10 @@
         runAction('pick-folder', async () => {
           const picked = await ipc.pickFolderDialog();
           if (picked) await ipc.addProjectRoot(picked);
+        })}
+      onAddRoot={(p) =>
+        runAction('add-root', async () => {
+          await ipc.addProjectRoot(p);
         })}
       onRemoveRoot={(p) =>
         runAction('rm-root', async () => {
@@ -226,6 +274,32 @@
 
     <!-- Scrollable Popover Body -->
     <div class="content">
+      {#if !snapshot.listening}
+        <div class="banner err" role="alert">
+          <Icon name="alert" size={14} />
+          <div class="banner-body">
+            <div class="banner-title">{dict.statusListenError}</div>
+            {#if snapshot.serverError}
+              <div class="banner-sub mono">{snapshot.serverError}</div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
+      {#if snapshot.updateInfo?.updateAvailable && snapshot.updateInfo.latestVersion}
+        <div class="banner info">
+          <Icon name="download" size={14} />
+          <div class="banner-body">
+            <div class="banner-title">
+              {dict.updateAvailable} · v{snapshot.updateInfo.latestVersion}
+            </div>
+            {#if snapshot.updateInfo.activeSessionsWarning}
+              <div class="banner-sub">{dict.updateActiveWarn}</div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
       <LiveAlerts
         {dict}
         pendingSas={snapshot.pendingSas}
@@ -289,6 +363,8 @@
           {dict}
           {locale}
           {snapshot}
+          storage={storageStats}
+          {firewallStatus}
           {busyAction}
           {diagExportedPath}
           onSetGlobalCap={(cap: NormMode) => runAction('cap', () => ipc.setGlobalCap(cap))}
@@ -311,13 +387,47 @@
           onToggleDiscovery={(enabled: boolean) =>
             runAction('disc', () => ipc.setDiscoveryPairing(enabled))}
           onSetQueueMode={(mode: QueueMode) => runAction('queue', () => ipc.setQueueMode(mode))}
+          onToggleAutostart={(enabled: boolean) =>
+            runAction('autostart', async () => {
+              await ipc.setAutostartEnabled(enabled);
+            })}
+          onSavePort={(port: number) =>
+            runAction('port', async () => {
+              await ipc.setHubPort(port);
+              showInfo(dict.portRestartNote);
+            })}
+          onSaveWorktreeDir={(dir: string) =>
+            runAction('wtdir', async () => {
+              await ipc.setWorktreeDir(dir);
+            })}
+          onSetLogLevel={(lvl: string) => runAction('loglvl', () => ipc.setLogLevel(lvl))}
+          onClearCache={() =>
+            runAction('cache', async () => {
+              const res = await ipc.clearHubCache();
+              storageStats = res.storage;
+              showInfo(`${dict.cacheCleared} (${res.removedBlobs} blobs)`);
+            })}
+          onCheckFirewall={() =>
+            runAction('fw', async () => {
+              firewallStatus = await ipc.checkFirewallStatus();
+            })}
+          onCheckUpdates={() =>
+            runAction('upd', async () => {
+              const info = await ipc.checkForUpdates();
+              if (!info.updateAvailable && !info.error) {
+                showInfo(dict.upToDate);
+              } else if (info.error) {
+                showError(info.error);
+              }
+            })}
           onExportDiag={() =>
             runAction('diag', async () => {
               const res = await ipc.exportDiagnostics();
               diagExportedPath = res.path;
             })}
           onToggleLocale={() => {
-            locale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+            const nextLang = locale === 'zh-CN' ? 'en' : 'zh-CN';
+            void runAction('lang', () => ipc.setLanguage(nextLang));
           }}
           onTogglePause={() => runAction('pause', () => ipc.setPaused(!snapshot!.paused))}
           onQuit={() => void ipc.quitApp()}
@@ -405,6 +515,39 @@
     padding: 2px 14px 8px;
     border-bottom: 0.5px solid var(--divider);
     flex-shrink: 0;
+  }
+
+  .banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    font-size: 11.5px;
+  }
+  .banner.err {
+    background: var(--err-soft);
+    color: var(--err);
+    border: 0.5px solid color-mix(in srgb, var(--err) 30%, transparent);
+  }
+  .banner.info {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 0.5px solid var(--accent-border);
+  }
+  .banner-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .banner-title {
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .banner-sub {
+    font-size: 10.5px;
+    opacity: 0.9;
+    margin-top: 2px;
+    word-break: break-word;
   }
 
   .loading-state {

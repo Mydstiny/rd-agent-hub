@@ -1,8 +1,11 @@
 use crate::classify::classify_tool;
 use crate::common::{
-    EXTERNAL_ACTIVITY_WINDOW, IncomingJsonRpc, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
-    SpawnRequest, classify_harness_error, is_file_recently_modified, locate_binary, make_id,
-    now_ms, probe_binary_version, read_jsonl_or_zstd, stable_id,
+    EXTERNAL_ACTIVITY_WINDOW, IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient,
+    ProcessSpawner, RealProcessSpawner, SPECTATE_FALLBACK_POLL, SpawnRequest,
+    classify_harness_error, file_mtime_ms, file_signature_changed, global_downgrade_cache,
+    is_file_recently_modified, is_method_unsupported_error, locate_binary, make_id, now_ms,
+    probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
+    watch_path_changes,
 };
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
@@ -26,7 +29,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+pub const CODEX_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+const CODEX_BACKOFF_MAX_SECS: u64 = 30;
+const CODEX_HEALTHY_RESET_SECS: u64 = 30;
+
+/// Exponential crash-restart backoff: 1s, 2s, 4s, 8s, 16s, capped at 30s (`04-adapters.md §2.1`, `P1-16`).
+pub fn codex_backoff_duration(consecutive_crashes: u32) -> Duration {
+    if consecutive_crashes == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (consecutive_crashes - 1).min(5);
+    let secs = (1u64 << shift).min(CODEX_BACKOFF_MAX_SECS);
+    Duration::from_secs(secs)
+}
 
 pub fn codex_capabilities() -> Capabilities {
     Capabilities {
@@ -94,18 +112,72 @@ pub fn codex_capabilities() -> Capabilities {
     }
 }
 
-fn map_codex_mode(mode: &str) -> (&'static str, NormMode, &'static str, &'static str) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CodexModeSpec {
+    pub id: &'static str,
+    pub norm: NormMode,
+    pub approval_policy: Option<&'static str>,
+    pub sandbox_mode: Option<&'static str>,
+    pub sandbox_policy_type: Option<&'static str>,
+    pub collaboration_mode: Option<&'static str>,
+}
+
+/// Maps Hub mode IDs to exact Codex app-server parameters (`P1-16`, `04-adapters.md §2.6`):
+/// - `native`: omits all policy overrides to preserve user's `~/.codex/config.toml`
+/// - `read_only` / `ask`: `on-request` + `read-only` / `readOnly`
+/// - `plan`: `on-request` + `read-only` / `readOnly` + `collaborationMode: "plan"`
+/// - `auto_edit`: `on-request` + `workspace-write` / `workspaceWrite`
+/// - `full`: `never` + `danger-full-access` / `dangerFullAccess`
+fn map_codex_mode(mode: &str) -> CodexModeSpec {
     match mode {
-        "read_only" | "read-only" => ("read_only", NormMode::ReadOnly, "on-request", "read-only"),
-        "plan" => ("plan", NormMode::Plan, "on-request", "read-only"),
-        "ask" | "untrusted" => ("ask", NormMode::Ask, "untrusted", "workspace-write"),
-        "full" | "danger-full-access" => ("full", NormMode::Full, "never", "danger-full-access"),
-        _ => (
-            "auto_edit",
-            NormMode::AutoEdit,
-            "on-request",
-            "workspace-write",
-        ),
+        "native" => CodexModeSpec {
+            id: "native",
+            norm: NormMode::Native,
+            approval_policy: None,
+            sandbox_mode: None,
+            sandbox_policy_type: None,
+            collaboration_mode: None,
+        },
+        "read_only" | "read-only" => CodexModeSpec {
+            id: "read_only",
+            norm: NormMode::ReadOnly,
+            approval_policy: Some("on-request"),
+            sandbox_mode: Some("read-only"),
+            sandbox_policy_type: Some("readOnly"),
+            collaboration_mode: None,
+        },
+        "plan" => CodexModeSpec {
+            id: "plan",
+            norm: NormMode::Plan,
+            approval_policy: Some("on-request"),
+            sandbox_mode: Some("read-only"),
+            sandbox_policy_type: Some("readOnly"),
+            collaboration_mode: Some("plan"),
+        },
+        "ask" => CodexModeSpec {
+            id: "ask",
+            norm: NormMode::Ask,
+            approval_policy: Some("on-request"),
+            sandbox_mode: Some("read-only"),
+            sandbox_policy_type: Some("readOnly"),
+            collaboration_mode: None,
+        },
+        "full" | "danger-full-access" => CodexModeSpec {
+            id: "full",
+            norm: NormMode::Full,
+            approval_policy: Some("never"),
+            sandbox_mode: Some("danger-full-access"),
+            sandbox_policy_type: Some("dangerFullAccess"),
+            collaboration_mode: None,
+        },
+        _ => CodexModeSpec {
+            id: "auto_edit",
+            norm: NormMode::AutoEdit,
+            approval_policy: Some("on-request"),
+            sandbox_mode: Some("workspace-write"),
+            sandbox_policy_type: Some("workspaceWrite"),
+            collaboration_mode: None,
+        },
     }
 }
 
@@ -114,6 +186,8 @@ struct PendingServerReq {
     rpc_id: Value,
     method: String,
     item_id: String,
+    requested_permissions: Option<Value>,
+    elicitation_schema: Option<Value>,
 }
 
 struct SessionRoute {
@@ -121,6 +195,7 @@ struct SessionRoute {
     seq: AtomicU64,
     turn_index: AtomicU64,
     current_turn_id: Mutex<Option<String>>,
+    turn_history: Mutex<Vec<String>>,
     item_offsets: Mutex<HashMap<String, usize>>,
     pending_approvals: Mutex<HashMap<String, PendingServerReq>>,
     pending_questions: Mutex<HashMap<String, PendingServerReq>>,
@@ -133,9 +208,17 @@ impl SessionRoute {
             seq: AtomicU64::new(0),
             turn_index: AtomicU64::new(0),
             current_turn_id: Mutex::new(None),
+            turn_history: Mutex::new(Vec::new()),
             item_offsets: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_turn(&self, turn_id: &str) {
+        let mut hist = self.turn_history.lock().unwrap();
+        if hist.last().map(String::as_str) != Some(turn_id) && !hist.iter().any(|t| t == turn_id) {
+            hist.push(turn_id.to_string());
         }
     }
 
@@ -150,6 +233,13 @@ impl SessionRoute {
             .clone()
             .unwrap_or_else(|| "turn_0".to_string())
     }
+}
+
+#[derive(Default)]
+struct CrashBackoffState {
+    consecutive_crashes: u32,
+    next_allowed_spawn: Option<Instant>,
+    daemon_started_at: Option<Instant>,
 }
 
 struct CodexDaemon {
@@ -181,25 +271,36 @@ impl CodexDaemon {
 
 /// Codex App Server adapter (`codex app-server` JSON-RPC 2.0 over stdio, 04-adapters.md section 2).
 pub struct CodexAdapter {
-    manual_path: Option<String>,
+    manual_paths: crate::SharedManualPaths,
     spawner: Arc<dyn ProcessSpawner>,
     fake_exe: Option<PathBuf>,
     codex_home_override: Option<PathBuf>,
     last_env: Mutex<LoginEnv>,
     daemon: Arc<AsyncMutex<Option<Arc<CodexDaemon>>>>,
     last_quota: Arc<Mutex<Option<Quota>>>,
+    crash_backoff: Arc<Mutex<CrashBackoffState>>,
+    interrupt_timeout: Duration,
 }
 
 impl CodexAdapter {
     pub fn new(manual_path: Option<String>) -> Self {
-        Self {
+        Self::with_shared_manual_paths(crate::shared_manual_path_single(
+            HarnessId::Codex,
             manual_path,
+        ))
+    }
+
+    pub fn with_shared_manual_paths(manual_paths: crate::SharedManualPaths) -> Self {
+        Self {
+            manual_paths,
             spawner: Arc::new(RealProcessSpawner),
             fake_exe: None,
             codex_home_override: None,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
             last_quota: Arc::new(Mutex::new(None)),
+            crash_backoff: Arc::new(Mutex::new(CrashBackoffState::default())),
+            interrupt_timeout: CODEX_INTERRUPT_TIMEOUT,
         }
     }
 
@@ -210,14 +311,22 @@ impl CodexAdapter {
         codex_home_override: Option<PathBuf>,
     ) -> Self {
         Self {
-            manual_path: None,
+            manual_paths: crate::new_shared_manual_paths(),
             spawner,
             fake_exe: Some(fake_exe),
             codex_home_override,
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
             last_quota: Arc::new(Mutex::new(None)),
+            crash_backoff: Arc::new(Mutex::new(CrashBackoffState::default())),
+            interrupt_timeout: CODEX_INTERRUPT_TIMEOUT,
         }
+    }
+
+    /// Configures a shorter interrupt timeout for deterministic unit tests.
+    pub fn with_interrupt_timeout(mut self, timeout: Duration) -> Self {
+        self.interrupt_timeout = timeout;
+        self
     }
 
     fn codex_home(&self) -> Option<PathBuf> {
@@ -236,13 +345,28 @@ impl CodexAdapter {
         if let Some(ref fake) = self.fake_exe {
             return Some(fake.clone());
         }
-        locate_binary("codex", self.manual_path.as_deref(), env)
+        let manual = self
+            .manual_paths
+            .read()
+            .unwrap()
+            .get(&HarnessId::Codex)
+            .map(|p| p.to_string_lossy().into_owned());
+        locate_binary("codex", manual.as_deref(), env)
     }
 
     async fn ensure_daemon(&self, cwd: &Path) -> AdapterResult<Arc<CodexDaemon>> {
         let mut guard = self.daemon.lock().await;
         if let Some(ref d) = *guard {
             return Ok(Arc::clone(d));
+        }
+
+        // Apply exponential backoff if a previous app-server crashed recently (P1-16)
+        let wait_until = self.crash_backoff.lock().unwrap().next_allowed_spawn;
+        if let Some(deadline) = wait_until {
+            let now = Instant::now();
+            if deadline > now {
+                tokio::time::sleep(deadline.saturating_duration_since(now)).await;
+            }
         }
 
         let env = self.last_env.lock().unwrap().clone();
@@ -265,8 +389,15 @@ impl CodexAdapter {
             last_quota: Arc::clone(&self.last_quota),
         });
 
+        {
+            let mut bo = self.crash_backoff.lock().unwrap();
+            bo.daemon_started_at = Some(Instant::now());
+            bo.next_allowed_spawn = None;
+        }
+
         let daemon_for_loop = Arc::clone(&daemon);
         let daemon_slot = Arc::clone(&self.daemon);
+        let backoff_slot = Arc::clone(&self.crash_backoff);
         tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
                 match msg {
@@ -289,9 +420,11 @@ impl CodexAdapter {
                             .cloned()
                             .collect();
                         for route in routes {
-                            let turn_id = route.active_turn_id();
+                            let active_turn = route.current_turn_id.lock().unwrap().take();
+                            let turn_id =
+                                active_turn.clone().unwrap_or_else(|| "turn_0".to_string());
                             let _ = route.sink.send(AdapterEvent::Notice {
-                                turn_id,
+                                turn_id: turn_id.clone(),
                                 level: NoticeLevel::Error,
                                 code: NoticeCode::HarnessError,
                                 data: Some(json!({
@@ -299,6 +432,27 @@ impl CodexAdapter {
                                     "stderr": stderr_tail,
                                 })),
                             });
+                            if let Some(tid) = active_turn {
+                                let _ = route.sink.send(AdapterEvent::TurnCompleted {
+                                    turn_id: tid,
+                                    status: TurnStatus::Failed,
+                                    ended_at: now_ms(),
+                                });
+                            }
+                        }
+                        {
+                            let mut bo = backoff_slot.lock().unwrap();
+                            let was_healthy = bo.daemon_started_at.is_some_and(|t| {
+                                t.elapsed() >= Duration::from_secs(CODEX_HEALTHY_RESET_SECS)
+                            });
+                            bo.consecutive_crashes = if was_healthy {
+                                1
+                            } else {
+                                bo.consecutive_crashes.saturating_add(1)
+                            };
+                            let delay = codex_backoff_duration(bo.consecutive_crashes);
+                            bo.next_allowed_spawn = Some(Instant::now() + delay);
+                            bo.daemon_started_at = None;
                         }
                         *daemon_slot.lock().await = None;
                         break;
@@ -307,12 +461,12 @@ impl CodexAdapter {
             }
         });
 
-        // Handshake: initialize + initialized
+        // Handshake: initialize + initialized (clientInfo.name uses underscore per P3-04 & 04-adapters.md §2.1)
         rpc.request(
             "initialize",
             json!({
                 "clientInfo": {
-                    "name": "rd-agent-hub",
+                    "name": "rd_agent_hub",
                     "title": "RD Agent Hub",
                     "version": env!("CARGO_PKG_VERSION")
                 },
@@ -392,6 +546,11 @@ impl HarnessAdapter for CodexAdapter {
         };
 
         let version = probe_binary_version(&exe, env).await;
+        let mut caps = codex_capabilities();
+        if let Some(ref v) = version {
+            global_downgrade_cache().clear_for_version_change(HarnessId::Codex, v);
+            global_downgrade_cache().apply_to_capabilities(HarnessId::Codex, v, &mut caps);
+        }
         ProbeResult {
             id: HarnessId::Codex,
             installed: true,
@@ -400,18 +559,19 @@ impl HarnessAdapter for CodexAdapter {
             untested: false,
             state: HarnessState::Ready,
             error: None,
-            caps: codex_capabilities(),
+            caps,
             models: Vec::new(),
         }
     }
 
     async fn list_sessions(&self, q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>> {
-        // Use live daemon if already running; otherwise scan local rollout files passively.
-        let running = self.daemon.lock().await.clone();
-        if let Some(daemon) = running {
+        // Start app-server daemon on demand when Codex is installed (P1-16); fall back to rollout scan if unavailable.
+        let daemon_cwd = q.cwd.as_deref().unwrap_or(Path::new("."));
+        if let Ok(daemon) = self.ensure_daemon(daemon_cwd).await {
             let mut params = json!({
                 "archived": q.archived,
                 "limit": q.limit.clamp(1, 200),
+                "sourceKinds": ["cli", "vscode", "appServer"],
             });
             if let Some(ref cwd) = q.cwd {
                 params["cwd"] = Value::String(cwd.to_string_lossy().into_owned());
@@ -440,24 +600,47 @@ impl HarnessAdapter for CodexAdapter {
             }
         }
 
-        let mut metas = Vec::new();
-        for path in self.discover_local_rollouts() {
-            if let Some(meta) = parse_codex_rollout_meta(&path) {
-                if q.archived != meta.archived {
-                    continue;
+        let codex_home = self.codex_home();
+        let archived = q.archived;
+        let want_cwd = q.cwd.clone();
+        let limit = if q.limit == 0 { 200 } else { q.limit.min(500) };
+        let metas = tokio::task::spawn_blocking(move || {
+            let Some(home) = codex_home else {
+                return Vec::new();
+            };
+            let mut files = Vec::new();
+            collect_rollout_files(&home.join("sessions"), &mut files);
+            let mut dated: Vec<(i64, PathBuf)> =
+                files.into_iter().map(|p| (file_mtime_ms(&p), p)).collect();
+            dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+
+            let max_scan = if want_cwd.is_some() {
+                limit.saturating_mul(4).clamp(200, 600)
+            } else {
+                limit.saturating_mul(2).clamp(64, 400)
+            };
+            let mut metas = Vec::new();
+            for (_, path) in dated.into_iter().take(max_scan) {
+                if let Some(meta) = parse_codex_rollout_meta(&path) {
+                    if archived != meta.archived {
+                        continue;
+                    }
+                    if let Some(ref cwd) = want_cwd
+                        && &meta.cwd != cwd
+                    {
+                        continue;
+                    }
+                    metas.push(meta);
+                    if metas.len() >= limit {
+                        break;
+                    }
                 }
-                if let Some(ref want_cwd) = q.cwd
-                    && &meta.cwd != want_cwd
-                {
-                    continue;
-                }
-                metas.push(meta);
             }
-        }
-        metas.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        if q.limit > 0 && metas.len() > q.limit {
-            metas.truncate(q.limit);
-        }
+            metas.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            metas
+        })
+        .await
+        .unwrap_or_default();
         Ok(Page {
             items: metas,
             next: None,
@@ -465,22 +648,58 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
-        for path in self.discover_local_rollouts() {
-            if let Some(meta) = parse_codex_rollout_meta(&path)
-                && meta.native_id == native_id
-            {
-                let mut items = parse_codex_rollout_items(&path, native_id)?;
-                if let Some(before) = page.before {
-                    items.retain(|it| it.seq < before);
+        let codex_home = self.codex_home();
+        let want_id = native_id.to_string();
+        let before = page.before;
+        let limit = if page.limit == 0 { 200 } else { page.limit };
+        let found = tokio::task::spawn_blocking(move || -> AdapterResult<Option<HistoryPage>> {
+            let Some(home) = codex_home else {
+                return Ok(None);
+            };
+            let mut files = Vec::new();
+            collect_rollout_files(&home.join("sessions"), &mut files);
+            let mut dated: Vec<(i64, PathBuf)> =
+                files.into_iter().map(|p| (file_mtime_ms(&p), p)).collect();
+            dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+
+            // Fast path: filenames containing native_id first, then recent files by mtime.
+            let mut matched_path = dated
+                .iter()
+                .find(|(_, p)| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.contains(&want_id))
+                })
+                .map(|(_, p)| p.clone());
+            if matched_path.is_none() {
+                for (_, path) in dated.into_iter().take(400) {
+                    if let Some(meta) = parse_codex_rollout_meta(&path)
+                        && meta.native_id == want_id
+                    {
+                        matched_path = Some(path);
+                        break;
+                    }
                 }
-                let limit = if page.limit == 0 { 200 } else { page.limit };
+            }
+
+            if let Some(path) = matched_path {
+                let mut items = parse_codex_rollout_items(&path, &want_id)?;
+                if let Some(b) = before {
+                    items.retain(|it| it.seq < b);
+                }
                 let more = items.len() > limit;
                 if more {
                     let start = items.len() - limit;
                     items = items.split_off(start);
                 }
-                return Ok(HistoryPage { items, more });
+                return Ok(Some(HistoryPage { items, more }));
             }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| AdapterError::Protocol(format!("codex history task failed: {e}")))??;
+        if let Some(hist) = found {
+            return Ok(hist);
         }
 
         // Fallback to live daemon thread/read if running
@@ -502,14 +721,23 @@ impl HarnessAdapter for CodexAdapter {
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
         let daemon = self.ensure_daemon(&spec.cwd).await?;
-        let (mode_id, norm, approval_policy, sandbox) =
-            map_codex_mode(spec.config.mode.as_deref().unwrap_or("auto_edit"));
+        let default_mode = if spec.native_id.is_some() {
+            "native"
+        } else {
+            "auto_edit"
+        };
+        let mode_spec = map_codex_mode(spec.config.mode.as_deref().unwrap_or(default_mode));
 
         let mut req_params = json!({
             "cwd": spec.cwd.to_string_lossy(),
-            "approvalPolicy": approval_policy,
-            "sandbox": sandbox,
         });
+        // Preserve user config when mode is `native` (do not send policy overrides, P1-16)
+        if let Some(approval_policy) = mode_spec.approval_policy {
+            req_params["approvalPolicy"] = Value::String(approval_policy.to_string());
+        }
+        if let Some(sandbox_mode) = mode_spec.sandbox_mode {
+            req_params["sandbox"] = Value::String(sandbox_mode.to_string());
+        }
         if let Some(ref model) = spec.config.model {
             req_params["model"] = Value::String(model.clone());
         }
@@ -536,6 +764,18 @@ impl HarnessAdapter for CodexAdapter {
             .ok_or_else(|| AdapterError::Protocol("codex open missing thread id".to_string()))?;
 
         let route = Arc::new(SessionRoute::new(sink));
+        // Seed ordered turn history from resumed/forked thread if returned
+        if let Some(turns) = res
+            .get("thread")
+            .and_then(|t| t.get("turns"))
+            .and_then(Value::as_array)
+        {
+            for t in turns {
+                if let Some(tid) = t.get("id").and_then(Value::as_str) {
+                    route.record_turn(tid);
+                }
+            }
+        }
         daemon
             .routes
             .lock()
@@ -561,11 +801,12 @@ impl HarnessAdapter for CodexAdapter {
             config: SessionConfig {
                 model,
                 effort,
-                mode: mode_id.to_string(),
-                norm,
+                mode: mode_spec.id.to_string(),
+                norm: mode_spec.norm,
                 fast: spec.config.fast,
             },
             native_queue: Vec::new(),
+            interrupt_timeout: self.interrupt_timeout,
         }))
     }
 
@@ -598,20 +839,52 @@ impl HarnessAdapter for CodexAdapter {
             .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
 
         let native_owned = native_id.to_string();
+        let is_compressed = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"));
         let (tx, mut rx) = oneshot::channel();
         tokio::spawn(async move {
+            let (_watcher, mut fs_rx) = watch_path_changes(&path);
             let mut seen_ids = HashSet::new();
+            let mut sig = None;
+            let mut cursor = IncrementalJsonlCursor::new(path.clone());
+            let mut all_lines: Vec<Value> = Vec::new();
+
             loop {
-                if let Ok(items) = parse_codex_rollout_items(&path, &native_owned) {
-                    for item in items {
-                        if seen_ids.insert(item.id.clone()) {
-                            let _ = sink.send(AdapterEvent::ItemCompleted { item });
+                if is_compressed {
+                    if file_signature_changed(&path, &mut sig)
+                        && let Ok(items) = parse_codex_rollout_items(&path, &native_owned)
+                    {
+                        for item in items {
+                            if seen_ids.insert(item.id.clone()) {
+                                let _ = sink.send(AdapterEvent::ItemCompleted { item });
+                            }
+                        }
+                    }
+                } else if let Ok((new_vals, was_reset)) = cursor.poll_new_values() {
+                    if was_reset {
+                        all_lines.clear();
+                        seen_ids.clear();
+                    }
+                    if !new_vals.is_empty() || was_reset {
+                        all_lines.extend(new_vals);
+                        let items = parse_codex_rollout_entries(&all_lines, &native_owned);
+                        for item in items {
+                            if seen_ids.insert(item.id.clone()) {
+                                let _ = sink.send(AdapterEvent::ItemCompleted { item });
+                            }
                         }
                     }
                 }
                 tokio::select! {
                     _ = &mut rx => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    maybe_ev = fs_rx.recv() => {
+                        if maybe_ev.is_none() {
+                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
                 }
             }
         });
@@ -675,8 +948,8 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
-        // Passive if daemon isn't running yet; live RPC when daemon is already active!
-        if let Some(daemon) = self.daemon.lock().await.clone()
+        // Start app-server daemon on demand when Codex is installed so quota is always readable (P1-16, 04-adapters §2.6)
+        if let Ok(daemon) = self.ensure_daemon(Path::new(".")).await
             && let Ok(res) = daemon
                 .rpc
                 .request("account/rateLimits/read", json!({}))
@@ -794,8 +1067,61 @@ impl HarnessAdapter for CodexAdapter {
         Ok(())
     }
 
-    async fn oneshot(&self, _req: OneShotReq) -> AdapterResult<String> {
-        Err(AdapterError::Unsupported("oneshot".to_string()))
+    async fn oneshot(&self, req: OneShotReq) -> AdapterResult<String> {
+        let env = self.last_env.lock().unwrap().clone();
+        let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        let args = vec![
+            "exec".to_string(),
+            "--json".to_string(),
+            "-s".to_string(),
+            "read-only".to_string(),
+            "--skip-git-repo-check".to_string(),
+            req.prompt,
+        ];
+        let stdout = run_cli_oneshot(&exe, &args, &req.cwd, &env, &[], req.timeout_secs).await?;
+        let mut last_assistant: Option<String> = None;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(item) = v.get("item")
+                    && matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("agent_message" | "agentMessage" | "message")
+                    )
+                    && let Some(text) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| extract_codex_message_text(item))
+                {
+                    last_assistant = Some(text);
+                } else if v.get("type").and_then(Value::as_str) == Some("response_item")
+                    && let Some(p) = v.get("payload")
+                    && p.get("role").and_then(Value::as_str) == Some("assistant")
+                    && let Some(text) = extract_codex_message_text(p)
+                    && !text.trim().is_empty()
+                {
+                    last_assistant = Some(text.trim().to_string());
+                }
+            }
+        }
+        last_assistant
+            .or_else(|| {
+                let t = stdout.trim();
+                if t.is_empty() || t.starts_with('{') {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            })
+            .ok_or_else(|| {
+                AdapterError::Protocol("codex oneshot produced no assistant message".into())
+            })
     }
 }
 
@@ -806,6 +1132,7 @@ struct CodexSession {
     route: Arc<SessionRoute>,
     config: SessionConfig,
     native_queue: Vec<QueuedMessage>,
+    interrupt_timeout: Duration,
 }
 
 #[async_trait]
@@ -872,13 +1199,30 @@ impl LiveSession for CodexSession {
                 Ok(TurnRef { turn_id })
             }
             SendMode::New => {
-                let (_, _, approval_policy, sandbox) = map_codex_mode(&self.config.mode);
+                let mode_spec = map_codex_mode(&self.config.mode);
                 let mut params = json!({
                     "threadId": self.native_id,
                     "input": codex_inputs,
-                    "approvalPolicy": approval_policy,
-                    "sandboxPolicy": { "type": sandbox },
                 });
+                if let Some(approval_policy) = mode_spec.approval_policy {
+                    params["approvalPolicy"] = Value::String(approval_policy.to_string());
+                }
+                if let Some(sandbox_policy_type) = mode_spec.sandbox_policy_type {
+                    params["sandboxPolicy"] = json!({ "type": sandbox_policy_type });
+                }
+                if let Some(collab_mode) = mode_spec.collaboration_mode {
+                    let mut settings = json!({
+                        "model": self.config.model.clone().unwrap_or_default(),
+                        "developer_instructions": Value::Null,
+                    });
+                    if let Some(ref eff) = self.config.effort {
+                        settings["reasoning_effort"] = Value::String(eff.clone());
+                    }
+                    params["collaborationMode"] = json!({
+                        "mode": collab_mode,
+                        "settings": settings,
+                    });
+                }
                 if let Some(ref model) = self.config.model {
                     params["model"] = Value::String(model.clone());
                 }
@@ -897,6 +1241,7 @@ impl LiveSession for CodexSession {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| make_id("turn"));
                 *self.route.current_turn_id.lock().unwrap() = Some(turn_id.clone());
+                self.route.record_turn(&turn_id);
                 Ok(TurnRef { turn_id })
             }
         }
@@ -933,6 +1278,37 @@ impl LiveSession for CodexSession {
                 json!({ "threadId": self.native_id, "turnId": turn_id }),
             )
             .await?;
+
+        // 5s interrupt timeout watchdog (`04-adapters.md §2.3`, `P1-16`):
+        // if `turn/completed` does not arrive within timeout, mark turn interrupted and emit `InterruptTimeout`.
+        let route = Arc::clone(&self.route);
+        let watched_turn = turn_id;
+        let timeout = self.interrupt_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let timed_out = {
+                let mut cur = route.current_turn_id.lock().unwrap();
+                if cur.as_deref() == Some(watched_turn.as_str()) {
+                    *cur = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if timed_out {
+                let _ = route.sink.send(AdapterEvent::Notice {
+                    turn_id: watched_turn.clone(),
+                    level: NoticeLevel::Warn,
+                    code: NoticeCode::InterruptTimeout,
+                    data: None,
+                });
+                let _ = route.sink.send(AdapterEvent::TurnCompleted {
+                    turn_id: watched_turn,
+                    status: TurnStatus::Interrupted,
+                    ended_at: now_ms(),
+                });
+            }
+        });
         Ok(())
     }
 
@@ -945,21 +1321,13 @@ impl LiveSession for CodexSession {
             .remove(id)
             .ok_or_else(|| AdapterError::NotFound(id.to_string()))?;
 
-        let response = if req.method == "mcpServer/elicitation/request" {
-            let action = match d.decision {
-                ApprovalOption::Deny => "decline",
-                _ => "accept",
-            };
-            json!({ "action": action })
-        } else if req.method == "item/permissions/requestApproval" {
-            let scope = match d.decision {
-                ApprovalOption::AllowTurn => "session",
-                _ => "turn",
-            };
+        let response = if req.method == "item/permissions/requestApproval" {
+            // `permissions/requestApproval` MUST ALWAYS use `scope: "turn"` (NEVER `"session"`, P1-16, 04-adapters §2.5)
             if d.decision == ApprovalOption::Deny {
                 json!({ "permissions": {}, "scope": "turn" })
             } else {
-                json!({ "permissions": { "granted": true }, "scope": scope })
+                let granted = req.requested_permissions.unwrap_or_else(|| json!({}));
+                json!({ "permissions": granted, "scope": "turn" })
             }
         } else {
             let decision = match d.decision {
@@ -994,20 +1362,66 @@ impl LiveSession for CodexSession {
             .remove(id)
             .ok_or_else(|| AdapterError::NotFound(id.to_string()))?;
 
-        let mut answers_obj = serde_json::Map::new();
-        for (qid, ans) in a.answers {
-            let mut vals = ans.options;
-            if let Some(other) = ans.other
-                && !other.is_empty()
-            {
-                vals.push(other);
+        let response_payload = if req.method == "mcpServer/elicitation/request" {
+            if a.answers.is_empty() {
+                json!({ "action": "decline" })
+            } else {
+                let mut content_obj = serde_json::Map::new();
+                let schema_props = req
+                    .elicitation_schema
+                    .as_ref()
+                    .and_then(|s| s.get("properties"))
+                    .and_then(Value::as_object);
+                for (qid, ans) in a.answers {
+                    let raw_str = if let Some(other) = ans.other
+                        && !other.is_empty()
+                    {
+                        other
+                    } else {
+                        ans.options.join(", ")
+                    };
+                    let field_ty = schema_props
+                        .and_then(|p| p.get(&qid))
+                        .and_then(|f| f.get("type"))
+                        .and_then(Value::as_str);
+                    let typed_val = match field_ty {
+                        Some("boolean") => Value::Bool(matches!(
+                            raw_str.to_ascii_lowercase().as_str(),
+                            "true" | "yes" | "1" | "on"
+                        )),
+                        Some("integer") => raw_str
+                            .parse::<i64>()
+                            .map(Value::from)
+                            .unwrap_or(Value::String(raw_str)),
+                        Some("number") => raw_str
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(serde_json::Number::from_f64)
+                            .map(Value::Number)
+                            .unwrap_or(Value::String(raw_str)),
+                        _ => Value::String(raw_str),
+                    };
+                    content_obj.insert(qid, typed_val);
+                }
+                json!({ "action": "accept", "content": Value::Object(content_obj) })
             }
-            answers_obj.insert(qid, json!({ "answers": vals }));
-        }
+        } else {
+            let mut answers_obj = serde_json::Map::new();
+            for (qid, ans) in a.answers {
+                let mut vals = ans.options;
+                if let Some(other) = ans.other
+                    && !other.is_empty()
+                {
+                    vals.push(other);
+                }
+                answers_obj.insert(qid, json!({ "answers": vals }));
+            }
+            json!({ "answers": answers_obj })
+        };
 
         self.daemon
             .rpc
-            .respond_ok(req.rpc_id, json!({ "answers": answers_obj }))
+            .respond_ok(req.rpc_id, response_payload)
             .await?;
         let _ = self.route.sink.send(AdapterEvent::QuestionResolved {
             item_id: req.item_id,
@@ -1026,9 +1440,9 @@ impl LiveSession for CodexSession {
             self.config.effort = Some(effort);
         }
         if let Some(mode) = patch.mode {
-            let (mode_id, norm, _, _) = map_codex_mode(&mode);
-            self.config.mode = mode_id.to_string();
-            self.config.norm = norm;
+            let mode_spec = map_codex_mode(&mode);
+            self.config.mode = mode_spec.id.to_string();
+            self.config.norm = mode_spec.norm;
         }
         if let Some(fast) = patch.fast {
             self.config.fast = Some(fast);
@@ -1105,17 +1519,86 @@ impl LiveSession for CodexSession {
         })
     }
 
-    async fn rewind_conversation(
-        &mut self,
-        _before_turn: &TurnRef,
-    ) -> AdapterResult<RewindOutcome> {
-        self.daemon
+    async fn rewind_conversation(&mut self, before_turn: &TurnRef) -> AdapterResult<RewindOutcome> {
+        // Compute accurate multi-turn count from tracked turn history (NEVER hardcode `1`, P1-16)
+        let mut num_turns: Option<usize> = {
+            let hist = self.route.turn_history.lock().unwrap();
+            hist.iter()
+                .position(|t| t == &before_turn.turn_id)
+                .map(|idx| hist.len() - idx)
+        };
+
+        // First try Codex 0.171.0 `thread/revert { threadId, beforeTurnId }`
+        let revert_res = self
+            .daemon
             .rpc
             .request(
-                "thread/rollback",
-                json!({ "threadId": self.native_id, "numTurns": 1 }),
+                "thread/revert",
+                json!({
+                    "threadId": self.native_id,
+                    "beforeTurnId": before_turn.turn_id,
+                }),
             )
-            .await?;
+            .await;
+
+        if let Err(err) = revert_res {
+            if is_method_unsupported_error(&err)
+                || err.to_string().to_ascii_lowercase().contains("paginated")
+            {
+                // Fall back to `thread/rollback` with accurate multi-turn `numTurns`
+                if num_turns.is_none()
+                    && let Ok(read_res) = self
+                        .daemon
+                        .rpc
+                        .request(
+                            "thread/read",
+                            json!({ "threadId": self.native_id, "includeTurns": true }),
+                        )
+                        .await
+                    && let Some(turns) = read_res
+                        .get("thread")
+                        .and_then(|t| t.get("turns"))
+                        .and_then(Value::as_array)
+                {
+                    let ids: Vec<String> = turns
+                        .iter()
+                        .filter_map(|t| {
+                            t.get("id").and_then(Value::as_str).map(ToString::to_string)
+                        })
+                        .collect();
+                    if let Some(pos) = ids.iter().position(|id| id == &before_turn.turn_id) {
+                        num_turns = Some(ids.len() - pos);
+                    }
+                }
+                let turns_to_drop = num_turns.ok_or_else(|| {
+                    AdapterError::NotFound(format!(
+                        "cannot compute rollback turn count for '{}'",
+                        before_turn.turn_id
+                    ))
+                })?;
+                self.daemon
+                    .rpc
+                    .request(
+                        "thread/rollback",
+                        json!({
+                            "threadId": self.native_id,
+                            "numTurns": turns_to_drop,
+                        }),
+                    )
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
+
+        // Prune rolled-back turns from local history
+        {
+            let mut hist = self.route.turn_history.lock().unwrap();
+            if let Some(pos) = hist.iter().position(|t| t == &before_turn.turn_id) {
+                hist.truncate(pos);
+            }
+        }
+
         let _ = self.route.sink.send(AdapterEvent::Notice {
             turn_id: self.route.active_turn_id(),
             level: NoticeLevel::Info,
@@ -1141,7 +1624,11 @@ impl LiveSession for CodexSession {
                 .and_then(Value::as_array)
         {
             for t in arr {
-                if let Some(id) = t.get("id").and_then(Value::as_str) {
+                if let Some(id) = t
+                    .get("processId")
+                    .or_else(|| t.get("id"))
+                    .and_then(Value::as_str)
+                {
                     bg.terminals.push(BgTerminal {
                         id: id.to_string(),
                         command: t
@@ -1170,14 +1657,14 @@ impl LiveSession for CodexSession {
     }
 
     async fn stop_background(&mut self, task_id: &str) -> AdapterResult<()> {
-        let _ = self
-            .daemon
+        // Use `thread/backgroundTerminals/terminate` with `processId` (NOT `clean`, P1-16)
+        self.daemon
             .rpc
             .request(
-                "thread/backgroundTerminals/clean",
-                json!({ "threadId": self.native_id, "terminalId": task_id }),
+                "thread/backgroundTerminals/terminate",
+                json!({ "threadId": self.native_id, "processId": task_id }),
             )
-            .await;
+            .await?;
         Ok(())
     }
 
@@ -1217,6 +1704,7 @@ fn handle_codex_notification(daemon: &CodexDaemon, method: &str, params: &Value)
                 .unwrap_or_else(|| make_id("turn"));
             let idx = route.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1;
             *route.current_turn_id.lock().unwrap() = Some(turn_id.clone());
+            route.record_turn(&turn_id);
             let _ = route.sink.send(AdapterEvent::TurnStarted {
                 turn_id,
                 index: idx,
@@ -1231,6 +1719,13 @@ fn handle_codex_notification(daemon: &CodexDaemon, method: &str, params: &Value)
                 .or_else(|| params.get("turnId").and_then(Value::as_str))
                 .map(ToString::to_string)
                 .unwrap_or_else(|| route.active_turn_id());
+            // Clear active turn so any 5s interrupt watchdog knows completion arrived
+            {
+                let mut cur = route.current_turn_id.lock().unwrap();
+                if cur.as_deref() == Some(turn_id.as_str()) {
+                    *cur = None;
+                }
+            }
             let status_str = params
                 .get("turn")
                 .and_then(|t| t.get("status"))
@@ -1438,8 +1933,7 @@ fn handle_codex_server_request(daemon: &CodexDaemon, rpc_id: Value, method: &str
     match method {
         "item/commandExecution/requestApproval"
         | "item/fileChange/requestApproval"
-        | "item/permissions/requestApproval"
-        | "mcpServer/elicitation/request" => {
+        | "item/permissions/requestApproval" => {
             let approval_id = make_id("apr");
             let (akind, title, body, options) = match method {
                 "item/commandExecution/requestApproval" => {
@@ -1480,23 +1974,6 @@ fn handle_codex_server_request(daemon: &CodexDaemon, rpc_id: Value, method: &str
                         ],
                     )
                 }
-                "mcpServer/elicitation/request" => {
-                    let srv = params
-                        .get("serverName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("MCP server");
-                    let msg = params
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    (
-                        ApprovalKind::Mcp,
-                        format!("MCP request: {srv}"),
-                        msg,
-                        vec![ApprovalOption::Deny, ApprovalOption::Allow],
-                    )
-                }
                 _ => {
                     let reason = params
                         .get("reason")
@@ -1522,6 +1999,8 @@ fn handle_codex_server_request(daemon: &CodexDaemon, rpc_id: Value, method: &str
                     rpc_id,
                     method: method.to_string(),
                     item_id: item_id.clone(),
+                    requested_permissions: params.get("permissions").cloned(),
+                    elicitation_schema: None,
                 },
             );
 
@@ -1534,6 +2013,107 @@ fn handle_codex_server_request(daemon: &CodexDaemon, rpc_id: Value, method: &str
                 body,
                 preview: None,
                 options,
+            });
+        }
+        "mcpServer/elicitation/request" => {
+            // Map MCP elicitation requests to `Question` items (NOT `Approval`, P1-16, 04-adapters §2.5)
+            let question_id = make_id("q");
+            let srv = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP server");
+            let msg = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Provide requested input");
+            let schema = params.get("requestedSchema").cloned();
+            let mut questions = Vec::new();
+            if let Some(props) = schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+            {
+                for (field_name, field_schema) in props {
+                    let field_title = field_schema
+                        .get("title")
+                        .or_else(|| field_schema.get("description"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(field_name);
+                    let field_type = field_schema
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("string");
+                    let mut options = Vec::new();
+                    if let Some(enum_vals) = field_schema.get("enum").and_then(Value::as_array) {
+                        for v in enum_vals {
+                            if let Some(s) = v.as_str() {
+                                options.push(QuestionOption {
+                                    id: s.to_string(),
+                                    label: s.to_string(),
+                                    desc: None,
+                                });
+                            }
+                        }
+                    } else if let Some(one_of) = field_schema.get("oneOf").and_then(Value::as_array)
+                    {
+                        for v in one_of {
+                            if let Some(c) = v.get("const").and_then(Value::as_str) {
+                                let label = v.get("title").and_then(Value::as_str).unwrap_or(c);
+                                options.push(QuestionOption {
+                                    id: c.to_string(),
+                                    label: label.to_string(),
+                                    desc: None,
+                                });
+                            }
+                        }
+                    } else if field_type == "boolean" {
+                        options.push(QuestionOption {
+                            id: "true".to_string(),
+                            label: "Yes".to_string(),
+                            desc: None,
+                        });
+                        options.push(QuestionOption {
+                            id: "false".to_string(),
+                            label: "No".to_string(),
+                            desc: None,
+                        });
+                    }
+                    let allow_other = options.is_empty();
+                    questions.push(QuestionPrompt {
+                        id: field_name.clone(),
+                        text: format!("{srv}: {field_title}"),
+                        multi: field_type == "array",
+                        allow_other,
+                        options,
+                    });
+                }
+            }
+            if questions.is_empty() {
+                questions.push(QuestionPrompt {
+                    id: "response".to_string(),
+                    text: format!("{srv}: {msg}"),
+                    multi: false,
+                    allow_other: true,
+                    options: Vec::new(),
+                });
+            }
+
+            route.pending_questions.lock().unwrap().insert(
+                question_id.clone(),
+                PendingServerReq {
+                    rpc_id,
+                    method: method.to_string(),
+                    item_id: item_id.clone(),
+                    requested_permissions: None,
+                    elicitation_schema: schema,
+                },
+            );
+
+            let _ = route.sink.send(AdapterEvent::QuestionAsked {
+                item_id,
+                turn_id,
+                question_id,
+                questions,
             });
         }
         "item/tool/requestUserInput" => {
@@ -1590,6 +2170,8 @@ fn handle_codex_server_request(daemon: &CodexDaemon, rpc_id: Value, method: &str
                     rpc_id,
                     method: method.to_string(),
                     item_id: item_id.clone(),
+                    requested_permissions: None,
+                    elicitation_schema: None,
                 },
             );
 
@@ -2024,7 +2606,7 @@ fn parse_codex_thread_meta(entry: &Value) -> Option<NativeSessionMeta> {
 }
 
 fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
-    let lines = read_jsonl_or_zstd(path).ok()?;
+    let lines = read_jsonl_or_zstd_head(path, 64).ok()?;
     let mut native_id = None;
     let mut cwd = None;
     let mut title = None;
@@ -2058,12 +2640,7 @@ fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
             .and_then(|s| s.to_str())
             .map(ToString::to_string)
     })?;
-    let mtime_ms = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_else(now_ms);
+    let mtime_ms = file_mtime_ms(path);
 
     Some(NativeSessionMeta {
         native_id: id,
@@ -2085,6 +2662,12 @@ fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
 
 pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<Vec<Item>> {
     let lines = read_jsonl_or_zstd(path)?;
+    Ok(parse_codex_rollout_entries(&lines, native_id))
+}
+
+/// Parses Codex rollout JSONL entries into Items, preserving native `id`/`call_id` so spectated
+/// and managed timelines produce identical `item.id` values with zero duplicates (`P2-05`).
+pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item> {
     let mut items = Vec::new();
     let mut seq = 0u64;
     let mut turn_idx = 0u32;
@@ -2098,6 +2681,13 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
         };
         let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
         let ts = now_ms();
+        let native_item_id = p
+            .get("id")
+            .or_else(|| p.get("call_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| stable_id("cdx", &format!("{native_id}:line:{line_idx}")));
 
         match ptype {
             "message" => {
@@ -2110,7 +2700,7 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
                     turn_idx += 1;
                     seq += 1;
                     items.push(Item {
-                        id: stable_id("cdx", &format!("{native_id}:line:{line_idx}")),
+                        id: native_item_id,
                         turn: format!("turn_{turn_idx}"),
                         seq,
                         ts,
@@ -2127,7 +2717,7 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
                 } else if role == "assistant" {
                     seq += 1;
                     items.push(Item {
-                        id: stable_id("cdx", &format!("{native_id}:line:{line_idx}")),
+                        id: native_item_id,
                         turn: format!("turn_{}", turn_idx.max(1)),
                         seq,
                         ts,
@@ -2153,7 +2743,7 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
                 if !text.is_empty() {
                     seq += 1;
                     items.push(Item {
-                        id: stable_id("cdx", &format!("{native_id}:line:{line_idx}")),
+                        id: native_item_id,
                         turn: format!("turn_{}", turn_idx.max(1)),
                         seq,
                         ts,
@@ -2179,7 +2769,7 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
                     .collect();
                 seq += 1;
                 items.push(Item {
-                    id: stable_id("cdx", &format!("{native_id}:line:{line_idx}")),
+                    id: native_item_id,
                     turn: format!("turn_{}", turn_idx.max(1)),
                     seq,
                     ts,
@@ -2200,7 +2790,7 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
         }
     }
 
-    Ok(items)
+    items
 }
 
 fn extract_codex_message_text(payload: &Value) -> Option<String> {

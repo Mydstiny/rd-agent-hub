@@ -317,10 +317,10 @@ impl HarnessAdapter for EchoAdapter {
     }
 
     async fn oneshot(&self, req: OneShotReq) -> AdapterResult<String> {
-        let first_line = req.prompt.lines().next().unwrap_or("Update changes");
+        let first_line = req.prompt.lines().next().unwrap_or("Update changes").trim();
         Ok(format!(
             "Echo oneshot: {}",
-            first_line.chars().take(60).collect::<String>()
+            first_line.chars().take(50).collect::<String>()
         ))
     }
 }
