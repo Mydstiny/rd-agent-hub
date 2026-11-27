@@ -222,10 +222,33 @@ fn main() {
 
             let _tray = tray_builder.build(app)?;
 
-            // Auto-hide popover when focus leaves (unless RD_AGENT_HUB_SHOW_WINDOW=1)
+            // Auto-hide popover when focus leaves (unless RD_AGENT_HUB_SHOW_WINDOW=1).
+            // On first run (no paired devices or no allowed roots yet), open popover immediately
+            // so the user sees the menu-bar onboarding panel instead of a silent background launch.
+            let is_first_run = monitor_rt
+                .db
+                .list_devices()
+                .map(|d| d.is_empty())
+                .unwrap_or(true)
+                || monitor_rt
+                    .list_roots()
+                    .map(|r| r.is_empty())
+                    .unwrap_or(true);
             if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
-                if show_window_on_start {
-                    position_and_show_popover(&win, None);
+                if show_window_on_start || is_first_run {
+                    let anchor = _tray.rect().ok().flatten().and_then(|rect| {
+                        match (rect.position, rect.size) {
+                            (tauri::Position::Physical(pos), tauri::Size::Physical(sz)) => Some((
+                                pos.x as f64 + sz.width as f64 / 2.0,
+                                pos.y as f64 + sz.height as f64,
+                            )),
+                            (tauri::Position::Logical(pos), tauri::Size::Logical(sz)) => {
+                                Some((pos.x + sz.width / 2.0, pos.y + sz.height))
+                            }
+                            _ => None,
+                        }
+                    });
+                    position_and_show_popover(&win, anchor);
                 }
                 let win_clone = win.clone();
                 win.on_window_event(move |event| {
