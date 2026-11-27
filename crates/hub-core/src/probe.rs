@@ -1,0 +1,278 @@
+use crate::config::{CompatMatrix, HubConfig};
+use hub_adapters::{HarnessAdapter, LoginEnv, ProbeResult};
+use hub_proto::{Capabilities, HarnessError, HarnessId, HarnessInfo, HarnessState};
+use semver::Version;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
+
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub const REAL_HARNESSES: [HarnessId; 5] = [
+    HarnessId::Codex,
+    HarnessId::Claude,
+    HarnessId::Pi,
+    HarnessId::Agy,
+    HarnessId::Dsh,
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorHarnessReport {
+    pub id: HarnessId,
+    pub installed: bool,
+    pub enabled: bool,
+    pub adapter_registered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub untested: bool,
+    pub state: HarnessState,
+}
+
+pub fn harness_binary_name(id: HarnessId) -> Option<&'static str> {
+    match id {
+        HarnessId::Codex => Some("codex"),
+        HarnessId::Claude => Some("claude"),
+        HarnessId::Pi => Some("pi"),
+        HarnessId::Agy => Some("agy"),
+        HarnessId::Dsh => Some("dsh"),
+        HarnessId::Echo => None,
+    }
+}
+
+/// Locates a binary passively using manual override -> captured PATH -> standard candidate directories.
+pub fn locate_binary(bin_name: &str, manual_path: Option<&str>, env: &LoginEnv) -> Option<PathBuf> {
+    if let Some(manual) = manual_path {
+        let p = PathBuf::from(manual);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+
+    if let Some(path_var) = env.get("PATH") {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    for dir in fallback_bin_dirs() {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".bun/bin"));
+        dirs.push(home.join(".volta/bin"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(data) = dirs::data_dir() {
+        dirs.push(data.join("npm"));
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Runs `<exe> --version` passively (5s timeout). Never triggers login or sends messages.
+pub async fn probe_binary_version(exe: &Path, env: &LoginEnv) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd.env_clear();
+    for (k, v) in env.iter() {
+        cmd.env(k, v);
+    }
+
+    let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if combined.is_empty() {
+        return None;
+    }
+
+    if let Some(ver) = parse_semver_from_output(combined) {
+        Some(ver.to_string())
+    } else {
+        combined.lines().next().map(|l| l.trim().to_string())
+    }
+}
+
+/// Extracts the first SemVer version token from `--version` output (handles prefixes like `v1.4.0`, `codex-cli 0.171.0`, `0.1.2-rc.1`).
+pub fn parse_semver_from_output(text: &str) -> Option<Version> {
+    for raw_token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let token = raw_token.trim().trim_start_matches('v');
+        if token.is_empty() || !token.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        if let Ok(ver) = Version::parse(token) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+/// Passively probes all real harnesses and any registered adapters (such as `EchoAdapter` in `dev-echo`).
+pub async fn probe_all_harnesses(
+    config: &HubConfig,
+    compat: &CompatMatrix,
+    env: &LoginEnv,
+    adapters: &HashMap<HarnessId, Arc<dyn HarnessAdapter>>,
+) -> (Vec<HarnessInfo>, Vec<DoctorHarnessReport>) {
+    let mut infos = Vec::new();
+    let mut reports = Vec::new();
+
+    for id in REAL_HARNESSES {
+        let enabled = config.is_harness_enabled(id);
+        if let Some(adapter) = adapters.get(&id) {
+            let mut pr = adapter.probe(env).await;
+            if let Some(ver_s) = pr.version.as_deref()
+                && let Some(ver) = parse_semver_from_output(ver_s)
+            {
+                pr.untested = compat.is_untested(id, &ver);
+            }
+            reports.push(DoctorHarnessReport {
+                id,
+                installed: pr.installed,
+                enabled,
+                adapter_registered: true,
+                executable: pr
+                    .executable
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                version: pr.version.clone(),
+                untested: pr.untested,
+                state: pr.state,
+            });
+            infos.push(probe_result_to_info(pr, enabled));
+        } else {
+            let bin_name = harness_binary_name(id).unwrap_or("");
+            let manual = config.manual_harness_path(id);
+            let exe = locate_binary(bin_name, manual, env);
+            let (installed, version, untested) = if let Some(ref exe_path) = exe {
+                let ver_str = probe_binary_version(exe_path, env).await;
+                let untested = ver_str
+                    .as_deref()
+                    .and_then(parse_semver_from_output)
+                    .is_some_and(|v| compat.is_untested(id, &v));
+                (true, ver_str, untested)
+            } else {
+                (false, None, false)
+            };
+            let state = HarnessState::Missing;
+            reports.push(DoctorHarnessReport {
+                id,
+                installed,
+                enabled,
+                adapter_registered: false,
+                executable: exe.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                version: version.clone(),
+                untested,
+                state,
+            });
+            infos.push(HarnessInfo {
+                id,
+                installed,
+                enabled,
+                version,
+                untested: if untested { Some(true) } else { None },
+                state,
+                error: None,
+                caps: Capabilities::default(),
+                models: None,
+            });
+        }
+    }
+
+    // Include dev-echo adapter if registered (only present under `test` or `feature = "dev-echo"`).
+    if let Some(echo_adapter) = adapters.get(&HarnessId::Echo) {
+        let enabled = config.is_harness_enabled(HarnessId::Echo);
+        let pr = echo_adapter.probe(env).await;
+        reports.push(DoctorHarnessReport {
+            id: HarnessId::Echo,
+            installed: pr.installed,
+            enabled,
+            adapter_registered: true,
+            executable: None,
+            version: pr.version.clone(),
+            untested: false,
+            state: pr.state,
+        });
+        infos.push(probe_result_to_info(pr, enabled));
+    }
+
+    (infos, reports)
+}
+
+fn probe_result_to_info(pr: ProbeResult, enabled: bool) -> HarnessInfo {
+    HarnessInfo {
+        id: pr.id,
+        installed: pr.installed,
+        enabled,
+        version: pr.version,
+        untested: if pr.untested { Some(true) } else { None },
+        state: pr.state,
+        error: pr.error.map(|code| HarnessError { code }),
+        caps: pr.caps,
+        models: if pr.models.is_empty() {
+            None
+        } else {
+            Some(pr.models)
+        },
+    }
+}
+
+pub fn has_gh_cli(env: &LoginEnv) -> bool {
+    locate_binary("gh", None, env).is_some()
+}

@@ -1,0 +1,172 @@
+use hub_proto::{HostOs, PairAddress, PairAddressKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Returns `true` only for loopback, RFC1918 private IPv4, CGNAT (100.64/10),
+/// and IPv6 ULA (`fc00::/7`). Rejects link-local (`169.254/16`, `fe80::/10`) and all public IPs
+/// (03-hub.md section 6, 07-security-privacy.md section 1).
+pub fn is_allowed_peer_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_allowed_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_allowed_ipv4(mapped);
+            }
+            is_allowed_ipv6(v6)
+        }
+    }
+}
+
+fn is_allowed_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    // Loopback 127.0.0.0/8
+    if a == 127 {
+        return true;
+    }
+    // Reject link-local 169.254.0.0/16 explicitly
+    if a == 169 && b == 254 {
+        return false;
+    }
+    // RFC1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+    if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+        return true;
+    }
+    // CGNAT / Tailscale: 100.64.0.0/10
+    if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    false
+}
+
+fn is_allowed_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback() {
+        return true;
+    }
+    let seg0 = v6.segments()[0];
+    // Reject link-local fe80::/10 explicitly
+    if (seg0 & 0xffc0) == 0xfe80 {
+        return false;
+    }
+    // ULA fc00::/7
+    (seg0 & 0xfe00) == 0xfc00
+}
+
+pub fn current_host_os() -> HostOs {
+    #[cfg(target_os = "macos")]
+    {
+        HostOs::Mac
+    }
+    #[cfg(target_os = "windows")]
+    {
+        HostOs::Win
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        HostOs::Linux
+    }
+}
+
+pub fn local_host_name() -> String {
+    if let Ok(name) = std::env::var("HOSTNAME")
+        && !name.trim().is_empty()
+    {
+        return name.trim().to_string();
+    }
+    if let Ok(name) = std::env::var("COMPUTERNAME")
+        && !name.trim().is_empty()
+    {
+        return name.trim().to_string();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("hostname").output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s.trim_end_matches(".local").to_string();
+            }
+        }
+    }
+    "RD Agent Hub".to_string()
+}
+
+/// Discovers non-loopback LAN and virtual-mesh IP addresses on this host (up to 8,
+/// ordered LAN first, then Tailscale / EasyTier / WireGuard / Other).
+pub fn discover_local_addresses() -> Vec<PairAddress> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<(u8, PairAddress)> = Vec::new();
+    let mut seen_hosts = std::collections::HashSet::new();
+
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        let ip = iface.ip();
+        if !is_allowed_peer_ip(ip) {
+            continue;
+        }
+        let host = ip.to_string();
+        if !seen_hosts.insert(host.clone()) {
+            continue;
+        }
+
+        let name_lower = iface.name.to_ascii_lowercase();
+        let (priority, kind) = classify_interface(&name_lower, ip);
+        entries.push((
+            priority,
+            PairAddress {
+                t: kind,
+                h: host,
+                d: None,
+            },
+        ));
+    }
+
+    entries.sort_by_key(|(prio, addr)| (*prio, addr.h.clone()));
+    entries.into_iter().take(8).map(|(_, a)| a).collect()
+}
+
+fn classify_interface(name_lower: &str, ip: IpAddr) -> (u8, PairAddressKind) {
+    if let IpAddr::V4(v4) = ip {
+        let [a, b, _, _] = v4.octets();
+        if a == 100 && (64..=127).contains(&b) {
+            return (1, PairAddressKind::Tailscale);
+        }
+        if name_lower.contains("easytier") || name_lower.starts_with("et") || (a == 10 && b == 126)
+        {
+            return (2, PairAddressKind::Easytier);
+        }
+        if name_lower.contains("wg") || name_lower.contains("wireguard") {
+            return (3, PairAddressKind::Wireguard);
+        }
+        if name_lower.starts_with("utun") || name_lower.starts_with("tun") {
+            return (4, PairAddressKind::Other);
+        }
+        return (0, PairAddressKind::Lan);
+    }
+    // IPv6 ULA
+    if name_lower.starts_with("utun") || name_lower.contains("tailscale") {
+        (4, PairAddressKind::Other)
+    } else {
+        (0, PairAddressKind::Lan)
+    }
+}
+
+/// Discovers local IP addresses suitable for inclusion in the Server TLS certificate SANs.
+pub fn server_cert_san_ips() -> Vec<IpAddr> {
+    let mut ips = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+    for addr in discover_local_addresses() {
+        if let Ok(ip) = addr.h.parse::<IpAddr>()
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+    }
+    ips
+}

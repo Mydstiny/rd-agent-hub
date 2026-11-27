@@ -1,70 +1,49 @@
+pub mod blobs;
+pub mod config;
+pub mod env;
+pub mod error;
+pub mod mdns;
+pub mod network;
+pub mod pairing;
+pub mod paths;
+pub mod pki;
+pub mod probe;
+pub mod runtime;
+pub mod server;
+pub mod sessions;
+pub mod storage;
+pub mod ws_session;
+
+pub use config::{CompatMatrix, HarnessConfigEntry, HubConfig, ModulesConfig};
+pub use error::{HubError, HubResult};
 pub use hub_adapters::HarnessAdapter;
-use hub_proto::{DEFAULT_MAX_MANAGED_SESSIONS, DEFAULT_PORT, NormMode, QueueMode};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+pub use mdns::MdnsAdvertiser;
+pub use paths::HubPaths;
+pub use pki::{PkiManager, compute_sas};
+pub use runtime::{HubRuntime, RuntimeTuning};
+pub use server::{RunningServer, start_server};
 
-/// Persistent Hub configuration (`config.toml`, 03-hub.md section 21).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubConfig {
-    pub port: u16,
-    pub paused: bool,
-    pub cap: NormMode,
-    pub default_mode: NormMode,
-    pub default_worktree: bool,
-    pub discovery_pairing: bool,
-    pub worktree_dir: String,
-    pub log_level: String,
-    pub language: String,
-    pub max_managed_sessions: usize,
-    pub queue_mode: QueueMode,
-    pub modules: ModulesConfig,
-    #[serde(default)]
-    pub harness: BTreeMap<String, HarnessConfigEntry>,
-}
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModulesConfig {
-    pub text_helper: bool,
-}
+/// Initializes daily-rolling file logging inside `paths.logs_dir()` plus stderr output (03-hub.md section 18).
+pub fn init_logging(paths: &HubPaths, level: &str) -> Option<WorkerGuard> {
+    let _ = paths.ensure_and_validate();
+    let file_appender = tracing_appender::rolling::daily(paths.logs_dir(), "hub.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarnessConfigEntry {
-    pub enabled: bool,
-    pub path: String,
-}
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(non_blocking)
+                .with_ansi(false),
+        )
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .try_init();
 
-impl Default for HubConfig {
-    fn default() -> Self {
-        Self {
-            port: DEFAULT_PORT,
-            paused: false,
-            cap: NormMode::AutoEdit,
-            default_mode: NormMode::AutoEdit,
-            default_worktree: true,
-            discovery_pairing: true,
-            worktree_dir: "~/.rd-agent-hub/worktrees".to_string(),
-            log_level: "info".to_string(),
-            language: "system".to_string(),
-            max_managed_sessions: DEFAULT_MAX_MANAGED_SESSIONS,
-            queue_mode: QueueMode::Hub,
-            modules: ModulesConfig { text_helper: true },
-            harness: BTreeMap::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_config_round_trips_toml() {
-        let cfg = HubConfig::default();
-        let text = toml::to_string_pretty(&cfg).unwrap();
-        let parsed: HubConfig = toml::from_str(&text).unwrap();
-        assert_eq!(parsed, cfg);
-        assert_eq!(parsed.port, 9450);
-        assert_eq!(parsed.cap, NormMode::AutoEdit);
-        assert_eq!(parsed.queue_mode, QueueMode::Hub);
-    }
+    Some(guard)
 }

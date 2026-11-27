@@ -1,0 +1,1685 @@
+use crate::error::{HubError, HubResult};
+use crate::paths::enforce_file_mode_0600;
+use hub_proto::{
+    BlobRef, DeviceKind, DeviceRole, ErrorBody, EventKind, HarnessId, Item, NormMode, OpState,
+    Project, Quota, SendInput, SessionControl, SessionStatus, SessionSummary, Turn, TurnStatus,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const EVENT_RETENTION_MAX_ROWS: usize = 50_000;
+pub const EVENT_RETENTION_MAX_AGE_MS: i64 = 48 * 3600 * 1000;
+pub const EVENT_RETENTION_MAX_BYTES: usize = 128 * 1024 * 1024;
+pub const RECEIPT_RETENTION_MAX_AGE_MS: i64 = 24 * 3600 * 1000;
+pub const RECEIPT_RETENTION_MAX_PER_DEVICE: usize = 5_000;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub fingerprint: String,
+    pub expires_at: i64,
+    pub next_fingerprint: Option<String>,
+    pub next_expires_at: Option<i64>,
+    pub role: DeviceRole,
+    pub cap: Option<NormMode>,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredEvent {
+    pub seq: u64,
+    pub ts: i64,
+    pub kind: EventKind,
+    pub sid: Option<String>,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiptRecord {
+    pub device_id: String,
+    pub op: String,
+    pub method: String,
+    pub params_hash: String,
+    pub state: OpState,
+    pub result_json: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueRow {
+    pub id: String,
+    pub sid: String,
+    pub device_id: String,
+    pub input: SendInput,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectRow {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub root: String,
+    pub last_active_at: i64,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub sid: String,
+    pub harness: HarnessId,
+    pub native_id: String,
+    pub project_id: String,
+    pub summary: SessionSummary,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobRow {
+    pub id: String,
+    pub mime: String,
+    pub size: u64,
+    pub name: Option<String>,
+    pub created_at: i64,
+    pub ref_count: i64,
+    pub upload_state: String,
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> HubResult<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if user_version > CURRENT_SCHEMA_VERSION {
+            return Err(HubError::UnsupportedSchemaVersion {
+                found: user_version,
+                max_supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        if user_version < 1 {
+            migrate_v1(&conn)?;
+        }
+
+        // Convert any orphaned in-flight receipts from a prior crash/restart to `unknown` (02-protocol.md section 5.3).
+        conn.execute(
+            "UPDATE receipts SET state = 'unknown' WHERE state = 'running'",
+            [],
+        )?;
+
+        enforce_file_mode_0600(path)?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn schema_version(&self) -> HubResult<u32> {
+        let conn = self.conn.lock().unwrap();
+        let v: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        Ok(v)
+    }
+
+    pub fn journal_mode(&self) -> HubResult<String> {
+        let conn = self.conn.lock().unwrap();
+        let m: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        Ok(m)
+    }
+
+    pub fn table_names(&self) -> HubResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // --- meta ---
+
+    pub fn get_meta(&self, key: &str) -> HubResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // --- devices ---
+
+    pub fn insert_device(&self, dev: &DeviceRecord) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO devices (
+                id, name, kind, fingerprint, expires_at,
+                next_fingerprint, next_expires_at, role, cap,
+                created_at, last_seen_at, revoked
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                dev.id,
+                dev.name,
+                encode_device_kind(dev.kind),
+                dev.fingerprint,
+                dev.expires_at,
+                dev.next_fingerprint,
+                dev.next_expires_at,
+                encode_device_role(dev.role),
+                dev.cap.map(encode_norm_mode),
+                dev.created_at,
+                dev.last_seen_at,
+                if dev.revoked { 1i64 } else { 0i64 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_active_devices(&self) -> HubResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM devices WHERE revoked = 0", [], |r| {
+            r.get(0)
+        })?;
+        Ok(n as usize)
+    }
+
+    pub fn list_devices(&self) -> HubResult<Vec<DeviceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, fingerprint, expires_at,
+                    next_fingerprint, next_expires_at, role, cap,
+                    created_at, last_seen_at, revoked
+             FROM devices ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_device_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_device(&self, id: &str) -> HubResult<Option<DeviceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let dev = conn
+            .query_row(
+                "SELECT id, name, kind, fingerprint, expires_at,
+                        next_fingerprint, next_expires_at, role, cap,
+                        created_at, last_seen_at, revoked
+                 FROM devices WHERE id = ?1",
+                [id],
+                map_device_row,
+            )
+            .optional()?;
+        Ok(dev)
+    }
+
+    /// Looks up a device by either its active `fingerprint` or pending `next_fingerprint`.
+    /// Returns `(device, matched_next_fingerprint)`.
+    pub fn find_device_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> HubResult<Option<(DeviceRecord, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        let dev = conn
+            .query_row(
+                "SELECT id, name, kind, fingerprint, expires_at,
+                        next_fingerprint, next_expires_at, role, cap,
+                        created_at, last_seen_at, revoked
+                 FROM devices WHERE fingerprint = ?1 OR next_fingerprint = ?1",
+                [fingerprint],
+                map_device_row,
+            )
+            .optional()?;
+        Ok(dev.map(|d| {
+            let is_next = d.next_fingerprint.as_deref() == Some(fingerprint);
+            (d, is_next)
+        }))
+    }
+
+    pub fn set_device_next_cert(
+        &self,
+        device_id: &str,
+        next_fingerprint: &str,
+        next_expires_at: i64,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE devices SET next_fingerprint = ?1, next_expires_at = ?2 WHERE id = ?3",
+            params![next_fingerprint, next_expires_at, device_id],
+        )?;
+        Ok(())
+    }
+
+    /// Promotes `next_fingerprint` to `fingerprint` once the renewed certificate completes `hub.hello`.
+    pub fn promote_device_next_cert(&self, device_id: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE devices
+             SET fingerprint = next_fingerprint,
+                 expires_at = next_expires_at,
+                 next_fingerprint = NULL,
+                 next_expires_at = NULL
+             WHERE id = ?1 AND next_fingerprint IS NOT NULL AND next_expires_at IS NOT NULL",
+            [device_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn touch_device_last_seen(&self, device_id: &str, ts_ms: i64) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+            params![ts_ms, device_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_device(&self, device_id: &str, name: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE devices SET name = ?1 WHERE id = ?2",
+            params![name, device_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_device_role_and_cap(
+        &self,
+        device_id: &str,
+        role: DeviceRole,
+        cap: Option<NormMode>,
+    ) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE devices SET role = ?1, cap = ?2 WHERE id = ?3",
+            params![
+                encode_device_role(role),
+                cap.map(encode_norm_mode),
+                device_id
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_device_expires_at(&self, device_id: &str, expires_at: i64) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE devices SET expires_at = ?1 WHERE id = ?2",
+            params![expires_at, device_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE devices SET revoked = 1 WHERE id = ?1 AND revoked = 0",
+            [device_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    // --- invites ---
+
+    /// Replaces any existing invite with a single new hashed invite (02-protocol.md section 4.1).
+    pub fn replace_invite(&self, code_hash: &str, expires_at_secs: i64) -> HubResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM invites", [])?;
+        tx.execute(
+            "INSERT INTO invites (code_hash, expires_at) VALUES (?1, ?2)",
+            params![code_hash, expires_at_secs],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically looks up and burns an invite code hash.
+    /// Returns `Ok(Some(true))` if valid and burned, `Ok(Some(false))` if found but expired (also deleted),
+    /// and `Ok(None)` if unknown.
+    pub fn consume_invite(&self, code_hash: &str, now_secs_i64: i64) -> HubResult<Option<bool>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let expires_at: Option<i64> = tx
+            .query_row(
+                "SELECT expires_at FROM invites WHERE code_hash = ?1",
+                [code_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(exp) = expires_at else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM invites WHERE code_hash = ?1", [code_hash])?;
+        tx.commit()?;
+        Ok(Some(exp >= now_secs_i64))
+    }
+
+    // --- roots ---
+
+    pub fn add_root(&self, canonical_path: &str, added_at: i64) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO roots (path, added_at) VALUES (?1, ?2)",
+            params![canonical_path, added_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_root(&self, canonical_path: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM roots WHERE path = ?1", [canonical_path])?;
+        Ok(n > 0)
+    }
+
+    pub fn list_roots(&self) -> HubResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT path FROM roots ORDER BY added_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- projects ---
+
+    pub fn upsert_project(&self, p: &ProjectRow) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, path, name, root, last_active_at, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET
+               name = excluded.name,
+               root = excluded.root,
+               last_active_at = MAX(projects.last_active_at, excluded.last_active_at),
+               hidden = excluded.hidden",
+            params![
+                p.id,
+                p.path,
+                p.name,
+                p.root,
+                p.last_active_at,
+                if p.hidden { 1i64 } else { 0i64 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project(&self, id: &str) -> HubResult<Option<ProjectRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, path, name, root, last_active_at, hidden FROM projects WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(ProjectRow {
+                        id: r.get(0)?,
+                        path: r.get(1)?,
+                        name: r.get(2)?,
+                        root: r.get(3)?,
+                        last_active_at: r.get(4)?,
+                        hidden: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn find_project_by_path(&self, canonical_path: &str) -> HubResult<Option<ProjectRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, path, name, root, last_active_at, hidden FROM projects WHERE path = ?1",
+                [canonical_path],
+                |r| {
+                    Ok(ProjectRow {
+                        id: r.get(0)?,
+                        path: r.get(1)?,
+                        name: r.get(2)?,
+                        root: r.get(3)?,
+                        last_active_at: r.get(4)?,
+                        hidden: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_projects(&self) -> HubResult<Vec<ProjectRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, path, name, root, last_active_at, hidden
+             FROM projects WHERE hidden = 0 ORDER BY last_active_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProjectRow {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                name: r.get(2)?,
+                root: r.get(3)?,
+                last_active_at: r.get(4)?,
+                hidden: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // --- sessions ---
+
+    pub fn upsert_session(
+        &self,
+        native_id: &str,
+        summary: &SessionSummary,
+        archived: bool,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let config_json = serde_json::to_string(&summary.config)?;
+        let usage_json = summary
+            .usage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let worktree_json = summary
+            .worktree
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let summary_json = serde_json::to_string(summary)?;
+
+        conn.execute(
+            "INSERT INTO sessions (
+                sid, harness, native_id, project_id, title, status, control, origin,
+                created_at, updated_at, turn_count, config_json, usage_json,
+                worktree_json, archived, summary_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(sid) DO UPDATE SET
+                title = excluded.title,
+                status = excluded.status,
+                control = excluded.control,
+                updated_at = excluded.updated_at,
+                turn_count = excluded.turn_count,
+                config_json = excluded.config_json,
+                usage_json = excluded.usage_json,
+                worktree_json = excluded.worktree_json,
+                archived = excluded.archived,
+                summary_json = excluded.summary_json",
+            params![
+                summary.sid,
+                encode_harness_id(summary.harness),
+                native_id,
+                summary.project.id,
+                summary.title,
+                encode_session_status(summary.status),
+                encode_session_control(summary.control),
+                encode_session_origin(summary.origin),
+                summary.created_at,
+                summary.updated_at,
+                summary.turn_count as i64,
+                config_json,
+                usage_json,
+                worktree_json,
+                if archived { 1i64 } else { 0i64 },
+                summary_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, sid: &str) -> HubResult<Option<SessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT sid, harness, native_id, project_id, summary_json, archived
+                 FROM sessions WHERE sid = ?1",
+                [sid],
+                |r| {
+                    let harness_str: String = r.get(1)?;
+                    let summary_json: String = r.get(4)?;
+                    let archived = r.get::<_, i64>(5)? != 0;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        harness_str,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        summary_json,
+                        archived,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((sid, harness_str, native_id, project_id, summary_json, archived)) => {
+                let summary: SessionSummary = serde_json::from_str(&summary_json)?;
+                Ok(Some(SessionRow {
+                    sid,
+                    harness: decode_harness_id(&harness_str),
+                    native_id,
+                    project_id,
+                    summary,
+                    archived,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_sessions(&self) -> HubResult<Vec<SessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sid, harness, native_id, project_id, summary_json, archived
+             FROM sessions ORDER BY updated_at DESC",
+        )?;
+        let raw_rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in raw_rows {
+            let (sid, harness_str, native_id, project_id, summary_json, archived) = row?;
+            let summary: SessionSummary = serde_json::from_str(&summary_json)?;
+            out.push(SessionRow {
+                sid,
+                harness: decode_harness_id(&harness_str),
+                native_id,
+                project_id,
+                summary,
+                archived,
+            });
+        }
+        Ok(out)
+    }
+
+    // --- turns & items ---
+
+    pub fn upsert_turn(&self, sid: &str, turn: &Turn) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO turns (id, sid, idx, started_at, ended_at, status, checkpoint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               ended_at = excluded.ended_at,
+               status = excluded.status,
+               checkpoint = excluded.checkpoint",
+            params![
+                turn.id,
+                sid,
+                turn.index as i64,
+                turn.started_at,
+                turn.ended_at,
+                encode_turn_status(turn.status),
+                turn.checkpoint,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_turns(&self, sid: &str) -> HubResult<Vec<Turn>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, idx, started_at, ended_at, status, checkpoint
+             FROM turns WHERE sid = ?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt.query_map([sid], |r| {
+            let status_s: String = r.get(4)?;
+            Ok(Turn {
+                id: r.get(0)?,
+                index: r.get::<_, i64>(1)? as u32,
+                started_at: r.get(2)?,
+                ended_at: r.get(3)?,
+                status: decode_turn_status(&status_s),
+                checkpoint: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_item(&self, sid: &str, item: &Item) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let body_json = serde_json::to_string(item)?;
+        let kind = item_kind_str(item);
+        let status = encode_item_status(item.status);
+        conn.execute(
+            "INSERT INTO items (id, sid, turn, seq, kind, status, agent, ts, body_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               body_json = excluded.body_json",
+            params![
+                item.id,
+                sid,
+                item.turn,
+                item.seq as i64,
+                kind,
+                status,
+                item.agent,
+                item.ts,
+                body_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_item(&self, item_id: &str) -> HubResult<Option<Item>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body_json FROM items WHERE id = ?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_items(
+        &self,
+        sid: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+        tail_only: bool,
+    ) -> HubResult<(Vec<Item>, bool)> {
+        let conn = self.conn.lock().unwrap();
+        if tail_only {
+            let mut stmt = conn.prepare(
+                "SELECT body_json FROM items
+                 WHERE sid = ?1 AND status = 'running'
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map([sid], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for raw in rows {
+                out.push(serde_json::from_str(&raw?)?);
+            }
+            return Ok((out, false));
+        }
+
+        let fetch_limit = (limit.max(1) + 1) as i64;
+        let mut raw_items = Vec::new();
+        if let Some(before) = before_seq {
+            let mut stmt = conn.prepare(
+                "SELECT body_json FROM items
+                 WHERE sid = ?1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![sid, before as i64, fetch_limit], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for r in rows {
+                raw_items.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT body_json FROM items
+                 WHERE sid = ?1
+                 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![sid, fetch_limit], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                raw_items.push(r?);
+            }
+        }
+
+        let more = raw_items.len() > limit;
+        if more {
+            raw_items.truncate(limit);
+        }
+        raw_items.reverse();
+        let mut out = Vec::with_capacity(raw_items.len());
+        for raw in raw_items {
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok((out, more))
+    }
+
+    pub fn list_all_items(&self, sid: &str) -> HubResult<Vec<Item>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT body_json FROM items WHERE sid = ?1 ORDER BY seq ASC")?;
+        let rows = stmt.query_map([sid], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            out.push(serde_json::from_str(&raw?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn next_item_seq(&self, sid: &str) -> HubResult<u64> {
+        let conn = self.conn.lock().unwrap();
+        let max_seq: Option<i64> =
+            conn.query_row("SELECT MAX(seq) FROM items WHERE sid = ?1", [sid], |r| {
+                r.get(0)
+            })?;
+        Ok(max_seq.unwrap_or(0) as u64 + 1)
+    }
+
+    // --- queue ---
+
+    pub fn enqueue_message(
+        &self,
+        id: &str,
+        sid: &str,
+        device_id: &str,
+        input: &SendInput,
+        created_at: i64,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let input_json = serde_json::to_string(input)?;
+        conn.execute(
+            "INSERT INTO queue (id, sid, device_id, input_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, sid, device_id, input_json, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_queue(&self, sid: &str) -> HubResult<Vec<QueueRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, sid, device_id, input_json, created_at
+             FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([sid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, sid, device_id, input_json, created_at) = row?;
+            let input: SendInput = serde_json::from_str(&input_json)?;
+            out.push(QueueRow {
+                id,
+                sid,
+                device_id,
+                input,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn pop_oldest_queue(&self, sid: &str) -> HubResult<Option<QueueRow>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT id, sid, device_id, input_json, created_at
+                 FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                [sid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((id, sid, device_id, input_json, created_at)) => {
+                tx.execute("DELETE FROM queue WHERE id = ?1", [&id])?;
+                tx.commit()?;
+                let input: SendInput = serde_json::from_str(&input_json)?;
+                Ok(Some(QueueRow {
+                    id,
+                    sid,
+                    device_id,
+                    input,
+                    created_at,
+                }))
+            }
+            None => {
+                tx.commit()?;
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn remove_queue_item(&self, sid: &str, id: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM queue WHERE sid = ?1 AND id = ?2",
+            params![sid, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn count_queue(&self, sid: &str) -> HubResult<u32> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM queue WHERE sid = ?1", [sid], |r| {
+            r.get(0)
+        })?;
+        Ok(n as u32)
+    }
+
+    // --- events ---
+
+    pub fn current_event_seq(&self) -> HubResult<u64> {
+        let conn = self.conn.lock().unwrap();
+        let seq = conn
+            .query_row("SELECT value FROM meta WHERE key = 'event_seq'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(seq)
+    }
+
+    pub fn append_event(
+        &self,
+        kind: EventKind,
+        sid: Option<&str>,
+        body: &Value,
+        ts: i64,
+    ) -> HubResult<StoredEvent> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cur: u64 = tx
+            .query_row("SELECT value FROM meta WHERE key = 'event_seq'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next = cur + 1;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('event_seq', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [next.to_string()],
+        )?;
+        let kind_str = serde_json::to_value(kind)?
+            .as_str()
+            .unwrap_or("sync.reset")
+            .to_string();
+        let body_json = serde_json::to_string(body)?;
+        tx.execute(
+            "INSERT INTO events (seq, ts, kind, sid, body_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![next as i64, ts, kind_str, sid, body_json],
+        )?;
+        tx.commit()?;
+
+        Ok(StoredEvent {
+            seq: next,
+            ts,
+            kind,
+            sid: sid.map(ToString::to_string),
+            body: body.clone(),
+        })
+    }
+
+    /// Prunes the persistent event log to enforce max rows, max age, and max byte size
+    /// (02-protocol.md section 5.4).
+    pub fn prune_events(
+        &self,
+        max_rows: usize,
+        max_age_ms: i64,
+        max_bytes: usize,
+        now: i64,
+    ) -> HubResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+
+        // 1. Age cutoff
+        let cutoff = now.saturating_sub(max_age_ms);
+        deleted += tx.execute("DELETE FROM events WHERE ts < ?1", [cutoff])?;
+
+        // 2. Max rows cutoff
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        if count as usize > max_rows {
+            let excess = count - max_rows as i64;
+            deleted += tx.execute(
+                "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY seq ASC LIMIT ?1)",
+                [excess],
+            )?;
+        }
+
+        // 3. Max byte size cutoff
+        let total_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(body_json AS BLOB)) + LENGTH(CAST(kind AS BLOB)) + 32), 0) FROM events",
+            [],
+            |r| r.get(0),
+        )?;
+        if total_bytes as usize > max_bytes {
+            let mut to_remove = total_bytes as usize - max_bytes;
+            let mut seqs_to_delete = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, LENGTH(CAST(body_json AS BLOB)) + LENGTH(CAST(kind AS BLOB)) + 32
+                     FROM events ORDER BY seq ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let seq: i64 = row.get(0)?;
+                    let sz: i64 = row.get(1)?;
+                    seqs_to_delete.push(seq);
+                    if sz as usize >= to_remove {
+                        break;
+                    }
+                    to_remove -= sz as usize;
+                }
+            }
+            if let Some(&max_del_seq) = seqs_to_delete.last() {
+                deleted += tx.execute("DELETE FROM events WHERE seq <= ?1", [max_del_seq])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Checks whether resuming from `since_seq` is possible without gaps, and if so returns
+    /// all stored events with `seq > since_seq`.
+    pub fn events_since(&self, since_seq: u64) -> HubResult<Option<Vec<StoredEvent>>> {
+        let conn = self.conn.lock().unwrap();
+        let current_seq: u64 = conn
+            .query_row("SELECT value FROM meta WHERE key = 'event_seq'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+
+        if since_seq > current_seq {
+            return Ok(None);
+        }
+        if since_seq == current_seq {
+            return Ok(Some(Vec::new()));
+        }
+
+        let min_seq: Option<i64> =
+            conn.query_row("SELECT MIN(seq) FROM events", [], |r| r.get(0))?;
+        let Some(min_seq) = min_seq else {
+            // Current seq > since_seq, yet event log is empty -> events were evicted!
+            return Ok(None);
+        };
+
+        // All events (since_seq + 1 ..= current_seq) must still be present.
+        if (min_seq as u64) > since_seq + 1 {
+            return Ok(None);
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT seq, ts, kind, sid, body_json FROM events WHERE seq > ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([since_seq as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, ts, kind_str, sid, body_json) = row?;
+            let kind: EventKind = serde_json::from_value(Value::String(kind_str))?;
+            let body: Value = serde_json::from_str(&body_json)?;
+            out.push(StoredEvent {
+                seq,
+                ts,
+                kind,
+                sid,
+                body,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    // --- receipts ---
+
+    pub fn get_receipt(&self, device_id: &str, op: &str) -> HubResult<Option<ReceiptRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT device_id, op, method, params_hash, state, result_json, created_at
+                 FROM receipts WHERE device_id = ?1 AND op = ?2",
+                params![device_id, op],
+                |r| {
+                    let state_str: String = r.get(4)?;
+                    Ok(ReceiptRecord {
+                        device_id: r.get(0)?,
+                        op: r.get(1)?,
+                        method: r.get(2)?,
+                        params_hash: r.get(3)?,
+                        state: decode_op_state(&state_str),
+                        result_json: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn insert_running_receipt(
+        &self,
+        device_id: &str,
+        op: &str,
+        method: &str,
+        params_hash: &str,
+        created_at: i64,
+    ) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO receipts (device_id, op, method, params_hash, state, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', NULL, ?5)",
+            params![device_id, op, method, params_hash, created_at],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn complete_receipt_done(
+        &self,
+        device_id: &str,
+        op: &str,
+        result: &Value,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(result)?;
+        conn.execute(
+            "UPDATE receipts SET state = 'done', result_json = ?1 WHERE device_id = ?2 AND op = ?3",
+            params![json, device_id, op],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_receipt_failed(
+        &self,
+        device_id: &str,
+        op: &str,
+        error: &ErrorBody,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(error)?;
+        conn.execute(
+            "UPDATE receipts SET state = 'failed', result_json = ?1 WHERE device_id = ?2 AND op = ?3",
+            params![json, device_id, op],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_receipts(
+        &self,
+        device_id: &str,
+        max_age_ms: i64,
+        max_per_device: usize,
+        now: i64,
+    ) -> HubResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cutoff = now.saturating_sub(max_age_ms);
+        let mut deleted = tx.execute(
+            "DELETE FROM receipts WHERE created_at < ?1 AND state != 'running'",
+            [cutoff],
+        )?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM receipts WHERE device_id = ?1",
+            [device_id],
+            |r| r.get(0),
+        )?;
+        if count as usize > max_per_device {
+            let excess = count - max_per_device as i64;
+            deleted += tx.execute(
+                "DELETE FROM receipts WHERE rowid IN (
+                    SELECT rowid FROM receipts
+                    WHERE device_id = ?1 AND state != 'running'
+                    ORDER BY created_at ASC, rowid ASC
+                    LIMIT ?2
+                 )",
+                params![device_id, excess],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    // --- blobs ---
+
+    pub fn upsert_blob(&self, blob: &BlobRow) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO blobs (id, mime, size, name, created_at, ref_count, upload_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               mime = excluded.mime,
+               size = excluded.size,
+               name = COALESCE(excluded.name, blobs.name),
+               upload_state = excluded.upload_state",
+            params![
+                blob.id,
+                blob.mime,
+                blob.size as i64,
+                blob.name,
+                blob.created_at,
+                blob.ref_count,
+                blob.upload_state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_blob(&self, id: &str) -> HubResult<Option<BlobRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, mime, size, name, created_at, ref_count, upload_state
+                 FROM blobs WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(BlobRow {
+                        id: r.get(0)?,
+                        mime: r.get(1)?,
+                        size: r.get::<_, i64>(2)? as u64,
+                        name: r.get(3)?,
+                        created_at: r.get(4)?,
+                        ref_count: r.get(5)?,
+                        upload_state: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn increment_blob_ref(&self, id: &str) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE blobs SET ref_count = ref_count + 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    // --- quotas & usage_daily ---
+
+    pub fn upsert_quota(&self, quota: &Quota) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let body_json = serde_json::to_string(quota)?;
+        conn.execute(
+            "INSERT INTO quotas (harness, body_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(harness) DO UPDATE SET body_json = excluded.body_json, updated_at = excluded.updated_at",
+            params![encode_harness_id(quota.harness), body_json, quota.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_quotas(&self) -> HubResult<Vec<Quota>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT body_json FROM quotas ORDER BY harness ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            out.push(serde_json::from_str(&raw?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_daily_usage(
+        &self,
+        harness: HarnessId,
+        day: &str,
+        tokens: u64,
+        cost: f64,
+    ) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO usage_daily (harness, day, tokens, cost) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(harness, day) DO UPDATE SET
+               tokens = usage_daily.tokens + excluded.tokens,
+               cost = usage_daily.cost + excluded.cost",
+            params![encode_harness_id(harness), day, tokens as i64, cost],
+        )?;
+        Ok(())
+    }
+}
+
+/// Idempotent v1 schema migration creating all 16 tables from 03-hub.md section 5.
+fn migrate_v1(conn: &Connection) -> HubResult<()> {
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS devices (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             fingerprint TEXT NOT NULL UNIQUE,
+             expires_at INTEGER NOT NULL,
+             next_fingerprint TEXT UNIQUE,
+             next_expires_at INTEGER,
+             role TEXT NOT NULL,
+             cap TEXT,
+             created_at INTEGER NOT NULL,
+             last_seen_at INTEGER NOT NULL,
+             revoked INTEGER NOT NULL DEFAULT 0
+         );
+
+         CREATE TABLE IF NOT EXISTS invites (
+             code_hash TEXT PRIMARY KEY,
+             expires_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS roots (
+             path TEXT PRIMARY KEY,
+             added_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS projects (
+             id TEXT PRIMARY KEY,
+             path TEXT NOT NULL UNIQUE,
+             name TEXT NOT NULL,
+             root TEXT NOT NULL,
+             last_active_at INTEGER NOT NULL,
+             hidden INTEGER NOT NULL DEFAULT 0
+         );
+
+         CREATE TABLE IF NOT EXISTS sessions (
+             sid TEXT PRIMARY KEY,
+             harness TEXT NOT NULL,
+             native_id TEXT NOT NULL,
+             project_id TEXT NOT NULL,
+             title TEXT NOT NULL,
+             status TEXT NOT NULL,
+             control TEXT NOT NULL,
+             origin TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             turn_count INTEGER NOT NULL DEFAULT 0,
+             config_json TEXT NOT NULL,
+             usage_json TEXT,
+             worktree_json TEXT,
+             archived INTEGER NOT NULL DEFAULT 0,
+             summary_json TEXT NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_harness_native
+             ON sessions(harness, native_id);
+
+         CREATE TABLE IF NOT EXISTS turns (
+             id TEXT PRIMARY KEY,
+             sid TEXT NOT NULL,
+             idx INTEGER NOT NULL,
+             started_at INTEGER NOT NULL,
+             ended_at INTEGER,
+             status TEXT NOT NULL,
+             checkpoint TEXT,
+             FOREIGN KEY(sid) REFERENCES sessions(sid) ON DELETE CASCADE
+         );
+
+         CREATE TABLE IF NOT EXISTS items (
+             id TEXT PRIMARY KEY,
+             sid TEXT NOT NULL,
+             turn TEXT NOT NULL,
+             seq INTEGER NOT NULL,
+             kind TEXT NOT NULL,
+             status TEXT NOT NULL,
+             agent TEXT,
+             ts INTEGER NOT NULL,
+             body_json TEXT NOT NULL,
+             FOREIGN KEY(sid) REFERENCES sessions(sid) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_items_sid_seq ON items(sid, seq);
+
+         CREATE TABLE IF NOT EXISTS queue (
+             id TEXT PRIMARY KEY,
+             sid TEXT NOT NULL,
+             device_id TEXT NOT NULL,
+             input_json TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             FOREIGN KEY(sid) REFERENCES sessions(sid) ON DELETE CASCADE
+         );
+
+         CREATE TABLE IF NOT EXISTS events (
+             seq INTEGER PRIMARY KEY,
+             ts INTEGER NOT NULL,
+             kind TEXT NOT NULL,
+             sid TEXT,
+             body_json TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS receipts (
+             device_id TEXT NOT NULL,
+             op TEXT NOT NULL,
+             method TEXT NOT NULL,
+             params_hash TEXT NOT NULL,
+             state TEXT NOT NULL,
+             result_json TEXT,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY(device_id, op)
+         );
+
+         CREATE TABLE IF NOT EXISTS blobs (
+             id TEXT PRIMARY KEY,
+             mime TEXT NOT NULL,
+             size INTEGER NOT NULL,
+             name TEXT,
+             created_at INTEGER NOT NULL,
+             ref_count INTEGER NOT NULL DEFAULT 0,
+             upload_state TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS checkpoints (
+             id TEXT PRIMARY KEY,
+             sid TEXT NOT NULL,
+             turn TEXT NOT NULL,
+             commit_sha TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             files INTEGER NOT NULL DEFAULT 0,
+             kind TEXT NOT NULL,
+             FOREIGN KEY(sid) REFERENCES sessions(sid) ON DELETE CASCADE
+         );
+
+         CREATE TABLE IF NOT EXISTS quotas (
+             harness TEXT PRIMARY KEY,
+             body_json TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS usage_daily (
+             harness TEXT NOT NULL,
+             day TEXT NOT NULL,
+             tokens INTEGER NOT NULL DEFAULT 0,
+             cost REAL NOT NULL DEFAULT 0.0,
+             PRIMARY KEY(harness, day)
+         );
+
+         CREATE TABLE IF NOT EXISTS text_bindings (
+             id TEXT PRIMARY KEY,
+             device_id TEXT NOT NULL,
+             protocol TEXT NOT NULL,
+             connection_key TEXT NOT NULL,
+             display_id INTEGER NOT NULL,
+             frame_width INTEGER NOT NULL,
+             frame_height INTEGER NOT NULL,
+             desktop_binding TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+
+         PRAGMA user_version = 1;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
+fn map_device_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
+    let kind_s: String = r.get(2)?;
+    let role_s: String = r.get(7)?;
+    let cap_s: Option<String> = r.get(8)?;
+    Ok(DeviceRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        kind: decode_device_kind(&kind_s),
+        fingerprint: r.get(3)?,
+        expires_at: r.get(4)?,
+        next_fingerprint: r.get(5)?,
+        next_expires_at: r.get(6)?,
+        role: decode_device_role(&role_s),
+        cap: cap_s.as_deref().map(decode_norm_mode),
+        created_at: r.get(9)?,
+        last_seen_at: r.get(10)?,
+        revoked: r.get::<_, i64>(11)? != 0,
+    })
+}
+
+pub fn encode_device_kind(k: DeviceKind) -> &'static str {
+    match k {
+        DeviceKind::Phone => "phone",
+        DeviceKind::Tablet => "tablet",
+        DeviceKind::Pc => "pc",
+    }
+}
+
+fn decode_device_kind(s: &str) -> DeviceKind {
+    match s {
+        "tablet" => DeviceKind::Tablet,
+        "pc" => DeviceKind::Pc,
+        _ => DeviceKind::Phone,
+    }
+}
+
+pub fn encode_device_role(r: DeviceRole) -> &'static str {
+    match r {
+        DeviceRole::Operator => "operator",
+        DeviceRole::Viewer => "viewer",
+    }
+}
+
+fn decode_device_role(s: &str) -> DeviceRole {
+    match s {
+        "viewer" => DeviceRole::Viewer,
+        _ => DeviceRole::Operator,
+    }
+}
+
+pub fn encode_norm_mode(m: NormMode) -> &'static str {
+    match m {
+        NormMode::Native => "native",
+        NormMode::ReadOnly => "read_only",
+        NormMode::Ask => "ask",
+        NormMode::AutoEdit => "auto_edit",
+        NormMode::Plan => "plan",
+        NormMode::Full => "full",
+        NormMode::Other => "other",
+    }
+}
+
+fn decode_norm_mode(s: &str) -> NormMode {
+    match s {
+        "native" => NormMode::Native,
+        "read_only" => NormMode::ReadOnly,
+        "ask" => NormMode::Ask,
+        "auto_edit" => NormMode::AutoEdit,
+        "plan" => NormMode::Plan,
+        "full" => NormMode::Full,
+        _ => NormMode::Other,
+    }
+}
+
+fn encode_harness_id(h: HarnessId) -> &'static str {
+    match h {
+        HarnessId::Codex => "codex",
+        HarnessId::Claude => "claude",
+        HarnessId::Pi => "pi",
+        HarnessId::Agy => "agy",
+        HarnessId::Dsh => "dsh",
+        HarnessId::Echo => "echo",
+    }
+}
+
+fn decode_harness_id(s: &str) -> HarnessId {
+    match s {
+        "codex" => HarnessId::Codex,
+        "claude" => HarnessId::Claude,
+        "pi" => HarnessId::Pi,
+        "agy" => HarnessId::Agy,
+        "dsh" => HarnessId::Dsh,
+        _ => HarnessId::Echo,
+    }
+}
+
+fn encode_session_status(s: SessionStatus) -> &'static str {
+    match s {
+        SessionStatus::Idle => "idle",
+        SessionStatus::Running => "running",
+        SessionStatus::AwaitingApproval => "awaiting_approval",
+        SessionStatus::AwaitingInput => "awaiting_input",
+        SessionStatus::Error => "error",
+    }
+}
+
+fn encode_session_control(c: SessionControl) -> &'static str {
+    match c {
+        SessionControl::Managed => "managed",
+        SessionControl::Resumable => "resumable",
+        SessionControl::External => "external",
+        SessionControl::Archived => "archived",
+    }
+}
+
+fn encode_session_origin(o: hub_proto::SessionOrigin) -> &'static str {
+    match o {
+        hub_proto::SessionOrigin::Hub => "hub",
+        hub_proto::SessionOrigin::Desktop => "desktop",
+    }
+}
+
+fn encode_turn_status(s: TurnStatus) -> &'static str {
+    match s {
+        TurnStatus::Running => "running",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Interrupted => "interrupted",
+        TurnStatus::Failed => "failed",
+    }
+}
+
+fn decode_turn_status(s: &str) -> TurnStatus {
+    match s {
+        "running" => TurnStatus::Running,
+        "interrupted" => TurnStatus::Interrupted,
+        "failed" => TurnStatus::Failed,
+        _ => TurnStatus::Completed,
+    }
+}
+
+fn encode_item_status(s: hub_proto::ItemStatus) -> &'static str {
+    match s {
+        hub_proto::ItemStatus::Running => "running",
+        hub_proto::ItemStatus::Done => "done",
+        hub_proto::ItemStatus::Failed => "failed",
+        hub_proto::ItemStatus::Cancelled => "cancelled",
+    }
+}
+
+fn item_kind_str(item: &Item) -> &'static str {
+    use hub_proto::ItemPayload::*;
+    match item.payload {
+        User { .. } => "user",
+        Assistant { .. } => "assistant",
+        Reasoning { .. } => "reasoning",
+        Tool { .. } => "tool",
+        Change { .. } => "change",
+        Plan { .. } => "plan",
+        Todo { .. } => "todo",
+        Subagent { .. } => "subagent",
+        Approval { .. } => "approval",
+        Question { .. } => "question",
+        Artifact { .. } => "artifact",
+        Notice { .. } => "notice",
+        Checkpoint { .. } => "checkpoint",
+    }
+}
+
+fn decode_op_state(s: &str) -> OpState {
+    match s {
+        "running" => OpState::Running,
+        "done" => OpState::Done,
+        "failed" => OpState::Failed,
+        "unknown" => OpState::Unknown,
+        _ => OpState::NotFound,
+    }
+}
+
+impl From<BlobRow> for BlobRef {
+    fn from(b: BlobRow) -> Self {
+        Self {
+            id: b.id,
+            mime: b.mime,
+            size: b.size,
+            name: b.name,
+            width: None,
+            height: None,
+        }
+    }
+}
+
+impl ProjectRow {
+    pub fn to_proto(&self, display_path: String, harnesses: Vec<HarnessId>) -> Project {
+        Project {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            path: display_path,
+            root: self.root.clone(),
+            git: None,
+            last_active_at: self.last_active_at,
+            harnesses,
+        }
+    }
+}
