@@ -2529,6 +2529,10 @@ pub fn validate_mode_against_cap(
     let found = modes
         .iter()
         .find(|m| m.id == requested_mode)
+        .or_else(|| {
+            let want_norm = parse_norm_mode_fallback(requested_mode);
+            modes.iter().find(|m| m.norm == want_norm)
+        })
         .cloned()
         .unwrap_or_else(|| {
             let norm = parse_norm_mode_fallback(requested_mode);

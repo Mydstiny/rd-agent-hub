@@ -256,6 +256,46 @@ impl HubRuntime {
         };
 
         let mut adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>> = HashMap::new();
+        adapters.insert(
+            HarnessId::Codex,
+            Arc::new(hub_adapters::codex::CodexAdapter::new(
+                config
+                    .manual_harness_path(HarnessId::Codex)
+                    .map(ToString::to_string),
+            )),
+        );
+        adapters.insert(
+            HarnessId::Claude,
+            Arc::new(hub_adapters::claude::ClaudeAdapter::new(
+                config
+                    .manual_harness_path(HarnessId::Claude)
+                    .map(ToString::to_string),
+            )),
+        );
+        adapters.insert(
+            HarnessId::Pi,
+            Arc::new(hub_adapters::pi::PiAdapter::new(
+                config
+                    .manual_harness_path(HarnessId::Pi)
+                    .map(ToString::to_string),
+            )),
+        );
+        adapters.insert(
+            HarnessId::Agy,
+            Arc::new(hub_adapters::agy::AgyAdapter::new(
+                config
+                    .manual_harness_path(HarnessId::Agy)
+                    .map(ToString::to_string),
+            )),
+        );
+        adapters.insert(
+            HarnessId::Dsh,
+            Arc::new(hub_adapters::dsh::DshAdapter::new(
+                config
+                    .manual_harness_path(HarnessId::Dsh)
+                    .map(ToString::to_string),
+            )),
+        );
         #[cfg(feature = "dev-echo")]
         {
             adapters.insert(

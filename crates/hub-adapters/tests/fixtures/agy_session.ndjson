@@ -1,0 +1,22 @@
+# Sanitized Agy ACP JSON-RPC 2.0 replay fixture (zero real credentials or PII)
+{"dir":"in","expect":{"method":"initialize"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.16"}}}}
+{"dir":"in","expect":{"method":"session/new"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"sessionId":"agy_fix_01"}}}
+{"dir":"in","expect":{"method":"session/set_mode"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{}}}
+{"dir":"in","expect":{"method":"session/prompt"}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"plan","description":"Switch to plan mode"}]}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Planning edit"}}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"plan","entries":[{"content":"Read file","status":"completed"},{"content":"Edit module","status":"in_progress"}]}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"tool_call","toolCallId":"acp_tc_1","title":"Edit src/app.rs","kind":"edit"}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"acp_perm_1","method":"session/request_permission","params":{"sessionId":"agy_fix_01","toolCall":{"title":"Edit src/app.rs","kind":"edit"},"options":[{"optionId":"opt_allow","kind":"allow_once","name":"Allow"},{"optionId":"opt_deny","kind":"reject_once","name":"Deny"}]}}}
+{"dir":"in","expect":{"id":"acp_perm_1","result":{"outcome":{"outcome":"selected","optionId":"opt_allow"}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"tool_call_update","toolCallId":"acp_tc_1","status":"completed","content":[{"type":"diff","path":"src/app.rs"}]}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done editing."}}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_fix_01","update":{"sessionUpdate":"usage_update","used":4200,"size":1000000,"cost":{"amount":0.02,"currency":"USD"}}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"dir":"in","expect":{"method":"session/set_mode"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{}}}
+{"dir":"in","expect":{"method":"session/close"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{}}}

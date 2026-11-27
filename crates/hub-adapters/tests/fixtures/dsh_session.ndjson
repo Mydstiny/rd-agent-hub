@@ -1,0 +1,18 @@
+# Sanitized DSH ACP JSON-RPC 2.0 replay fixture (zero real credentials or PII)
+{"dir":"in","expect":{"method":"initialize"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"protocolVersion":1,"agentInfo":{"name":"dsh","version":"0.1.2-rc.1"}}}}
+{"dir":"in","expect":{"method":"session/new"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{"sessionId":"dsh_fix_01"}}}
+{"dir":"in","expect":{"method":"session/prompt"}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh_fix_01","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Evaluating command"}}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh_fix_01","update":{"sessionUpdate":"tool_call","toolCallId":"dsh_tc_1","title":"Run cargo check","kind":"execute"}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"dsh_perm_1","method":"session/request_permission","params":{"sessionId":"dsh_fix_01","toolCall":{"title":"Run cargo check","kind":"execute"},"options":[{"optionId":"dsh_opt_yes","kind":"allow_once","name":"Allow"},{"optionId":"dsh_opt_no","kind":"reject_once","name":"Deny"}]}}}
+{"dir":"in","expect":{"id":"dsh_perm_1","result":{"outcome":{"outcome":"selected","optionId":"dsh_opt_yes"}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh_fix_01","update":{"sessionUpdate":"tool_call_update","toolCallId":"dsh_tc_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Finished dev profile"}}]}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh_fix_01","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Check succeeded."}}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh_fix_01","update":{"sessionUpdate":"usage_update","used":1800,"size":128000}}}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"dir":"in","expect":{"method":"session/set_config_option"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{}}}
+{"dir":"in","expect":{"method":"session/close"}}
+{"dir":"out","line":{"jsonrpc":"2.0","id":"$last_id","result":{}}}

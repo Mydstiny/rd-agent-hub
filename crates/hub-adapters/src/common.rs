@@ -1,0 +1,558 @@
+use crate::line_reader::LineReader;
+use crate::proc::ManagedChild;
+use crate::{AdapterError, AdapterResult, LoginEnv};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use ulid::Ulid;
+
+pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const EXTERNAL_ACTIVITY_WINDOW: Duration = Duration::from_secs(20);
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn make_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Ulid::new())
+}
+
+/// Deterministic item/session id derived from a native key so spectate and managed runs
+/// produce identical IDs without duplicates (03-hub.md section 12).
+pub fn stable_id(prefix: &str, native_key: &str) -> String {
+    let digest = hex::encode(Sha256::digest(native_key.as_bytes()));
+    format!("{prefix}_{}", &digest[..20])
+}
+
+/// Encodes a workspace path as Claude Code does (non-alphanumeric characters -> `-`).
+pub fn encode_claude_project_slug(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Encodes a workspace path as pi and DSH do (`--<path with / replaced by ->--`).
+pub fn encode_dash_cwd_dir(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    let trimmed = raw.trim_start_matches(['/', '\\']);
+    let replaced: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("--{replaced}--")
+}
+
+/// Locates an executable passively using optional manual override -> captured PATH -> standard bin dirs.
+pub fn locate_binary(bin_name: &str, manual_path: Option<&str>, env: &LoginEnv) -> Option<PathBuf> {
+    if let Some(manual) = manual_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(manual);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+
+    if let Some(path_var) = env.get("PATH") {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    for dir in fallback_bin_dirs() {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".bun/bin"));
+        dirs.push(home.join(".volta/bin"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(data) = dirs::data_dir() {
+        dirs.push(data.join("npm"));
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Passively runs `<exe> --version` (5s timeout). Never triggers login or spends quota.
+pub async fn probe_binary_version(exe: &Path, env: &LoginEnv) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+
+    let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    extract_version_token(text).or_else(|| text.lines().next().map(|s| s.trim().to_string()))
+}
+
+pub fn extract_version_token(text: &str) -> Option<String> {
+    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let tok = raw.trim().trim_start_matches('v');
+        if tok.split('.').count() >= 3 && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+/// Classifies stderr/protocol error text into `NotLoggedIn` vs `Protocol`.
+/// Never inspects credential files; relies solely on harness self-reported error text.
+pub fn classify_harness_error(text: &str) -> AdapterError {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("authentication required")
+        || lower.contains("unauthenticated")
+        || lower.contains("sign in required")
+        || lower.contains("please login")
+        || lower.contains("run `claude login`")
+        || lower.contains("run `codex login`")
+        || lower.contains("api key is missing")
+        || lower.contains("no api key")
+    {
+        return AdapterError::NotLoggedIn;
+    }
+    AdapterError::Protocol(truncate_err(text, 300))
+}
+
+pub fn truncate_err(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+pub fn is_file_recently_modified(path: &Path, within: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(mtime)
+        .is_ok_and(|age| age <= within)
+}
+
+/// Decodes a plain `.jsonl` or concatenated-frame zstd `.jsonl.zst` / `.jsonl.zstd` file.
+pub fn read_jsonl_or_zstd(path: &Path) -> AdapterResult<Vec<Value>> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let file = File::open(path)?;
+    let mut values = Vec::new();
+    if ext == "zst" || ext == "zstd" {
+        let decoder = zstd::stream::Decoder::new(file)
+            .map_err(|e| AdapterError::Protocol(format!("zstd decode error: {e}")))?;
+        let reader = BufReader::new(decoder);
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            {
+                values.push(v);
+            }
+        }
+    } else {
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            {
+                values.push(v);
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// Spawn specification passed to `ProcessSpawner`.
+#[derive(Debug, Clone)]
+pub struct SpawnRequest {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: LoginEnv,
+    pub extra_env: Vec<(String, String)>,
+}
+
+#[async_trait]
+pub trait ProcessTerminator: Send + Sync {
+    async fn terminate(&mut self);
+}
+
+struct RealTerminator(ManagedChild);
+
+#[async_trait]
+impl ProcessTerminator for RealTerminator {
+    async fn terminate(&mut self) {
+        self.0.terminate().await;
+    }
+}
+
+/// Abstract bidirectional stdio transport (real child process OR in-memory `FakeProc` fixture replayer).
+pub struct ProcessIo {
+    pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
+    pub stdout: Pin<Box<dyn AsyncRead + Send>>,
+    pub stderr: Option<Pin<Box<dyn AsyncRead + Send>>>,
+    pub terminator: Box<dyn ProcessTerminator>,
+}
+
+#[async_trait]
+pub trait ProcessSpawner: Send + Sync + 'static {
+    async fn spawn(&self, req: SpawnRequest) -> AdapterResult<ProcessIo>;
+}
+
+/// Production spawner using `ManagedChild` (isolated process group, SIGTERM -> 1s -> SIGKILL).
+#[derive(Debug, Default, Clone)]
+pub struct RealProcessSpawner;
+
+#[async_trait]
+impl ProcessSpawner for RealProcessSpawner {
+    async fn spawn(&self, req: SpawnRequest) -> AdapterResult<ProcessIo> {
+        let mut merged_vars: std::collections::BTreeMap<String, String> = req
+            .env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if merged_vars.is_empty() {
+            merged_vars = std::env::vars().collect();
+        }
+        for (k, v) in req.extra_env {
+            merged_vars.insert(k, v);
+        }
+        let env = LoginEnv::from_map(merged_vars);
+        let arg_refs: Vec<&str> = req.args.iter().map(String::as_str).collect();
+        let mut child = ManagedChild::spawn(&req.program, &arg_refs, &req.cwd, &env)
+            .map_err(|e| AdapterError::SpawnFailed(e.to_string()))?;
+
+        let stdin = child
+            .child_mut()
+            .stdin
+            .take()
+            .ok_or_else(|| AdapterError::SpawnFailed("missing child stdin".into()))?;
+        let stdout = child
+            .child_mut()
+            .stdout
+            .take()
+            .ok_or_else(|| AdapterError::SpawnFailed("missing child stdout".into()))?;
+        let stderr = child.child_mut().stderr.take();
+
+        Ok(ProcessIo {
+            stdin: Box::pin(stdin),
+            stdout: Box::pin(stdout),
+            stderr: stderr.map(|s| Box::pin(s) as Pin<Box<dyn AsyncRead + Send>>),
+            terminator: Box::new(RealTerminator(child)),
+        })
+    }
+}
+
+/// Incoming JSON-RPC 2.0 server message (either a notification or a server-initiated request).
+#[derive(Debug, Clone)]
+pub enum IncomingJsonRpc {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Exited {
+        stderr_tail: String,
+    },
+}
+
+type PendingRpcMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, Value>>>>>;
+
+/// Shared bidirectional JSON-RPC 2.0 line-protocol client used by Codex, Agy (ACP), and DSH (ACP).
+pub struct JsonRpcClient {
+    stdin: Arc<AsyncMutex<Pin<Box<dyn AsyncWrite + Send>>>>,
+    pending: PendingRpcMap,
+    next_id: AtomicU64,
+    terminator: AsyncMutex<Option<Box<dyn ProcessTerminator>>>,
+}
+
+impl JsonRpcClient {
+    pub fn start(io: ProcessIo) -> (Arc<Self>, mpsc::UnboundedReceiver<IncomingJsonRpc>) {
+        let stdin = Arc::new(AsyncMutex::new(io.stdin));
+        let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = io.stderr {
+            let buf_clone = Arc::clone(&stderr_buf);
+            tokio::spawn(async move {
+                let mut lr = LineReader::new(stderr);
+                while let Ok(Some(line)) = lr.next_line().await {
+                    let mut guard = buf_clone.lock().unwrap();
+                    if guard.len() < 4096 {
+                        if !guard.is_empty() {
+                            guard.push('\n');
+                        }
+                        guard.push_str(&line);
+                    }
+                }
+            });
+        }
+
+        let pending_reader = Arc::clone(&pending);
+        let stderr_reader = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            let mut reader = LineReader::new(io.stdout);
+            while let Ok(Some(line)) = reader.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                let method = msg
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+
+                if let Some(m) = method {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    if has_id {
+                        let id = msg.get("id").cloned().unwrap();
+                        let _ = ev_tx.send(IncomingJsonRpc::ServerRequest {
+                            id,
+                            method: m,
+                            params,
+                        });
+                    } else {
+                        let _ = ev_tx.send(IncomingJsonRpc::Notification { method: m, params });
+                    }
+                } else if has_id {
+                    let id_key = rpc_id_key(msg.get("id").unwrap());
+                    let tx = pending_reader.lock().unwrap().remove(&id_key);
+                    if let Some(tx) = tx {
+                        if let Some(err) = msg.get("error")
+                            && !err.is_null()
+                        {
+                            let _ = tx.send(Err(err.clone()));
+                        } else {
+                            let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                            let _ = tx.send(Ok(res));
+                        }
+                    }
+                }
+            }
+
+            // Process exited: fail all pending calls with stderr context
+            let stderr_tail = stderr_reader.lock().unwrap().clone();
+            let waiters: Vec<_> = pending_reader
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, tx)| tx)
+                .collect();
+            for tx in waiters {
+                let _ = tx.send(Err(json!({ "message": stderr_tail })));
+            }
+            let _ = ev_tx.send(IncomingJsonRpc::Exited { stderr_tail });
+        });
+
+        let client = Arc::new(Self {
+            stdin,
+            pending,
+            next_id: AtomicU64::new(1),
+            terminator: AsyncMutex::new(Some(io.terminator)),
+        });
+        (client, ev_rx)
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> AdapterResult<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id_val = Value::from(id);
+        let id_key = rpc_id_key(&id_val);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id_key.clone(), tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "method": method,
+            "params": params,
+        });
+        if let Err(e) = self.write_json(&payload).await {
+            self.pending.lock().unwrap().remove(&id_key);
+            return Err(e);
+        }
+
+        let res = tokio::time::timeout(RPC_REQUEST_TIMEOUT, rx)
+            .await
+            .map_err(|_| {
+                self.pending.lock().unwrap().remove(&id_key);
+                AdapterError::Protocol(format!("JSON-RPC request '{method}' timed out"))
+            })?
+            .map_err(|_| {
+                AdapterError::Protocol(format!("JSON-RPC channel closed on '{method}'"))
+            })?;
+
+        match res {
+            Ok(val) => Ok(val),
+            Err(err_val) => {
+                let msg = err_val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| err_val.to_string());
+                Err(classify_harness_error(&msg))
+            }
+        }
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> AdapterResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.write_json(&payload).await
+    }
+
+    pub async fn respond_ok(&self, id: Value, result: Value) -> AdapterResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        });
+        self.write_json(&payload).await
+    }
+
+    pub async fn respond_err(&self, id: Value, code: i64, message: &str) -> AdapterResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        });
+        self.write_json(&payload).await
+    }
+
+    async fn write_json(&self, val: &Value) -> AdapterResult<()> {
+        let mut line = serde_json::to_string(val)
+            .map_err(|e| AdapterError::Protocol(format!("serialize rpc json: {e}")))?;
+        line.push('\n');
+        let mut guard = self.stdin.lock().await;
+        guard.write_all(line.as_bytes()).await?;
+        guard.flush().await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(mut term) = self.terminator.lock().await.take() {
+            term.terminate().await;
+        }
+    }
+}
+
+fn rpc_id_key(v: &Value) -> String {
+    match v {
+        Value::String(s) => format!("s:{s}"),
+        Value::Number(n) => format!("n:{n}"),
+        other => other.to_string(),
+    }
+}
+
+/// Writes a single NDJSON object line to an `AsyncWrite` stream.
+pub async fn write_ndjson_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    val: &Value,
+) -> AdapterResult<()> {
+    let mut line = serde_json::to_string(val)
+        .map_err(|e| AdapterError::Protocol(format!("serialize ndjson: {e}")))?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}

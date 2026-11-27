@@ -1,8 +1,12 @@
+pub mod agy;
 pub mod classify;
+pub mod claude;
+pub mod codex;
+pub mod common;
+pub mod dsh;
 pub mod line_reader;
+pub mod pi;
 pub mod proc;
-
-#[cfg(any(test, feature = "dev-echo"))]
 pub mod testing;
 
 use async_trait::async_trait;
