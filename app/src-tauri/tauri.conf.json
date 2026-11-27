@@ -11,17 +11,25 @@
   },
   "app": {
     "withGlobalTauri": true,
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "popover",
         "title": "RD Agent Hub",
-        "width": 372,
-        "height": 560,
+        "width": 400,
+        "height": 620,
         "resizable": false,
         "decorations": false,
+        "transparent": true,
+        "shadow": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "visible": false
+        "visible": false,
+        "windowEffects": {
+          "effects": ["popover"],
+          "state": "active",
+          "radius": 14
+        }
       }
     ],
     "security": {

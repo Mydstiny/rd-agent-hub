@@ -132,9 +132,8 @@ pub fn discover_local_addresses() -> Vec<PairAddress> {
 fn classify_interface(name_lower: &str, ip: IpAddr) -> (u8, PairAddressKind) {
     if let IpAddr::V4(v4) = ip {
         let [a, b, _, _] = v4.octets();
-        if a == 100 && (64..=127).contains(&b) {
-            return (1, PairAddressKind::Tailscale);
-        }
+        // Check explicit EasyTier and WireGuard interface names before CGNAT/utun heuristics
+        // because EasyTier and WireGuard tunnels may also use 100.64.0.0/10 or RFC1918 ranges.
         if name_lower.contains("easytier") || name_lower.starts_with("et") || (a == 10 && b == 126)
         {
             return (2, PairAddressKind::Easytier);
@@ -142,16 +141,32 @@ fn classify_interface(name_lower: &str, ip: IpAddr) -> (u8, PairAddressKind) {
         if name_lower.contains("wg") || name_lower.contains("wireguard") {
             return (3, PairAddressKind::Wireguard);
         }
+        if a == 100 && (64..=127).contains(&b) {
+            return (1, PairAddressKind::Tailscale);
+        }
         if name_lower.starts_with("utun") || name_lower.starts_with("tun") {
             return (4, PairAddressKind::Other);
         }
         return (0, PairAddressKind::Lan);
     }
     // IPv6 ULA
-    if name_lower.starts_with("utun") || name_lower.contains("tailscale") {
-        (4, PairAddressKind::Other)
+    if let IpAddr::V6(v6) = ip {
+        let segs = v6.segments();
+        // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48
+        if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
+            return (5, PairAddressKind::Tailscale);
+        }
+    }
+    if name_lower.contains("easytier") || name_lower.starts_with("et") {
+        (6, PairAddressKind::Easytier)
+    } else if name_lower.contains("wg") || name_lower.contains("wireguard") {
+        (7, PairAddressKind::Wireguard)
+    } else if name_lower.contains("tailscale") {
+        (5, PairAddressKind::Tailscale)
+    } else if name_lower.starts_with("utun") || name_lower.starts_with("tun") {
+        (8, PairAddressKind::Other)
     } else {
-        (0, PairAddressKind::Lan)
+        (4, PairAddressKind::Lan)
     }
 }
 
@@ -169,4 +184,42 @@ pub fn server_cert_san_ips() -> Vec<IpAddr> {
         }
     }
     ips
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_lan_and_virtual_mesh_interfaces() {
+        assert_eq!(
+            classify_interface("en1", IpAddr::V4(Ipv4Addr::new(192, 168, 31, 186))),
+            (0, PairAddressKind::Lan)
+        );
+        assert_eq!(
+            classify_interface("utun6", IpAddr::V4(Ipv4Addr::new(100, 120, 59, 60))),
+            (1, PairAddressKind::Tailscale)
+        );
+        assert_eq!(
+            classify_interface("et0", IpAddr::V4(Ipv4Addr::new(10, 126, 0, 5))),
+            (2, PairAddressKind::Easytier)
+        );
+        assert_eq!(
+            classify_interface("easytier0", IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))),
+            (2, PairAddressKind::Easytier)
+        );
+        assert_eq!(
+            classify_interface("wg0", IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1))),
+            (3, PairAddressKind::Wireguard)
+        );
+        assert!(is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 120, 59, 60
+        ))));
+        assert!(!is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::new(
+            198, 18, 0, 1
+        ))));
+        assert!(!is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 1, 10
+        ))));
+    }
 }

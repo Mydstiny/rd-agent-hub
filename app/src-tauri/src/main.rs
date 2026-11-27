@@ -17,6 +17,7 @@ use tray_icon::{TrayVisualState, build_tray_image};
 
 const TRAY_ID: &str = "rd-agent-hub-tray";
 const POPOVER_LABEL: &str = "popover";
+const POPOVER_WIDTH_LOGICAL: f64 = 400.0;
 
 fn resolve_hub_paths() -> HubPaths {
     if let Ok(dir) = env::var("RD_AGENT_HUB_DATA_DIR")
@@ -27,23 +28,62 @@ fn resolve_hub_paths() -> HubPaths {
     HubPaths::default_os().unwrap_or_else(|_| HubPaths::from_root(PathBuf::from(".rd-agent-hub")))
 }
 
-fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64)>) {
-    if let Some((ax, ay)) = anchor {
-        let scale = win.scale_factor().unwrap_or(1.0);
-        let win_w = (372.0 * scale) as i32;
-        let x = (ax as i32 - win_w / 2).max(8);
-        let y = (ay as i32 + (6.0 * scale) as i32).max(28);
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-    } else if let Ok(Some(monitor)) = win.primary_monitor() {
-        let m_size = monitor.size();
-        let m_pos = monitor.position();
-        let scale = monitor.scale_factor();
-        let win_w = (372.0 * scale) as i32;
-        let margin = (24.0 * scale) as i32;
-        let x = m_pos.x + (m_size.width as i32 - win_w - margin).max(0);
-        let y = m_pos.y + (32.0 * scale) as i32;
-        let _ = win.set_position(PhysicalPosition::new(x, y));
+fn tray_rect_to_physical_anchor(rect: tauri::Rect, scale: f64) -> Option<(f64, f64)> {
+    match (rect.position, rect.size) {
+        (tauri::Position::Physical(pos), tauri::Size::Physical(sz)) => Some((
+            pos.x as f64 + sz.width as f64 / 2.0,
+            pos.y as f64 + sz.height as f64,
+        )),
+        (tauri::Position::Logical(pos), tauri::Size::Logical(sz)) => Some((
+            (pos.x + sz.width / 2.0) * scale,
+            (pos.y + sz.height) * scale,
+        )),
+        _ => None,
     }
+}
+
+fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64)>) {
+    let monitor_opt = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let scale = monitor_opt
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| win.scale_factor().unwrap_or(2.0));
+    let win_w = (POPOVER_WIDTH_LOGICAL * scale) as i32;
+    let margin = (14.0 * scale) as i32;
+
+    let (m_x, m_y, m_w) = if let Some(ref m) = monitor_opt {
+        (m.position().x, m.position().y, m.size().width as i32)
+    } else {
+        (0, 0, (1440.0 * scale) as i32)
+    };
+
+    let min_x = m_x + margin;
+    let max_x = (m_x + m_w - win_w - margin).max(min_x);
+    let default_y = m_y + (34.0 * scale) as i32;
+
+    // Validate that the tray anchor is actually near the top menu bar (ignores unlaid-out
+    // NSStatusItem rects or bottom-up Cocoa coords at startup).
+    let valid_anchor = anchor.filter(|(ax, ay)| {
+        *ax > (m_x as f64 + 8.0 * scale)
+            && *ax < (m_x as f64 + m_w as f64)
+            && *ay >= (m_y as f64)
+            && *ay <= (m_y as f64 + 120.0 * scale)
+    });
+
+    let (x, y) = if let Some((ax, ay)) = valid_anchor {
+        let clamped_x = (ax as i32 - win_w / 2).clamp(min_x, max_x);
+        let clamped_y = (ay as i32 + (6.0 * scale) as i32)
+            .clamp(m_y + (30.0 * scale) as i32, m_y + (84.0 * scale) as i32);
+        (clamped_x, clamped_y)
+    } else {
+        (max_x, default_y)
+    };
+
+    let _ = win.set_position(PhysicalPosition::new(x, y));
     let _ = win.show();
     let _ = win.set_focus();
 }
@@ -201,16 +241,12 @@ fn main() {
                         ..
                     } = event
                     {
-                        let anchor = match (rect.position, rect.size) {
-                            (tauri::Position::Physical(pos), tauri::Size::Physical(sz)) => Some((
-                                pos.x as f64 + sz.width as f64 / 2.0,
-                                pos.y as f64 + sz.height as f64,
-                            )),
-                            (tauri::Position::Logical(pos), tauri::Size::Logical(sz)) => {
-                                Some((pos.x + sz.width / 2.0, pos.y + sz.height))
-                            }
-                            _ => None,
-                        };
+                        let scale = tray
+                            .app_handle()
+                            .get_webview_window(POPOVER_LABEL)
+                            .and_then(|w| w.scale_factor().ok())
+                            .unwrap_or(2.0);
+                        let anchor = tray_rect_to_physical_anchor(rect, scale);
                         toggle_popover(tray.app_handle(), anchor);
                     }
                 });
@@ -236,19 +272,22 @@ fn main() {
                     .unwrap_or(true);
             if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
                 if show_window_on_start || is_first_run {
-                    let anchor = _tray.rect().ok().flatten().and_then(|rect| {
-                        match (rect.position, rect.size) {
-                            (tauri::Position::Physical(pos), tauri::Size::Physical(sz)) => Some((
-                                pos.x as f64 + sz.width as f64 / 2.0,
-                                pos.y as f64 + sz.height as f64,
-                            )),
-                            (tauri::Position::Logical(pos), tauri::Size::Logical(sz)) => {
-                                Some((pos.x + sz.width / 2.0, pos.y + sz.height))
-                            }
-                            _ => None,
-                        }
-                    });
+                    let scale = win.scale_factor().unwrap_or(2.0);
+                    let anchor = _tray
+                        .rect()
+                        .ok()
+                        .flatten()
+                        .and_then(|rect| tray_rect_to_physical_anchor(rect, scale));
                     position_and_show_popover(&win, anchor);
+                    if let Ok(start_tab) = env::var("RD_AGENT_HUB_START_TAB")
+                        && !start_tab.trim().is_empty()
+                    {
+                        let handle_nav = app.handle().clone();
+                        monitor_tokio_bg.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            let _ = handle_nav.emit("hub-navigate-tab", start_tab.trim());
+                        });
+                    }
                 }
                 let win_clone = win.clone();
                 win.on_window_event(move |event| {

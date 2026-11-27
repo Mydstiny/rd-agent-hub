@@ -9,7 +9,7 @@ APP_BUNDLE="${1:-$ROOT_DIR/target/release/bundle/macos/RD Agent Hub.app}"
 BIN_PATH="$ROOT_DIR/target/release/rd-agent-hub-app"
 ICON_PNG="$ROOT_DIR/app/src-tauri/icons/icon.png"
 
-if [[ ! -x "$BIN_PATH" ]]; then
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "Building rd-agent-hub-app (release, custom-protocol)..."
   (cd "$ROOT_DIR/app/ui" && npm run build)
   (cd "$ROOT_DIR" && cargo build -p rd-agent-hub-app --release --features custom-protocol)
