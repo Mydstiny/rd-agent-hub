@@ -1358,6 +1358,47 @@ impl HubRuntime {
                     .into_iter()
                     .filter_map(|r| fs::canonicalize(r).ok())
                     .collect();
+                // Auto-register any git repos directly at or 1 level inside allowed roots so
+                // first-run users can pick projects immediately without typing paths.
+                let existing_rows = self.db.list_projects()?;
+                for root in &allowed_roots {
+                    let root_str = root.to_string_lossy().to_string();
+                    let mut found_child_repo = false;
+                    if let Ok(entries) = fs::read_dir(root) {
+                        let mut child_dirs: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_dir()
+                                    && p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(|n| !n.starts_with('.'))
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        child_dirs.sort();
+                        for child in child_dirs.into_iter().take(48) {
+                            if child.join(".git").exists() {
+                                found_child_repo = true;
+                                if let Some(rel) = child.file_name().and_then(|n| n.to_str()) {
+                                    let _ = self.resolve_or_register_project(
+                                        None,
+                                        Some(&root_str),
+                                        Some(rel),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let has_existing_in_root = existing_rows.iter().any(|r| {
+                        fs::canonicalize(&r.path)
+                            .map(|p| p.starts_with(root))
+                            .unwrap_or(false)
+                    });
+                    if root.join(".git").exists() || (!found_child_repo && !has_existing_in_root) {
+                        let _ = self.resolve_or_register_project(None, Some(&root_str), Some("."));
+                    }
+                }
                 let sessions = self.db.list_sessions()?;
                 let rows = self.db.list_projects()?;
                 let env = self.login_env.read().unwrap().clone();

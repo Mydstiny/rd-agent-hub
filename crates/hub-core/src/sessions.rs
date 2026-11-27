@@ -304,7 +304,7 @@ impl HubRuntime {
                     .map(|f| f.text.trim().chars().take(40).collect::<String>())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| "session.untitled".to_string());
+            .unwrap_or_default();
 
         let config = SessionConfig {
             model: params
