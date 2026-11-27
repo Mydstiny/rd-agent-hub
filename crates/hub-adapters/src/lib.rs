@@ -1,0 +1,397 @@
+pub mod classify;
+pub mod line_reader;
+pub mod proc;
+
+#[cfg(any(test, feature = "dev-echo"))]
+pub mod testing;
+
+use async_trait::async_trait;
+use hub_proto::{
+    ApprovalKind, ApprovalOption, ApprovalState, BgState, BlobRef, Capabilities, EnvState,
+    HarnessErrorCode, HarnessId, HarnessState, Item, ModelInfo, NormMode, NoticeCode, NoticeLevel,
+    QuestionAnswer, QuestionPrompt, QuestionState, Quota, SessionConfig, SessionUsage, TurnStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Error)]
+pub enum AdapterError {
+    #[error("unsupported capability: {0}")]
+    Unsupported(String),
+    #[error("harness not installed")]
+    Missing,
+    #[error("harness not logged in")]
+    NotLoggedIn,
+    #[error("session is busy")]
+    SessionBusy,
+    #[error("session is busy elsewhere")]
+    SessionBusyElsewhere,
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("process spawn failed: {0}")]
+    SpawnFailed(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("internal adapter error: {0}")]
+    Internal(String),
+}
+
+pub type AdapterResult<T> = Result<T, AdapterError>;
+
+/// Captured login-shell environment. Held in memory only; never logged or persisted.
+#[derive(Clone, Default)]
+pub struct LoginEnv {
+    vars: BTreeMap<String, String>,
+}
+
+impl LoginEnv {
+    pub fn from_map(vars: BTreeMap<String, String>) -> Self {
+        Self { vars }
+    }
+
+    pub fn from_current_process() -> Self {
+        Self {
+            vars: std::env::vars().collect(),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+impl std::fmt::Debug for LoginEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginEnv")
+            .field("var_count", &self.vars.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub id: HarnessId,
+    pub installed: bool,
+    pub executable: Option<PathBuf>,
+    pub version: Option<String>,
+    pub untested: bool,
+    pub state: HarnessState,
+    pub error: Option<HarnessErrorCode>,
+    pub caps: Capabilities,
+    pub models: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListQuery {
+    pub cwd: Option<PathBuf>,
+    pub archived: bool,
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeSessionMeta {
+    pub native_id: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub turn_count: u32,
+    pub config: SessionConfig,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageReq {
+    pub before: Option<u64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryPage {
+    pub items: Vec<Item>,
+    pub more: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSpec {
+    pub cwd: PathBuf,
+    pub native_id: Option<String>,
+    pub fork: bool,
+    pub title: Option<String>,
+    pub config: ConfigPatch,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalActivity {
+    pub native_id: String,
+    pub pid: Option<u32>,
+    pub busy: bool,
+}
+
+pub struct SpectateHandle {
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl SpectateHandle {
+    pub fn new(cancel_tx: tokio::sync::oneshot::Sender<()>) -> Self {
+        Self {
+            cancel_tx: Some(cancel_tx),
+        }
+    }
+
+    pub fn stop(mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for SpectateHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaSnapshot {
+    pub quota: Quota,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnvSnapshot {
+    pub env: EnvState,
+}
+
+#[derive(Debug, Clone)]
+pub struct OneShotReq {
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UserInput {
+    pub text: String,
+    pub attachment_paths: Vec<(BlobRef, PathBuf)>,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendMode {
+    New,
+    Steer,
+    NativeQueue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRef {
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalDecision {
+    pub decision: ApprovalOption,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuestionAnswers {
+    pub answers: BTreeMap<String, QuestionAnswer>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigPatch {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub fast: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppliedConfig {
+    pub config: SessionConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemRef {
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewindOutcome {
+    InPlace,
+    Forked { new_native_id: String },
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BgSnapshot {
+    pub bg: BgState,
+}
+
+/// Normalized events emitted by adapters into hub-core (04-adapters.md section 1).
+#[derive(Debug, Clone)]
+pub enum AdapterEvent {
+    TurnStarted {
+        turn_id: String,
+        index: u32,
+        started_at: i64,
+    },
+    TurnCompleted {
+        turn_id: String,
+        status: TurnStatus,
+        ended_at: i64,
+    },
+    ItemStarted {
+        item: Item,
+    },
+    ItemDelta {
+        id: String,
+        off: usize,
+        text: String,
+    },
+    ItemUpdated {
+        id: String,
+        patch: Value,
+    },
+    ItemCompleted {
+        item: Item,
+    },
+    ApprovalRequested {
+        item_id: String,
+        turn_id: String,
+        approval_id: String,
+        akind: ApprovalKind,
+        title: String,
+        body: String,
+        preview: Option<BlobRef>,
+        options: Vec<ApprovalOption>,
+    },
+    ApprovalResolved {
+        item_id: String,
+        approval_id: String,
+        state: ApprovalState,
+        by: Option<String>,
+    },
+    QuestionAsked {
+        item_id: String,
+        turn_id: String,
+        question_id: String,
+        questions: Vec<QuestionPrompt>,
+    },
+    QuestionResolved {
+        item_id: String,
+        question_id: String,
+        state: QuestionState,
+        by: Option<String>,
+    },
+    TitleChanged {
+        title: String,
+    },
+    UsageUpdated {
+        usage: SessionUsage,
+    },
+    QuotaUpdated {
+        quota: Quota,
+    },
+    ConfigChanged {
+        config: SessionConfig,
+    },
+    BgChanged {
+        bg: BgState,
+    },
+    EnvChanged {
+        env: EnvState,
+    },
+    Notice {
+        turn_id: String,
+        level: NoticeLevel,
+        code: NoticeCode,
+        data: Option<Value>,
+    },
+}
+
+pub type EventSink = mpsc::UnboundedSender<AdapterEvent>;
+
+/// Validate whether a requested mode rank is permitted under a device's cap.
+pub fn mode_allowed_under_cap(requested_rank: u8, cap: NormMode) -> bool {
+    requested_rank <= cap.rank()
+}
+
+#[async_trait]
+pub trait HarnessAdapter: Send + Sync + 'static {
+    fn id(&self) -> HarnessId;
+
+    /// Passive probe: locate executable, version, and capabilities.
+    /// Must never trigger sign-in, send messages, or start MCP servers.
+    async fn probe(&self, env: &LoginEnv) -> ProbeResult;
+
+    /// List existing local sessions (read-only).
+    async fn list_sessions(&self, q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>>;
+
+    /// Read persisted session history normalized to unified Items.
+    async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage>;
+
+    /// Create or resume a managed session.
+    async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>>;
+
+    /// Detect sessions currently running outside Hub.
+    async fn external_activity(&self) -> AdapterResult<Vec<ExternalActivity>>;
+
+    /// Read-only spectate of an externally active session.
+    async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle>;
+
+    async fn models(&self, cwd: &Path) -> AdapterResult<Vec<ModelInfo>>;
+    async fn quota(&self) -> AdapterResult<QuotaSnapshot>;
+    async fn environment(&self, cwd: &Path) -> AdapterResult<EnvSnapshot>;
+
+    async fn set_archived(&self, native_id: &str, archived: bool) -> AdapterResult<()>;
+
+    async fn oneshot(&self, req: OneShotReq) -> AdapterResult<String>;
+}
+
+#[async_trait]
+pub trait LiveSession: Send {
+    fn native_id(&self) -> &str;
+    async fn send(&mut self, input: UserInput, mode: SendMode) -> AdapterResult<TurnRef>;
+    async fn native_queue(&mut self) -> AdapterResult<Vec<QueuedMessage>>;
+    async fn remove_native_queued(&mut self, id: &str) -> AdapterResult<()>;
+    async fn interrupt(&mut self) -> AdapterResult<()>;
+    async fn answer_approval(&mut self, id: &str, d: ApprovalDecision) -> AdapterResult<()>;
+    async fn answer_question(&mut self, id: &str, a: QuestionAnswers) -> AdapterResult<()>;
+    async fn set_config(&mut self, patch: ConfigPatch) -> AdapterResult<AppliedConfig>;
+    async fn compact(&mut self) -> AdapterResult<()>;
+    async fn rename(&mut self, title: &str) -> AdapterResult<()>;
+    async fn agent_items(&mut self, agent_id: &str, page: PageReq) -> AdapterResult<HistoryPage>;
+    async fn fork(&mut self, at: Option<ItemRef>) -> AdapterResult<NativeSessionMeta>;
+    async fn rewind_conversation(&mut self, before_turn: &TurnRef) -> AdapterResult<RewindOutcome>;
+    async fn background(&mut self) -> AdapterResult<BgSnapshot>;
+    async fn stop_background(&mut self, task_id: &str) -> AdapterResult<()>;
+    async fn close(self: Box<Self>) -> AdapterResult<()>;
+}

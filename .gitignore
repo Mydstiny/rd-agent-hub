@@ -1,0 +1,10 @@
+/target
+**/target
+app/ui/node_modules
+app/ui/dist
+app/ui/.vite
+app/src-tauri/gen
+.DS_Store
+*.swp
+*.swo
+*.log

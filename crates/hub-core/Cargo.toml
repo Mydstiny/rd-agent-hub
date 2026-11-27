@@ -1,0 +1,18 @@
+[package]
+name = "hub-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+dev-echo = ["hub-adapters/dev-echo"]
+
+[dependencies]
+hub-adapters = { workspace = true }
+hub-proto = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
