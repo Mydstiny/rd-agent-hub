@@ -395,6 +395,43 @@ impl HubRuntime {
         self.doctor_cache.read().unwrap().clone()
     }
 
+    pub fn harness_infos(&self) -> Vec<HarnessInfo> {
+        self.harness_cache.read().unwrap().clone()
+    }
+
+    pub fn online_device_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .connections
+            .read()
+            .unwrap()
+            .keys()
+            .map(|k| k.device_id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub fn list_quotas(&self) -> HubResult<Vec<hub_proto::Quota>> {
+        self.db.list_quotas()
+    }
+
+    pub fn list_sessions_summary(&self) -> HubResult<Vec<SessionSummary>> {
+        Ok(self
+            .db
+            .list_sessions()?
+            .into_iter()
+            .map(|r| r.summary)
+            .collect())
+    }
+
+    pub fn rename_device(&self, device_id: &str, name: &str) -> HubResult<()> {
+        validate_device_name(name)?;
+        self.db.rename_device(device_id, name.trim())?;
+        let _ = self.publish_hub_updated();
+        Ok(())
+    }
+
     // --- Host-Local Management APIs (Tauri panel & hub-cli ONLY; never remote WS RPCs) ---
 
     pub fn list_roots(&self) -> HubResult<Vec<String>> {

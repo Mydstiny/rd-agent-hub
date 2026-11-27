@@ -1,0 +1,67 @@
+import type { ExportDiagDto, HubSnapshotDto, QrPairDto } from './types';
+
+interface TauriGlobal {
+  core: {
+    invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  };
+  event: {
+    listen<T>(event: string, handler: (ev: { payload: T }) => void): Promise<() => void>;
+  };
+}
+
+function getTauri(): TauriGlobal | null {
+  const w = window as unknown as { __TAURI__?: TauriGlobal };
+  return w.__TAURI__ ?? null;
+}
+
+export function isTauriEnv(): boolean {
+  return getTauri() !== null;
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const tauri = getTauri();
+  if (!tauri) {
+    throw new Error(`Tauri IPC unavailable for ${cmd}`);
+  }
+  return tauri.core.invoke<T>(cmd, args);
+}
+
+export async function listenEvent<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  const tauri = getTauri();
+  if (!tauri) {
+    return () => {};
+  }
+  return tauri.event.listen<T>(event, (ev) => handler(ev.payload));
+}
+
+export const ipc = {
+  hubSnapshot: () => call<HubSnapshotDto>('hub_snapshot'),
+  startQrPair: () => call<QrPairDto>('start_qr_pair'),
+  approveSasPair: (pairId: string) => call<void>('approve_sas_pair', { pairId }),
+  denySasPair: (pairId: string) => call<void>('deny_sas_pair', { pairId }),
+  approveTextBinding: (bindingId: string, candidateIndex?: number) =>
+    call<void>('approve_text_binding', { bindingId, candidateIndex: candidateIndex ?? 0 }),
+  denyTextBinding: (bindingId: string) => call<boolean>('deny_text_binding', { bindingId }),
+  revokeTextBinding: (bindingId: string) => call<boolean>('revoke_text_binding', { bindingId }),
+  setGlobalCap: (cap: string) => call<void>('set_global_cap', { cap }),
+  setDiscoveryPairing: (enabled: boolean) => call<void>('set_discovery_pairing', { enabled }),
+  setQueueMode: (mode: string) => call<void>('set_queue_mode', { mode }),
+  setEngineEnabled: (id: string, enabled: boolean) =>
+    call<void>('set_harness_enabled', { id, enabled }),
+  setEnginePath: (id: string, path: string) => call<void>('set_harness_path', { id, path }),
+  refreshEngines: () => call<void>('refresh_engines'),
+  addProjectRoot: (path: string) => call<string>('add_project_root', { path }),
+  removeProjectRoot: (path: string) => call<boolean>('remove_project_root', { path }),
+  pickFolderDialog: () => call<string | null>('pick_folder_dialog'),
+  updateDevice: (id: string, name: string | null, role: string, cap: string | null) =>
+    call<void>('update_device', { id, name, role, cap }),
+  revokeDevice: (id: string) => call<boolean>('revoke_device', { id }),
+  setTexthelperEnabled: (enabled: boolean) => call<void>('set_texthelper_enabled', { enabled }),
+  openAccessibilitySettings: () => call<void>('open_accessibility_settings'),
+  setPaused: (paused: boolean) => call<void>('set_paused', { paused }),
+  exportDiagnostics: () => call<ExportDiagDto>('export_diagnostics'),
+  quitApp: () => call<void>('quit_app'),
+};

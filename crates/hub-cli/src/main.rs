@@ -12,6 +12,7 @@ struct CliArgs {
     port: Option<u16>,
     roots: Vec<PathBuf>,
     no_mdns: bool,
+    dev_echo: bool,
     json: bool,
 }
 
@@ -19,10 +20,16 @@ fn parse_args() -> Result<CliArgs> {
     let mut raw = env::args().skip(1).peekable();
     let mut cmd = None;
     let mut positional = Vec::new();
-    let mut data_dir = None;
-    let mut port = None;
+    let mut data_dir = env::var("RD_AGENT_HUB_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut port = env::var("RD_AGENT_HUB_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok());
     let mut roots = Vec::new();
     let mut no_mdns = false;
+    let mut dev_echo = env::var("RD_AGENT_HUB_DEV_ECHO").is_ok_and(|v| v == "1" || v == "true");
     let mut json = false;
 
     while let Some(arg) = raw.next() {
@@ -40,6 +47,7 @@ fn parse_args() -> Result<CliArgs> {
                 roots.push(PathBuf::from(val));
             }
             "--no-mdns" => no_mdns = true,
+            "--dev-echo" => dev_echo = true,
             "--json" => json = true,
             "--help" | "-h" => {
                 cmd = Some("help".to_string());
@@ -61,6 +69,7 @@ fn parse_args() -> Result<CliArgs> {
         port,
         roots,
         no_mdns,
+        dev_echo,
         json,
     })
 }
@@ -304,6 +313,13 @@ async fn cmd_serve(args: CliArgs) -> Result<()> {
     };
 
     println!("RD Agent Hub serving on {}", server.local_addr);
+    if cfg!(feature = "dev-echo") {
+        println!("  Dev Echo    : enabled (EchoAdapter registered)");
+    } else if args.dev_echo {
+        eprintln!(
+            "Warning: --dev-echo requested, but hub-cli was compiled without `--features dev-echo`"
+        );
+    }
     println!("  Instance ID : {}", rt.pki.instance_id());
     println!("  Server Name : {}", rt.pki.server_name());
     println!("  CA SHA-256  : {}", rt.pki.ca_fingerprint_b64url());
@@ -374,8 +390,33 @@ async fn cmd_serve(args: CliArgs) -> Result<()> {
                         );
                     }
                 }
+                "approve-text" => {
+                    let pending = rt_cmd.list_pending_text_bindings();
+                    if let Some(first) = pending.first() {
+                        match rt_cmd.approve_text_binding(&first.binding_id, Some(0)) {
+                            Ok(b) => println!(
+                                "Approved TextHelper binding {} for '{}'",
+                                b.id, first.device_name
+                            ),
+                            Err(e) => eprintln!("approve-text error: {e}"),
+                        }
+                    } else {
+                        println!("No pending TextHelper binding requests.");
+                    }
+                }
+                "deny-text" => {
+                    let pending = rt_cmd.list_pending_text_bindings();
+                    if let Some(first) = pending.first() {
+                        let _ = rt_cmd.deny_text_binding(&first.binding_id);
+                        println!("Denied TextHelper binding for '{}'", first.device_name);
+                    } else {
+                        println!("No pending TextHelper binding requests.");
+                    }
+                }
                 "" => {}
-                other => println!("Unknown command '{other}'. Try: pair, approve, deny, status"),
+                other => println!(
+                    "Unknown command '{other}'. Try: pair, approve, deny, approve-text, deny-text, status"
+                ),
             }
         }
     });

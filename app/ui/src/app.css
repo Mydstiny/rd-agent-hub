@@ -1,8 +1,99 @@
 :root {
   color-scheme: light dark;
+  --bg: #f5f5f7;
+  --card: #ffffff;
+  --surface: #eceef2;
+  --hairline: rgba(17, 19, 24, 0.1);
+  --divider: rgba(17, 19, 24, 0.07);
+  --hover: rgba(17, 19, 24, 0.055);
+  --pressed: rgba(17, 19, 24, 0.095);
+  --text: #111318;
+  --text2: #575d6b;
+  --text3: #868c98;
+  --primary: #1f5ae0;
+  --on-primary: #ffffff;
+  --warning: #c97a10;
+  --warning-soft: rgba(201, 122, 16, 0.12);
+  --success: #168455;
+  --success-soft: rgba(22, 132, 85, 0.12);
+  --danger: #c9353f;
+  --danger-soft: rgba(201, 53, 63, 0.12);
+  --focus: rgba(31, 90, 224, 0.42);
 }
-html, body {
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18191d;
+    --card: #212329;
+    --surface: #2a2d35;
+    --hairline: rgba(255, 255, 255, 0.11);
+    --divider: rgba(255, 255, 255, 0.07);
+    --hover: rgba(255, 255, 255, 0.06);
+    --pressed: rgba(255, 255, 255, 0.1);
+    --text: #f2f3f7;
+    --text2: #a6abb8;
+    --text3: #727886;
+    --primary: #5d8eff;
+    --on-primary: #0f131b;
+    --warning: #e7a13c;
+    --warning-soft: rgba(231, 161, 60, 0.16);
+    --success: #3bc789;
+    --success-soft: rgba(59, 199, 137, 0.14);
+    --danger: #f06870;
+    --danger-soft: rgba(240, 104, 112, 0.15);
+    --focus: rgba(93, 142, 255, 0.48);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
   margin: 0;
   padding: 0;
-  background: transparent;
+  width: 372px;
+  height: 560px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

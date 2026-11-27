@@ -1,0 +1,172 @@
+export type NormMode = 'read_only' | 'ask' | 'auto_edit' | 'plan' | 'full' | 'native' | 'other';
+export type DeviceRole = 'operator' | 'viewer';
+export type DeviceKind = 'phone' | 'tablet' | 'pc';
+export type QueueMode = 'hub' | 'native';
+export type PermissionState = 'granted' | 'denied' | 'unsupported';
+export type EngineState = 'ready' | 'starting' | 'error' | 'missing';
+
+export interface PairAddress {
+  t: 'lan' | 'tailscale' | 'easytier' | 'wireguard' | 'other';
+  h: string;
+  d?: string;
+}
+
+export interface QuotaWindow {
+  kind: '5h' | 'week' | 'month' | 'other';
+  label?: string;
+  usedPercent: number;
+  resetsAt?: number;
+}
+
+export interface QuotaUsage {
+  tokensToday: number;
+  costToday?: number;
+  currency?: string;
+  daily: number[];
+}
+
+export interface QuotaDto {
+  harness: string;
+  plan?: string;
+  updatedAt: number;
+  windows: QuotaWindow[];
+  usage?: QuotaUsage;
+  state: 'ok' | 'unavailable' | 'needs_run';
+  limited?: { resetsAt?: number };
+}
+
+export interface EngineRowDto {
+  id: string;
+  displayName: string;
+  installed: boolean;
+  enabled: boolean;
+  version?: string | null;
+  untested: boolean;
+  state: EngineState;
+  executable?: string | null;
+  manualPath: string;
+  runningSessions: number;
+  quota?: QuotaDto | null;
+}
+
+export interface ActiveSessionDto {
+  sid: string;
+  engineId: string;
+  engineName: string;
+  title: string;
+  projectName: string;
+  status: 'idle' | 'running' | 'awaiting_approval' | 'awaiting_input' | 'error';
+  pendingApprovals: number;
+  pendingQuestions: number;
+  updatedAt: number;
+}
+
+export interface PairedDeviceDto {
+  id: string;
+  name: string;
+  kind: DeviceKind;
+  role: DeviceRole;
+  cap?: NormMode | null;
+  lastSeenAt: number;
+  createdAt: number;
+  online: boolean;
+}
+
+export interface DisplayCandidateDto {
+  captureKind: 'monitor' | 'desktop';
+  displayId?: number | null;
+  label: string;
+  pixelsWidth: number;
+  pixelsHeight: number;
+}
+
+export interface ApprovedBindingDto {
+  id: string;
+  deviceId: string;
+  protocol: 'rdp' | 'rustdesk' | 'vnc' | 'moonlight';
+  connectionKey: string;
+  displayId: number;
+  frameWidth: number;
+  frameHeight: number;
+  desktopBinding: string;
+  label: string;
+  createdAt: number;
+}
+
+export interface PendingTextBindingDto {
+  bindingId: string;
+  deviceId: string;
+  deviceName: string;
+  protocol: 'rdp' | 'rustdesk' | 'vnc' | 'moonlight';
+  displayId: number;
+  frameWidth: number;
+  frameHeight: number;
+  candidates: DisplayCandidateDto[];
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface TextHelperUiStateDto {
+  enabled: boolean;
+  permission: PermissionState;
+  activeLeases: number;
+  desktopId: string;
+  approvedBindings: ApprovedBindingDto[];
+}
+
+export interface PendingSasDto {
+  pairId: string;
+  deviceName: string;
+  deviceKind: DeviceKind;
+  sas?: string | null;
+  expiresAtMs: number;
+}
+
+export interface StorageStatsDto {
+  dbBytes: number;
+  walBytes: number;
+  blobsBytes: number;
+  blobsCount: number;
+  worktreesBytes: number;
+  worktrees: { path: string; bytes: number }[];
+}
+
+export interface HubSnapshotDto {
+  version: string;
+  protocol: number;
+  instanceId: string;
+  hostName: string;
+  serverName: string;
+  caFingerprint: string;
+  port: number;
+  paused: boolean;
+  uptimeSecs: number;
+  devEchoEnabled: boolean;
+  addresses: PairAddress[];
+  activeConnections: number;
+  rejectedConnections: number;
+  globalCap: NormMode;
+  discoveryPairing: boolean;
+  queueMode: QueueMode;
+  roots: string[];
+  engines: EngineRowDto[];
+  activeSessionsCount: number;
+  recentSessions: ActiveSessionDto[];
+  devices: PairedDeviceDto[];
+  texthelper: TextHelperUiStateDto;
+  pendingSas?: PendingSasDto | null;
+  pendingTextBindings: PendingTextBindingDto[];
+  storage: StorageStatsDto;
+}
+
+export interface QrPairDto {
+  pairLink: string;
+  svgQr: string;
+  expiresAtMs: number;
+  sasHint: string;
+}
+
+export interface ExportDiagDto {
+  path: string;
+  logCount: number;
+}

@@ -8,6 +8,7 @@ repository.workspace = true
 [features]
 default = []
 dev-echo = ["hub-core/dev-echo"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -15,6 +16,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 hub-core = { workspace = true }
 hub-proto = { workspace = true }
+qrcode = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = ["tray-icon"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
