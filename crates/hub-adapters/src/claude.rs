@@ -2219,6 +2219,45 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
+fn claude_entry_ts_ms(v: &Value) -> Option<i64> {
+    let ty = v.get("type").and_then(Value::as_str)?;
+    if ty != "user" && ty != "assistant" {
+        return None;
+    }
+    v.get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.timestamp_millis())
+}
+
+/// Time of the last user/assistant line, read from the last 256 KB of a plain JSONL file.
+fn last_conversation_ts_ms(path: &Path) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"))
+    {
+        return None;
+    }
+    const TAIL: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        lines.next(); // first line may be cut in half
+    }
+    lines
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| claude_entry_ts_ms(&v))
+        .max()
+}
+
 fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
     let native_id = path.file_stem()?.to_str()?.to_string();
     let entries = read_jsonl_or_zstd_head(path, 128).ok()?;
@@ -2265,13 +2304,22 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
 
     let title = custom_title.or(summary_title).or(first_user_title);
     let mtime_ms = file_mtime_ms(path);
+    let created_at = entries
+        .iter()
+        .find_map(claude_entry_ts_ms)
+        .unwrap_or(mtime_ms);
+    // Claude Code appends bookkeeping lines (cost/usage summaries) when it shuts down, which bumps the
+    // file mtime of sessions nobody touched. Use the last user/assistant entry's own time instead.
+    let updated_at = last_conversation_ts_ms(path)
+        .unwrap_or(mtime_ms)
+        .max(created_at);
 
     Some(NativeSessionMeta {
         native_id,
         cwd: cwd.unwrap_or_else(|| PathBuf::from(".")),
         title,
-        created_at: mtime_ms,
-        updated_at: mtime_ms,
+        created_at,
+        updated_at,
         turn_count: turns,
         config: SessionConfig {
             model: None,
@@ -2591,4 +2639,27 @@ fn make_uuid_v4() -> String {
         b[14],
         b[15]
     )
+}
+
+#[cfg(test)]
+mod session_time_tests {
+    #[test]
+    fn bookkeeping_tail_does_not_bump_updated_at() {
+        let dir = std::env::temp_dir().join(format!("rdhub-claude-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("11111111-2222-3333-4444-555555555555.jsonl");
+        std::fs::write(
+            &p,
+            concat!(
+                "{\"type\":\"user\",\"timestamp\":\"2026-11-27T12:00:00.000Z\",\"cwd\":\"/tmp\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+                "{\"type\":\"assistant\",\"timestamp\":\"2026-11-27T12:00:05.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n",
+                "{\"type\":\"session-stats\",\"totalCostUSD\":1.0}\n"
+            ),
+        )
+        .unwrap();
+        let meta = super::parse_claude_session_meta(&p).unwrap();
+        assert_eq!(meta.created_at, 1_795_780_800_000);
+        assert_eq!(meta.updated_at, 1_795_780_805_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
