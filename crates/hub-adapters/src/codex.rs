@@ -715,6 +715,24 @@ impl HarnessAdapter for CodexAdapter {
         Err(AdapterError::NotFound(native_id.to_string()))
     }
 
+    async fn read_usage(&self, native_id: &str) -> Option<SessionUsage> {
+        let codex_home = self.codex_home()?;
+        let want_id = native_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            collect_rollout_files(&codex_home.join("sessions"), &mut files);
+            let path = files.into_iter().find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains(&want_id))
+            })?;
+            codex_rollout_tail_usage(&path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
         let daemon = self.ensure_daemon(&spec.cwd).await?;
         let default_mode = if spec.native_id.is_some() {
@@ -2889,6 +2907,54 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
     items
 }
 
+/// Context usage from the newest `token_count` event in the last 512 KB of a plain rollout file.
+fn codex_rollout_tail_usage(path: &Path) -> Option<SessionUsage> {
+    use std::io::{Read, Seek, SeekFrom};
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"))
+    {
+        return None;
+    }
+    const TAIL: u64 = 512 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .rev()
+        .filter(|l| l.contains("\"token_count\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|v| codex_token_count_usage(v.get("payload")?))
+}
+
+/// `event_msg/token_count`: the last request's total is what currently sits in the context window.
+fn codex_token_count_usage(p: &Value) -> Option<SessionUsage> {
+    if p.get("type").and_then(Value::as_str) != Some("token_count") {
+        return None;
+    }
+    let info = p.get("info")?;
+    let window = info.get("model_context_window").and_then(Value::as_u64)?;
+    let used = info
+        .get("last_token_usage")
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(Value::as_u64)?;
+    let total = info
+        .get("total_token_usage")
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(Value::as_u64);
+    Some(SessionUsage {
+        context_used: used,
+        context_window: window,
+        cost_usd: None,
+        tokens: total,
+    })
+}
+
 /// 工具输出：`output` 可能是字符串，也可能是 `[{type:"input_text", text}]` 片段数组。
 /// 只留前 16 KB，超出时标记截断（完整内容仍在电脑上的记录里）。
 fn codex_call_output_text(p: &Value) -> Option<ToolOutput> {
@@ -2969,12 +3035,26 @@ fn codex_call_target(p: &Value) -> String {
     let text = picked
         .or_else(|| js_call_string_arg(raw))
         .unwrap_or_else(|| raw.to_string());
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next().unwrap_or("");
+    // Scripts often open with `r=.local/…`, `set -euo pipefail` or a comment; show the first real command.
+    let line = lines.find(|l| !is_shell_preamble(l)).unwrap_or(first);
     line.chars().take(120).collect()
+}
+
+fn is_shell_preamble(line: &str) -> bool {
+    if line.starts_with('#') || line.starts_with("set -") || line == "{" {
+        return true;
+    }
+    let mut parts = line.splitn(2, '=');
+    let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let name = name.strip_prefix("export ").unwrap_or(name);
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !value.contains(' ')
 }
 
 /// 在 code 模式的 JS 片段里找第一个 `cmd:"…"`（其次 `command`/`path`/`file_path`/`query`/`url`）的字符串值。
@@ -3071,6 +3151,34 @@ fn parse_codex_thread_read_items(res: &Value, _native_id: &str) -> Vec<Item> {
 
 #[cfg(test)]
 mod call_target_tests {
+    #[test]
+    fn shell_preamble_lines_are_skipped() {
+        let p = serde_json::json!({"input": "r=.local/phase10\nset -euo pipefail\njq '.items' \"$r/state.json\""});
+        assert_eq!(
+            super::codex_call_target(&p),
+            "jq '.items' \"$r/state.json\""
+        );
+        let p = serde_json::json!({"input": "x=1"});
+        assert_eq!(super::codex_call_target(&p), "x=1");
+    }
+
+    #[test]
+    fn token_count_gives_context_usage() {
+        let p = serde_json::json!({"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":90000},
+            "last_token_usage":{"total_tokens":28652},
+            "model_context_window":475000}});
+        let u = super::codex_token_count_usage(&p).unwrap();
+        assert_eq!(
+            (u.context_used, u.context_window, u.tokens),
+            (28652, 475000, Some(90000))
+        );
+        assert!(
+            super::codex_token_count_usage(&serde_json::json!({"type":"token_count","info":null}))
+                .is_none()
+        );
+    }
+
     #[test]
     fn code_mode_view_image_is_read() {
         let lines = vec![

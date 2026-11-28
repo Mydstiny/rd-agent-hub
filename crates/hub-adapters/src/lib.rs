@@ -395,6 +395,11 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     /// Read persisted session history normalized to unified Items.
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage>;
 
+    /// Latest context usage recorded in a session's own history (for sessions the Hub did not start).
+    async fn read_usage(&self, _native_id: &str) -> Option<hub_proto::SessionUsage> {
+        None
+    }
+
     /// Create or resume a managed session.
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>>;
 

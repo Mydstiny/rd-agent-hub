@@ -554,9 +554,23 @@ impl HubRuntime {
             }
         }
 
+        // Sessions started outside the Hub never stream usage events; read the latest context usage from the
+        // harness's own history so the context ring works for them too (e.g. Codex desktop sessions).
+        let mut session = row.summary.clone();
+        if !self.sessions.contains(&params.sid).await
+            && let Ok(adapter) = self.get_adapter(row.harness)
+            && let Some(usage) = adapter.read_usage(&row.native_id).await
+            && session.usage.as_ref() != Some(&usage)
+        {
+            session.usage = Some(usage);
+            let _ = self
+                .db
+                .upsert_session(&row.native_id, &session, row.archived);
+        }
+
         let seq = self.db.current_event_seq()?;
         Ok(SessionReadResult {
-            session: row.summary,
+            session,
             turns,
             items,
             more,
@@ -573,7 +587,7 @@ impl HubRuntime {
         harness: hub_proto::HarnessId,
         native_id: &str,
     ) -> bool {
-        const ITEM_PARSER_REV: &str = "5";
+        const ITEM_PARSER_REV: &str = "6";
         let key = format!("item_parser_rev:{sid}");
         if self.db.get_meta(&key).ok().flatten().as_deref() == Some(ITEM_PARSER_REV) {
             return false;
