@@ -47,6 +47,10 @@ pub fn classify_tool(native_name: &str, context_hint: Option<&str>) -> ToolClass
     }
 
     match lower.as_str() {
+        "view_image" | "viewimage" => ToolClassification {
+            category: ToolCategory::Read,
+            verb_key: "tool.view_image",
+        },
         "read" | "read_file" | "readfile" | "view_file" | "viewfile" | "cat" => {
             ToolClassification {
                 category: ToolCategory::Read,

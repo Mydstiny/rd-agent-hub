@@ -1,5 +1,7 @@
 <script lang="ts">
-  import type { Dict } from '../lib/i18n';
+  import type { TransitionConfig } from 'svelte/transition';
+  import { fmt, type Dict } from '../lib/i18n';
+  import { DUR, EASE, fadeQuick, reducedMotion, rise } from '../lib/motion';
   import type { HubSnapshotDto, QrPairDto } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
@@ -9,6 +11,7 @@
     snapshot,
     qrPair = null,
     copiedLink,
+    busyAction,
     onPickFolder,
     onAddRoot,
     onRemoveRoot,
@@ -20,6 +23,7 @@
     snapshot: HubSnapshotDto;
     qrPair?: QrPairDto | null;
     copiedLink: boolean;
+    busyAction: string | null;
     onPickFolder: () => void;
     onAddRoot: (path: string) => void;
     onRemoveRoot: (path: string) => void;
@@ -29,8 +33,32 @@
   } = $props();
 
   let step = $state<1 | 2 | 3 | 4>(1);
+  /** 1 = forward, -1 = back; drives which side the step content enters from. */
+  let stepDir = $state<1 | -1>(1);
+
+  /** New step enters 24px from the direction of travel (250ms); old leaves 12px the other way. */
+  function stepIn(_node: Element): TransitionConfig {
+    if (reducedMotion()) return { duration: DUR.reduced, css: (t) => `opacity: ${t}` };
+    const dx = 24 * stepDir;
+    return {
+      duration: 250,
+      delay: 60,
+      easing: EASE.out,
+      css: (t, u) => `opacity: ${t}; transform: translateX(${u * dx}px)`,
+    };
+  }
+  function stepOut(_node: Element): TransitionConfig {
+    if (reducedMotion()) return { duration: DUR.reduced, css: (t) => `opacity: ${t}` };
+    const dx = -12 * stepDir;
+    return {
+      duration: DUR.quick,
+      easing: EASE.in,
+      css: (t, u) => `opacity: ${t}; transform: translateX(${u * dx}px)`,
+    };
+  }
 
   function goNext() {
+    stepDir = 1;
     if (step === 1) step = 2;
     else if (step === 2) step = 3;
     else if (step === 3) {
@@ -43,6 +71,7 @@
   }
 
   function goBack() {
+    stepDir = -1;
     if (step === 2) step = 1;
     else if (step === 3) step = 2;
     else if (step === 4) step = 3;
@@ -58,8 +87,8 @@
 
 <div class="onb-wrap">
   <div class="onb-head">
-    <div class="step-dots" aria-label={`Step ${step} of 4`}>
-      {#each [1, 2, 3, 4] as s}
+    <div class="step-dots" role="img" aria-label={fmt(dict.onbStep, { n: step })}>
+      {#each [1, 2, 3, 4] as s (s)}
         <span class="step-dot" class:active={s === step} class:done={s < step}></span>
       {/each}
     </div>
@@ -68,103 +97,117 @@
     </button>
   </div>
 
-  <div class="onb-body" data-step={step}>
-    {#if step === 1}
-      <div class="hero-emblem">
-        <span class="emblem-glyph mono">&gt;_</span>
-      </div>
-      <h1 class="onb-title">{dict.onb1Title}</h1>
-      <p class="onb-desc">{dict.onb1Body}</p>
-      <div class="trust-card">
-        <Icon name="shield" size={16} />
-        <span>{dict.lanNote}</span>
-      </div>
-    {:else if step === 2}
-      <h2 class="onb-title">{dict.onb2Title}</h2>
-      <p class="onb-desc">{dict.onb2Body}</p>
-      <div class="group-card onb-list">
-        {#each snapshot.engines as eng, idx (eng.id)}
-          {#if idx > 0}
-            <div class="group-divider"></div>
-          {/if}
-          <div class="onb-row">
-            <EngineBadge engineId={eng.id} size={28} dimmed={!eng.installed} />
-            <div class="onb-row-text">
-              <div class="onb-row-name">{eng.displayName}</div>
-              <div class="onb-row-sub mono">
-                {eng.installed ? (eng.version ?? dict.engineReady) : dict.engineMissing}
-              </div>
-            </div>
-            <span class="onb-pill" class:ok={eng.installed}>
-              {eng.installed ? dict.engineReady : dict.engineMissing}
-            </span>
+  <div class="onb-stage">
+    {#key step}
+      <div class="onb-body" data-step={step} in:stepIn out:stepOut>
+        {#if step === 1}
+          <div class="hero-emblem" aria-hidden="true">
+            <span class="emblem-glyph mono">&gt;_</span>
           </div>
-        {/each}
-      </div>
-    {:else if step === 3}
-      <h2 class="onb-title">{dict.onb3Title}</h2>
-      <p class="onb-desc">{dict.onb3Body}</p>
-      <div class="group-card onb-list">
-        {#if snapshot.roots.length === 0}
-          <div class="onb-empty">{dict.rootsEmpty}</div>
-        {:else}
-          {#each snapshot.roots as root, idx (root)}
-            {#if idx > 0}
-              <div class="group-divider"></div>
-            {/if}
-            <div class="onb-row">
-              <Icon name="folder" size={15} />
-              <span class="mono truncate flex-1" style="font-size: 11.5px;">{compactPath(root)}</span>
-              <button type="button" class="rm-btn" onclick={() => onRemoveRoot(root)}>
-                <Icon name="x" size={12} />
-              </button>
-            </div>
-          {/each}
-        {/if}
-      </div>
-      <button type="button" class="btn accent-soft lg full" onclick={onPickFolder}>
-        <Icon name="plus" size={14} />
-        {dict.addFolder}
-      </button>
-      {#if snapshot.suggestedRoots.length > 0}
-        <div class="suggested-wrap">
-          <div class="suggested-label">{dict.onbSuggestedDirs}</div>
-          <div class="suggested-chips">
-            {#each snapshot.suggestedRoots as dir (dir)}
-              <button
-                type="button"
-                class="suggested-chip mono"
-                onclick={() => onAddRoot(dir)}
-              >
-                <Icon name="plus" size={11} />
-                <span class="truncate">{compactPath(dir)}</span>
-              </button>
+          <h1 class="onb-title">{dict.onb1Title}</h1>
+          <p class="onb-desc">{dict.onb1Body}</p>
+          <div class="trust-card">
+            <Icon name="shield" size={16} />
+            <span>{dict.lanNote}</span>
+          </div>
+        {:else if step === 2}
+          <h2 class="onb-title">{dict.onb2Title}</h2>
+          <p class="onb-desc">{dict.onb2Body}</p>
+          <div class="group-card onb-list">
+            {#each snapshot.engines as eng, idx (eng.id)}
+              <div class="onb-row" class:divided={idx > 0} in:rise|global={{ delay: 120 + idx * 80 }}>
+                <EngineBadge engineId={eng.id} size={28} dimmed={!eng.installed} />
+                <div class="onb-row-text">
+                  <div class="onb-row-name">{eng.displayName}</div>
+                  <div class="onb-row-sub mono">
+                    {eng.installed ? (eng.version ?? dict.engineReady) : dict.engineMissing}
+                  </div>
+                </div>
+                <span class="onb-pill" class:ok={eng.installed}>
+                  {eng.installed ? dict.engineReady : dict.engineMissing}
+                </span>
+              </div>
             {/each}
           </div>
-        </div>
-      {/if}
-      {#if snapshot.roots.length === 0}
-        <div class="need-root-hint">{dict.onbNeedRoot}</div>
-      {/if}
-    {:else}
-      <h2 class="onb-title">{dict.onb4Title}</h2>
-      <p class="onb-desc">{dict.onb4Body}</p>
-      <div class="onb-qr-wrap">
-        {#if qrPair}
-          <div class="onb-qr-frame">
-            {@html qrPair.svgQr}
+        {:else if step === 3}
+          <h2 class="onb-title">{dict.onb3Title}</h2>
+          <p class="onb-desc">{dict.onb3Body}</p>
+          <div class="group-card onb-list">
+            {#if snapshot.roots.length === 0}
+              <div class="onb-empty">{dict.rootsEmpty}</div>
+            {:else}
+              {#each snapshot.roots as root, idx (root)}
+                <div class="onb-row" class:divided={idx > 0} in:fadeQuick>
+                  <Icon name="folder" size={15} />
+                  <span class="mono truncate flex-1 root-path">{compactPath(root)}</span>
+                  <button
+                    type="button"
+                    class="rm-btn"
+                    title={dict.removeRoot}
+                    aria-label={`${dict.removeRoot} · ${compactPath(root)}`}
+                    onclick={() => onRemoveRoot(root)}
+                  >
+                    <Icon name="x" size={12} />
+                  </button>
+                </div>
+              {/each}
+            {/if}
           </div>
+          <button
+            type="button"
+            class="btn ghost lg full"
+            class:busy={busyAction === 'pick-folder'}
+            onclick={onPickFolder}
+          >
+            <span class="btn-label"><Icon name="plus" size={14} /> {dict.addFolder}</span>
+            {#if busyAction === 'pick-folder'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
+          </button>
+          {#if snapshot.suggestedRoots.length > 0}
+            <div class="suggested-wrap">
+              <div class="suggested-label">{dict.onbSuggestedDirs}</div>
+              <div class="suggested-chips">
+                {#each snapshot.suggestedRoots as dir (dir)}
+                  <button
+                    type="button"
+                    class="suggested-chip mono press-sm"
+                    onclick={() => onAddRoot(dir)}
+                  >
+                    <Icon name="plus" size={11} />
+                    <span class="truncate">{compactPath(dir)}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          {#if snapshot.roots.length === 0}
+            <div class="need-root-hint">{dict.onbNeedRoot}</div>
+          {/if}
         {:else}
-          <div class="onb-qr-placeholder">
-            <Icon name="qr" size={32} />
+          <h2 class="onb-title">{dict.onb4Title}</h2>
+          <p class="onb-desc">{dict.onb4Body}</p>
+          <div class="onb-qr-wrap">
+            {#if qrPair}
+              <div class="onb-qr-frame" in:fadeQuick={{ duration: DUR.std }}>
+                {@html qrPair.svgQr}
+              </div>
+            {:else}
+              <div class="onb-qr-placeholder" role="status" aria-busy="true">
+                <div class="onb-qr-block skeleton"></div>
+                <span class="onb-qr-text">{dict.qrGenerating}</span>
+              </div>
+            {/if}
           </div>
+          <button type="button" class="btn ghost full" onclick={onCopyLink} disabled={!qrPair}>
+            {#key copiedLink}
+              <span class="btn-label" in:fadeQuick={{ duration: 120 }}>
+                <Icon name={copiedLink ? 'check' : 'copy'} size={13} />
+                {copiedLink ? dict.copied : dict.copyLink}
+              </span>
+            {/key}
+          </button>
         {/if}
       </div>
-      <button type="button" class="btn ghost full" onclick={onCopyLink} disabled={!qrPair}>
-        <Icon name={copiedLink ? 'check' : 'copy'} size={13} />
-        {copiedLink ? dict.copied : dict.copyLink}
-      </button>
-    {/if}
+    {/key}
   </div>
 
   <div class="onb-foot">
@@ -175,7 +218,7 @@
     {/if}
     <button
       type="button"
-      class="btn accent lg flex-1"
+      class="btn primary lg flex-1"
       disabled={step === 3 && snapshot.roots.length === 0}
       onclick={goNext}
     >
@@ -187,6 +230,7 @@
 <style>
   .onb-wrap {
     flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     padding: 16px;
@@ -206,41 +250,58 @@
     gap: 6px;
   }
 
+  /* Neutral progress: current step is a text-colour capsule, done steps are muted. */
   .step-dot {
     height: 6px;
     width: 6px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     background: var(--border-strong);
-    transition: width 240ms var(--ease-spring), background-color 200ms ease;
+    transition:
+      width var(--dur-std) var(--ease-out),
+      background-color var(--dur-std) var(--ease-std);
   }
   .step-dot.active {
     width: 22px;
-    background: var(--accent);
+    background: var(--text-1);
   }
   .step-dot.done {
-    background: var(--ok);
+    background: var(--text-3);
   }
 
   .skip-btn {
-    font-size: 11.5px;
+    min-height: 24px;
+    font-size: var(--fs-footnote);
     color: var(--text-3);
-    padding: 3px 6px;
+    padding: 0 8px;
     border-radius: 6px;
   }
   .skip-btn:hover {
     color: var(--text-1);
-    background: var(--surface);
+    background: var(--hover-overlay);
+  }
+
+  /* Steps overlap in a fixed stage so entering/leaving content never pushes the footer. */
+  .onb-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
   }
 
   .onb-body {
-    flex: 1;
+    position: absolute;
+    inset: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
     gap: 12px;
     overflow-y: auto;
-    animation: tabEnter 220ms var(--ease-spring);
+  }
+  /* Centred when it fits, top-aligned and scrollable when it does not. */
+  .onb-body > :global(:first-child) {
+    margin-top: auto;
+  }
+  .onb-body > :global(:last-child) {
+    margin-bottom: auto;
   }
 
   .hero-emblem {
@@ -252,7 +313,6 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
     margin-bottom: 4px;
   }
 
@@ -263,7 +323,7 @@
   }
 
   .onb-title {
-    font-size: 16px;
+    font-size: var(--fs-display);
     font-weight: 700;
     color: var(--text-1);
     text-align: center;
@@ -271,7 +331,7 @@
   }
 
   .onb-desc {
-    font-size: 12px;
+    font-size: var(--fs-body);
     color: var(--text-2);
     text-align: center;
     line-height: 1.5;
@@ -286,7 +346,7 @@
     border-radius: var(--radius-md);
     background: var(--card);
     border: 0.5px solid var(--border);
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     width: 100%;
     margin-top: 6px;
@@ -294,13 +354,24 @@
 
   .onb-list {
     width: 100%;
+    flex-shrink: 0;
   }
 
   .onb-row {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 9px;
     padding: 8px 11px;
+  }
+  .onb-row.divided::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 12px;
+    right: 0;
+    height: 0.5px;
+    background: var(--divider);
   }
 
   .onb-row-text {
@@ -309,19 +380,23 @@
   }
 
   .onb-row-name {
-    font-size: 12.5px;
+    font-size: var(--fs-callout);
     font-weight: 600;
   }
 
   .onb-row-sub {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
   }
 
+  .root-path {
+    font-size: var(--fs-footnote);
+  }
+
   .onb-pill {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     padding: 2px 7px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     background: var(--surface);
     color: var(--text-3);
   }
@@ -334,13 +409,13 @@
   .onb-empty {
     padding: 16px;
     text-align: center;
-    font-size: 12px;
+    font-size: var(--fs-body);
     color: var(--text-3);
   }
 
   .rm-btn {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 6px;
     color: var(--text-3);
     display: inline-flex;
@@ -361,9 +436,9 @@
     width: 184px;
     height: 184px;
     padding: 10px;
-    border-radius: 14px;
+    border-radius: var(--radius-shell);
     background: #ffffff;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+    box-shadow: var(--shadow-qr);
   }
   .onb-qr-frame :global(svg) {
     width: 100%;
@@ -374,12 +449,28 @@
   .onb-qr-placeholder {
     width: 184px;
     height: 184px;
-    border-radius: 14px;
-    background: var(--surface);
+    border-radius: var(--radius-shell);
+    border: 0.5px solid var(--border);
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 10px;
+  }
+  .onb-qr-block {
+    width: 120px;
+    height: 120px;
+    border-radius: var(--radius-md);
+  }
+  .onb-qr-text {
+    font-size: var(--fs-caption);
     color: var(--text-3);
+  }
+
+  .btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .onb-foot {
@@ -394,7 +485,7 @@
     gap: 5px;
   }
   .suggested-label {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
     font-weight: 500;
   }
@@ -410,19 +501,18 @@
     height: 24px;
     max-width: 100%;
     padding: 0 8px;
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     background: var(--surface);
     border: 0.5px solid var(--border);
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
   }
   .suggested-chip:hover {
-    background: var(--accent-soft);
-    color: var(--accent);
-    border-color: var(--accent-border);
+    background: var(--surface-hover);
+    color: var(--text-1);
   }
   .need-root-hint {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--warn);
     text-align: center;
   }

@@ -2832,7 +2832,16 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_string();
-                let class = classify_tool(&name, None);
+                // code 模式下 `exec` 里只调用了 `tools.view_image(...)` 时，按查看图片归类，而不是「执行命令」。
+                let input = p.get("input").and_then(Value::as_str).unwrap_or("");
+                let class = if name == "exec"
+                    && input.contains("tools.view_image(")
+                    && !input.contains("tools.exec_command(")
+                {
+                    classify_tool("view_image", None)
+                } else {
+                    classify_tool(&name, None)
+                };
                 let target = codex_call_target(p);
                 if let Some(call_id) = p.get("call_id").and_then(Value::as_str) {
                     call_index.insert(call_id.to_string(), items.len());
@@ -3062,6 +3071,25 @@ fn parse_codex_thread_read_items(res: &Value, _native_id: &str) -> Vec<Item> {
 
 #[cfg(test)]
 mod call_target_tests {
+    #[test]
+    fn code_mode_view_image_is_read() {
+        let lines = vec![
+            serde_json::json!({"timestamp":"2026-11-27T16:26:07.873Z","type":"response_item","payload":{
+            "type":"custom_tool_call","id":"ctc_v","call_id":"call_v","name":"exec",
+            "input":"const i=await tools.view_image({path:\"/tmp/a.png\"});image(i.image_url)"}}),
+        ];
+        let items = super::parse_codex_rollout_entries(&lines, "n");
+        match &items[0].payload {
+            hub_proto::ItemPayload::Tool {
+                verb_key, target, ..
+            } => {
+                assert_eq!(verb_key, "tool.view_image");
+                assert_eq!(target, "/tmp/a.png");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     #[test]
     fn rollout_items_use_line_time_and_attach_output() {
         let lines = vec![

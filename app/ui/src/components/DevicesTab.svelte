@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Dict } from '../lib/i18n';
+  import { expand, slideAway } from '../lib/motion';
   import type { ApprovedBindingDto, DeviceRole, HubSnapshotDto, NormMode, PairedDeviceDto } from '../lib/types';
   import Icon from './Icons.svelte';
   import SegmentedControl from './SegmentedControl.svelte';
@@ -8,6 +9,7 @@
     dict,
     snapshot,
     nowMs,
+    busyAction,
     onUpdateDevice,
     onRevokeDevice,
     onRevokeBinding,
@@ -16,6 +18,7 @@
     dict: Dict;
     snapshot: HubSnapshotDto;
     nowMs: number;
+    busyAction: string | null;
     onUpdateDevice: (dev: PairedDeviceDto, role: DeviceRole, cap: string) => void;
     onRevokeDevice: (id: string) => void;
     onRevokeBinding: (bindingId: string) => void;
@@ -86,7 +89,8 @@
     {#each snapshot.devices as dev (dev.id)}
       {@const bindings = bindingsForDevice(dev.id)}
       {@const currentCap = dev.cap ?? 'global'}
-      <article class="device-card">
+      {@const removing = busyAction === `rm-${dev.id}`}
+      <article class="device-card" out:slideAway={{ gap: 12 }}>
         <div class="dev-head">
           <div class="dev-icon-wrap" class:online={dev.online}>
             <Icon name={deviceIcon(dev.kind)} size={16} />
@@ -103,7 +107,6 @@
           </div>
         </div>
 
-        <!-- Role Segmented Control -->
         <div class="control-row">
           <span class="ctrl-label">{dict.roleLabel}</span>
           <div class="ctrl-seg">
@@ -111,21 +114,23 @@
               options={roleOptions}
               value={dev.role}
               compact={true}
+              ariaLabel={dict.roleLabel}
               onchange={(val) => onUpdateDevice(dev, val as DeviceRole, currentCap)}
             />
           </div>
         </div>
 
-        <!-- Permission Cap Pill Strip -->
         <div class="cap-block">
           <span class="ctrl-label">{dict.capLabel}</span>
-          <div class="cap-pills">
+          <div class="cap-pills" role="radiogroup" aria-label={dict.capLabel}>
             {#each capOptions as opt (opt.value)}
               <button
                 type="button"
-                class="cap-pill"
+                class="cap-pill press-sm"
                 class:active={currentCap === opt.value}
                 class:warn={opt.value === 'full' && currentCap === 'full'}
+                role="radio"
+                aria-checked={currentCap === opt.value}
                 onclick={() => chooseCap(dev, opt.value)}
               >
                 {opt.label}
@@ -135,7 +140,7 @@
         </div>
 
         {#if confirmFullDeviceId === dev.id}
-          <div class="warn-drawer">
+          <div class="warn-drawer" transition:expand={{ gap: 10 }}>
             <div class="warn-text">
               <Icon name="alert" size={13} />
               <span>{dict.capFullWarn}</span>
@@ -164,7 +169,6 @@
           </div>
         {/if}
 
-        <!-- TextHelper Bindings -->
         {#if bindings.length > 0}
           <div class="bindings-section">
             <div class="bindings-head">{dict.deviceTextBindings}</div>
@@ -176,6 +180,7 @@
                 <button
                   type="button"
                   class="revoke-link"
+                  disabled={busyAction === `rb-${b.id}`}
                   onclick={() => onRevokeBinding(b.id)}
                 >
                   {dict.revoke}
@@ -185,7 +190,7 @@
           </div>
         {/if}
 
-        <!-- Footer: Safe two-step Revoke -->
+        <!-- Footer: two-step remove -->
         <div class="dev-foot">
           {#if confirmRemoveId === dev.id}
             <button
@@ -212,12 +217,13 @@
             <button
               type="button"
               class="btn danger sm"
+              class:busy={removing}
               onclick={() => {
                 confirmRemoveId = dev.id;
               }}
             >
-              <Icon name="trash" size={12} />
-              {dict.deviceRemove}
+              <span class="btn-label"><Icon name="trash" size={12} /> {dict.deviceRemove}</span>
+              {#if removing}<span class="btn-spinner" aria-hidden="true"></span>{/if}
             </button>
           {/if}
         </div>
@@ -242,7 +248,7 @@
   .empty-icon {
     width: 44px;
     height: 44px;
-    border-radius: 12px;
+    border-radius: var(--radius-card);
     background: var(--surface);
     color: var(--text-3);
     display: inline-flex;
@@ -252,13 +258,13 @@
   }
 
   .empty-title {
-    font-size: 13px;
+    font-size: var(--fs-title);
     font-weight: 600;
     color: var(--text-1);
   }
 
   .empty-hint {
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-3);
     margin-bottom: 4px;
   }
@@ -271,7 +277,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
   }
 
   .dev-head {
@@ -283,13 +288,16 @@
   .dev-icon-wrap {
     width: 34px;
     height: 34px;
-    border-radius: 9px;
+    border-radius: var(--radius-md);
     background: var(--surface);
     color: var(--text-2);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    transition:
+      background-color var(--dur-std) var(--ease-std),
+      color var(--dur-std) var(--ease-std);
   }
   .dev-icon-wrap.online {
     background: var(--ok-soft);
@@ -309,13 +317,13 @@
   }
 
   .dev-name {
-    font-size: 13px;
+    font-size: var(--fs-title);
     font-weight: 600;
     color: var(--text-1);
   }
 
   .dev-id {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     margin-top: 1px;
   }
 
@@ -323,19 +331,23 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     font-weight: 500;
     padding: 2px 7px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     background: var(--surface);
     color: var(--text-3);
     flex-shrink: 0;
+    transition:
+      background-color var(--dur-std) var(--ease-std),
+      color var(--dur-std) var(--ease-std);
   }
   .status-pill .dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
     background: var(--text-3);
+    transition: background-color var(--dur-std) var(--ease-std);
   }
   .status-pill.online {
     background: var(--ok-soft);
@@ -355,7 +367,7 @@
   }
 
   .ctrl-label {
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     font-weight: 500;
     flex-shrink: 0;
@@ -377,13 +389,14 @@
     gap: 5px;
   }
 
+  /* Neutral selection: text-colour fill, background-colour label (spec 06 §2.1). */
   .cap-pill {
     height: 24px;
-    padding: 0 8px;
-    border-radius: 7px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
     background: var(--surface);
     border: 0.5px solid transparent;
-    font-size: 11px;
+    font-size: var(--fs-caption);
     font-weight: 500;
     color: var(--text-2);
   }
@@ -392,12 +405,16 @@
     color: var(--text-1);
   }
   .cap-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--text-1);
+    color: var(--bg-solid);
     font-weight: 600;
   }
-  .cap-pill.warn {
+  .cap-pill.active:hover {
+    background: var(--text-1);
+    color: var(--bg-solid);
+  }
+  .cap-pill.warn,
+  .cap-pill.warn:hover {
     background: var(--warn-soft);
     border-color: color-mix(in srgb, var(--warn) 38%, transparent);
     color: var(--warn);
@@ -411,14 +428,13 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    animation: cardReveal 160ms var(--ease-spring);
   }
 
   .warn-text {
     display: flex;
     align-items: flex-start;
     gap: 6px;
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--warn);
     line-height: 1.4;
   }
@@ -428,20 +444,24 @@
     justify-content: flex-end;
     gap: 6px;
   }
+  .warn-btns :global(.btn.ghost) {
+    background: var(--card-solid);
+  }
 
   .bindings-section {
     background: var(--surface);
     border-radius: var(--radius-sm);
-    padding: 8px 9px;
+    padding: 6px 9px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 2px;
   }
 
   .bindings-head {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     font-weight: 600;
     color: var(--text-3);
+    padding-top: 2px;
   }
 
   .binding-row {
@@ -449,7 +469,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
   }
 
   .binding-label {
@@ -457,17 +477,30 @@
   }
 
   .revoke-link {
-    font-size: 11px;
+    min-height: 24px;
+    padding: 0 6px;
+    margin-right: -6px;
+    border-radius: 6px;
+    font-size: var(--fs-caption);
     color: var(--err);
     font-weight: 500;
     flex-shrink: 0;
+  }
+  .revoke-link:hover:not(:disabled) {
+    background: var(--err-soft);
   }
 
   .dev-foot {
     display: flex;
     justify-content: flex-end;
     gap: 6px;
-    padding-top: 4px;
+    padding-top: 8px;
     border-top: 0.5px solid var(--divider);
+  }
+
+  .btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 </style>

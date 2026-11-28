@@ -1,12 +1,22 @@
 <script lang="ts">
-  import type { Dict } from '../lib/i18n';
-  import type { ActiveSessionDto, EngineRowDto, HubSnapshotDto, PairAddress } from '../lib/types';
+  import { flip } from 'svelte/animate';
+  import { fmt, type Dict, type Locale } from '../lib/i18n';
+  import { DUR, EASE, expand, reducedMotion } from '../lib/motion';
+  import type {
+    ActiveSessionDto,
+    EngineRowDto,
+    HubSnapshotDto,
+    PairAddress,
+    QuotaDto,
+    QuotaWindow,
+  } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
   import Toggle from './Toggle.svelte';
 
   let {
     dict,
+    locale,
     snapshot,
     busyAction,
     onRescanEngines,
@@ -14,8 +24,10 @@
     onSaveEnginePath,
     onGoPair,
     onNotify,
+    onError,
   }: {
     dict: Dict;
+    locale: Locale;
     snapshot: HubSnapshotDto;
     busyAction: string | null;
     onRescanEngines: () => void;
@@ -23,6 +35,7 @@
     onSaveEnginePath: (engineId: string, path: string) => void;
     onGoPair: () => void;
     onNotify: (msg: string) => void;
+    onError: (err: unknown) => void;
   } = $props();
 
   let expandedEngine = $state<string | null>(null);
@@ -30,6 +43,8 @@
   let copiedEndpoint = $state<string | null>(null);
   let showAllAddresses = $state(false);
   let sessionFilter = $state<'all' | 'running'>('all');
+
+  const flipParams = { duration: () => (reducedMotion() ? 0 : DUR.std), easing: EASE.out };
 
   let filteredSessions = $derived(
     sessionFilter === 'running'
@@ -88,7 +103,7 @@
         if (copiedEndpoint === addr.h) copiedEndpoint = null;
       }, 1600);
     } catch {
-      /* clipboard unavailable */
+      onError(dict.errClipboard);
     }
   }
 
@@ -105,6 +120,56 @@
     if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
     if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
     return `${n}`;
+  }
+
+  /** Quota timestamps are epoch ms; tolerate seconds from older adapters. */
+  function toMs(ts: number): number {
+    return ts < 1e12 ? ts * 1000 : ts;
+  }
+
+  function formatReset(ts: number): string {
+    const ms = toMs(ts);
+    const d = new Date(ms);
+    const lang = locale === 'zh-CN' ? 'zh-CN' : 'en-US';
+    if (ms - Date.now() < 20 * 3600 * 1000) {
+      return d.toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    return d.toLocaleDateString(lang, { month: 'short', day: 'numeric' });
+  }
+
+  function windowLabel(w: QuotaWindow): string {
+    if (w.kind === '5h') return dict.fiveHours;
+    if (w.kind === 'week') return dict.week;
+    if (w.kind === 'month') return dict.month;
+    return w.label ?? w.kind;
+  }
+
+  function windowTitle(w: QuotaWindow): string {
+    const head = `${windowLabel(w)} · ${Math.round(w.usedPercent)}%`;
+    return w.resetsAt ? `${head} · ${fmt(dict.quotaResetsAt, { time: formatReset(w.resetsAt) })}` : head;
+  }
+
+  type QuotaView =
+    | { kind: 'bars'; windows: QuotaWindow[] }
+    | { kind: 'usage'; text: string }
+    | { kind: 'note'; text: string; tone: 'muted' | 'warn' }
+    | { kind: 'none' };
+
+  function quotaView(q: QuotaDto | null | undefined): QuotaView {
+    if (!q) return { kind: 'none' };
+    if (q.limited) {
+      const text = q.limited.resetsAt
+        ? fmt(dict.quotaLimitedUntil, { time: formatReset(q.limited.resetsAt) })
+        : dict.quotaLimited;
+      return { kind: 'note', text, tone: 'warn' };
+    }
+    if (q.state === 'unavailable') return { kind: 'note', text: dict.quotaUnavailable, tone: 'muted' };
+    if (q.state === 'needs_run') return { kind: 'note', text: dict.quotaNeedsRun, tone: 'muted' };
+    if (q.windows.length > 0) return { kind: 'bars', windows: q.windows.slice(0, 2) };
+    if (q.usage) {
+      return { kind: 'usage', text: `${dict.tokensToday} ${formatTokens(q.usage.tokensToday)}` };
+    }
+    return { kind: 'none' };
   }
 
   function sessionStatusMeta(s: ActiveSessionDto): { label: string; tone: string } {
@@ -130,7 +195,7 @@
 </script>
 
 <div class="tab-pane">
-  <!-- Hero Status + Network Endpoints Card -->
+  <!-- Hero status + reachable addresses -->
   <section class="hero-card">
     <div class="hero-top">
       <div class="hero-status">
@@ -173,7 +238,7 @@
           {@const copied = copiedEndpoint === addr.h}
           <button
             type="button"
-            class="endpoint-pill"
+            class="endpoint-pill press-sm"
             class:mesh
             class:copied
             onclick={() => copyEndpoint(addr)}
@@ -187,17 +252,20 @@
         {#if secondaryAddresses.length > 0 && primaryAddresses.length > 0}
           <button
             type="button"
-            class="endpoint-more mono"
+            class="endpoint-more press-sm"
+            aria-expanded={showAllAddresses}
             onclick={() => (showAllAddresses = !showAllAddresses)}
           >
-            {showAllAddresses ? '−' : `+${secondaryAddresses.length} IPv6`}
+            {showAllAddresses
+              ? dict.endpointsLess
+              : fmt(dict.endpointsMore, { n: secondaryAddresses.length })}
           </button>
         {/if}
       {/if}
     </div>
   </section>
 
-  <!-- Local Coding AIs -->
+  <!-- Local coding AIs -->
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.enginesTitle}</span>
@@ -213,15 +281,13 @@
     </div>
 
     <div class="group-card">
-      {#each sortedEngines as eng, idx (eng.id)}
+      {#each sortedEngines as eng (eng.id)}
         {@const open = expandedEngine === eng.id}
-        {#if idx > 0}
-          <div class="group-divider"></div>
-        {/if}
-        <div class="engine-item" class:open>
+        {@const qv = quotaView(eng.quota)}
+        <div class="engine-item" class:open animate:flip={flipParams}>
           <button
             type="button"
-            class="engine-row"
+            class="engine-row focus-inset"
             onclick={() => toggleExpand(eng)}
             aria-expanded={open}
           >
@@ -238,6 +304,9 @@
                 {#if eng.version}
                   <span class="ver-pill mono">{eng.version}</span>
                 {/if}
+                {#if eng.quota?.plan}
+                  <span class="ver-pill" title={dict.quotaPlan}>{eng.quota.plan}</span>
+                {/if}
                 {#if eng.untested}
                   <span class="state-chip warn">{dict.engineUntested}</span>
                 {/if}
@@ -246,11 +315,13 @@
               <div class="engine-meta">
                 {#if !eng.installed}
                   <span class="subtle">{dict.engineMissing}</span>
+                {:else if eng.state === 'error'}
+                  <span class="meta-err truncate">{dict.engineError}</span>
                 {:else if !eng.enabled}
                   <span class="subtle">{dict.engineDisabled}</span>
                 {:else if eng.runningSessions > 0}
                   <span class="meta-live">
-                    <span class="mini-dot"></span>
+                    <span class="mini-dot pulse-loop"></span>
                     {eng.runningSessions} {dict.engineRunning}
                   </span>
                 {:else}
@@ -259,76 +330,80 @@
               </div>
             </div>
 
-            {#if eng.quota && eng.quota.windows.length > 0}
+            {#if qv.kind === 'bars'}
               <div class="quota-mini-stack">
-                {#each eng.quota.windows.slice(0, 2) as w (w.kind + (w.label ?? ''))}
-                  <div class="quota-mini-row">
-                    <span class="quota-kind">
-                      {w.kind === '5h' ? dict.fiveHours : w.kind === 'week' ? dict.week : (w.label ?? w.kind)}
-                    </span>
+                {#each qv.windows as w (w.kind + (w.label ?? ''))}
+                  <div class="quota-mini-row" title={windowTitle(w)}>
+                    <span class="quota-kind">{windowLabel(w)}</span>
                     <div class="quota-bar">
                       <div
                         class={`quota-fill ${barTone(w.usedPercent)}`}
-                        style={`width: ${Math.min(100, Math.max(4, w.usedPercent))}%`}
+                        style={`transform: scaleX(${Math.min(100, Math.max(0, w.usedPercent)) / 100})`}
                       ></div>
                     </div>
                     <span class="quota-pct mono">{Math.round(w.usedPercent)}%</span>
                   </div>
                 {/each}
               </div>
-            {:else if eng.quota?.usage}
-              <span class="usage-chip mono">
-                {formatTokens(eng.quota.usage.tokensToday)}
+            {:else if qv.kind === 'usage'}
+              <span class="usage-chip">{qv.text}</span>
+            {:else if qv.kind === 'note'}
+              <span class="quota-note truncate" class:warn={qv.tone === 'warn'} title={qv.text}>
+                {qv.text}
               </span>
             {/if}
 
-            <span class="chevron" class:rotated={open}>
+            <span class="chevron" class:rotated={open} aria-hidden="true">
               <Icon name="chevron-right" size={13} />
             </span>
           </button>
 
           {#if open}
-            <div class="engine-drawer">
-              {#if eng.id === 'pi'}
-                <div class="pi-hint">
-                  <Icon name="shield" size={12} />
-                  <span>{dict.piNativeHint}</span>
-                </div>
-              {/if}
-              <div class="drawer-row">
-                <span class="drawer-label">{dict.engineAllowMobile}</span>
-                <Toggle
-                  checked={eng.enabled}
-                  disabled={!eng.installed}
-                  ariaLabel={eng.displayName}
-                  onchange={(next) => onToggleEngine(eng, next)}
-                />
-              </div>
-
-              <div class="drawer-path">
-                <label class="path-label" for={`eng-path-${eng.id}`}>{dict.enginePathLabel}</label>
-                <div class="path-controls">
-                  <input
-                    id={`eng-path-${eng.id}`}
-                    type="text"
-                    class="text-input mono"
-                    placeholder={dict.enginePathPlaceholder}
-                    value={pathDrafts[eng.id] ?? eng.manualPath}
-                    oninput={(ev) => {
-                      pathDrafts = {
-                        ...pathDrafts,
-                        [eng.id]: (ev.currentTarget as HTMLInputElement).value,
-                      };
-                    }}
+            <div class="engine-drawer" transition:expand>
+              <div class="drawer-inner">
+                {#if eng.id === 'pi'}
+                  <div class="pi-hint">
+                    <Icon name="shield" size={12} />
+                    <span>{dict.piNativeHint}</span>
+                  </div>
+                {/if}
+                <div class="drawer-row">
+                  <span class="drawer-label">{dict.engineAllowMobile}</span>
+                  <Toggle
+                    checked={eng.enabled}
+                    disabled={!eng.installed}
+                    ariaLabel={`${dict.engineAllowMobile} · ${eng.displayName}`}
+                    onchange={(next) => onToggleEngine(eng, next)}
                   />
-                  <button
-                    type="button"
-                    class="btn ghost sm"
-                    onclick={() =>
-                      onSaveEnginePath(eng.id, pathDrafts[eng.id] ?? eng.manualPath)}
-                  >
-                    {dict.save}
-                  </button>
+                </div>
+
+                <div class="drawer-path">
+                  <label class="path-label" for={`eng-path-${eng.id}`}>{dict.enginePathLabel}</label>
+                  <div class="path-controls">
+                    <input
+                      id={`eng-path-${eng.id}`}
+                      type="text"
+                      class="text-input mono"
+                      placeholder={dict.enginePathPlaceholder}
+                      value={pathDrafts[eng.id] ?? eng.manualPath}
+                      oninput={(ev) => {
+                        pathDrafts = {
+                          ...pathDrafts,
+                          [eng.id]: (ev.currentTarget as HTMLInputElement).value,
+                        };
+                      }}
+                    />
+                    <button
+                      type="button"
+                      class="btn ghost sm"
+                      class:busy={busyAction === `path-${eng.id}`}
+                      onclick={() =>
+                        onSaveEnginePath(eng.id, pathDrafts[eng.id] ?? eng.manualPath)}
+                    >
+                      <span>{dict.save}</span>
+                      {#if busyAction === `path-${eng.id}`}<span class="btn-spinner" aria-hidden="true"></span>{/if}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -338,28 +413,30 @@
     </div>
   </section>
 
-  <!-- Recent Sessions -->
+  <!-- Recent sessions -->
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.activeSessionsTitle}</span>
-      <div class="filter-pills">
+      <div class="filter-pills" role="group" aria-label={dict.activeSessionsTitle}>
         <button
           type="button"
-          class="filter-pill"
+          class="filter-pill press-sm"
           class:active={sessionFilter === 'all'}
+          aria-pressed={sessionFilter === 'all'}
           onclick={() => (sessionFilter = 'all')}
         >
           {dict.sessionsAll}
         </button>
         <button
           type="button"
-          class="filter-pill"
+          class="filter-pill press-sm"
           class:active={sessionFilter === 'running'}
+          aria-pressed={sessionFilter === 'running'}
           onclick={() => (sessionFilter = 'running')}
         >
           {dict.sessionsRunningOnly}
           {#if snapshot.activeSessionsCount > 0}
-            <span class="mono">({snapshot.activeSessionsCount})</span>
+            <span class="tnum">{snapshot.activeSessionsCount}</span>
           {/if}
         </button>
       </div>
@@ -367,16 +444,15 @@
 
     {#if filteredSessions.length === 0}
       <div class="empty-inline">
-        <span class="subtle">{dict.noActiveSessions}</span>
+        <span class="subtle">
+          {sessionFilter === 'running' ? dict.noRunningSessions : dict.noActiveSessions}
+        </span>
       </div>
     {:else}
       <div class="group-card">
-        {#each filteredSessions as sess, idx (sess.sid)}
+        {#each filteredSessions as sess (sess.sid)}
           {@const meta = sessionStatusMeta(sess)}
-          {#if idx > 0}
-            <div class="group-divider"></div>
-          {/if}
-          <div class="session-row">
+          <div class="session-row" animate:flip={flipParams}>
             <EngineBadge engineId={sess.engineId} size={26} running={sess.status === 'running'} />
             <div class="session-info">
               <div class="session-title truncate">{sessionTitle(sess)}</div>
@@ -401,7 +477,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
   }
 
   .hero-top {
@@ -423,6 +498,9 @@
     height: 9px;
     border-radius: 50%;
     flex-shrink: 0;
+    transition:
+      background-color var(--dur-std) var(--ease-std),
+      box-shadow var(--dur-std) var(--ease-std);
   }
   .pulse-dot.online {
     background: var(--ok);
@@ -442,14 +520,14 @@
   }
 
   .hero-headline {
-    font-size: 13px;
+    font-size: var(--fs-title);
     font-weight: 600;
     color: var(--text-1);
     line-height: 1.25;
   }
 
   .hero-sub {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-3);
     margin-top: 1px;
   }
@@ -463,7 +541,7 @@
   }
 
   .endpoint-empty {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-3);
   }
 
@@ -473,10 +551,10 @@
     gap: 5px;
     height: 24px;
     padding: 0 8px;
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     background: var(--surface);
     border: 0.5px solid var(--border);
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
   }
   .endpoint-pill:hover {
@@ -496,39 +574,40 @@
 
   .ep-kind {
     font-weight: 600;
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
   }
   .ep-ip {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     opacity: 0.92;
   }
 
   .endpoint-more {
     height: 24px;
-    padding: 0 7px;
-    border-radius: 7px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
     background: transparent;
     border: 0.5px dashed var(--border-strong);
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
   }
   .endpoint-more:hover {
     color: var(--text-1);
-    background: var(--surface);
+    background: var(--hover-overlay);
   }
 
-  .link-action {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--accent);
-    padding: 2px 5px;
-    border-radius: 6px;
+  .engine-item {
+    position: relative;
   }
-  .link-action:hover:not(:disabled) {
-    background: var(--accent-soft);
+  /* Divider lives on the row so each keyed block is one element (needed for animate:flip). */
+  .engine-item + .engine-item::before,
+  .session-row + .session-row::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 12px;
+    right: 0;
+    height: 0.5px;
+    background: var(--divider);
   }
 
   .engine-row {
@@ -540,10 +619,11 @@
     text-align: left;
   }
   .engine-row:hover {
-    background: var(--surface);
+    background: var(--hover-overlay);
   }
   .engine-row:active {
-    transform: none;
+    background: var(--pressed-overlay);
+    transition-duration: 0ms;
   }
 
   .engine-info {
@@ -559,38 +639,46 @@
   }
 
   .engine-name {
-    font-size: 12.5px;
+    font-size: var(--fs-callout);
     font-weight: 600;
     color: var(--text-1);
   }
 
   .ver-pill {
-    font-size: 10px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
     background: var(--surface);
     padding: 1px 5px;
-    border-radius: 5px;
+    border-radius: var(--radius-xs);
+    white-space: nowrap;
   }
 
   .state-chip.warn {
-    font-size: 10px;
+    font-size: var(--fs-micro);
     font-weight: 500;
     color: var(--warn);
     background: var(--warn-soft);
     padding: 1px 5px;
-    border-radius: 5px;
+    border-radius: var(--radius-xs);
+    white-space: nowrap;
   }
 
   .engine-meta {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     margin-top: 1px;
     display: flex;
     align-items: center;
     gap: 4px;
+    min-width: 0;
   }
 
   .meta-ok {
     color: var(--ok);
+    font-weight: 500;
+  }
+
+  .meta-err {
+    color: var(--err);
     font-weight: 500;
   }
 
@@ -607,87 +695,62 @@
     height: 6px;
     border-radius: 50%;
     background: var(--accent);
-    animation: pulseDot 1.6s ease-in-out infinite;
   }
 
   .quota-mini-stack {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    width: 92px;
+    gap: 4px;
+    width: 116px;
     flex-shrink: 0;
   }
 
   .quota-mini-row {
     display: grid;
-    grid-template-columns: 24px 1fr 26px;
+    grid-template-columns: 34px 1fr 28px;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
   }
 
   .quota-kind {
-    font-size: 9.5px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .quota-pct {
-    font-size: 9.5px;
+    font-size: var(--fs-micro);
     font-weight: 600;
     color: var(--text-2);
     text-align: right;
   }
 
-  .pi-hint {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-2);
-    background: var(--card);
-    border: 0.5px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 7px 8px;
-    line-height: 1.4;
-  }
-
-  .filter-pills {
-    display: inline-flex;
-    gap: 4px;
-  }
-
-  .filter-pill {
-    font-size: 10.5px;
-    font-weight: 500;
-    padding: 2px 7px;
-    border-radius: 99px;
+  .quota-note {
+    max-width: 120px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
-    background: transparent;
+    flex-shrink: 1;
   }
-  .filter-pill:hover {
-    background: var(--surface);
-    color: var(--text-1);
-  }
-  .filter-pill.active {
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
+  .quota-note.warn {
+    color: var(--warn);
+    font-weight: 500;
   }
 
   .quota-bar {
     width: 100%;
     height: 4px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     background: var(--surface-hover);
     overflow: hidden;
   }
 
+  /* scaleX instead of width: GPU-only, real value (no fake floor), grows from 0 once. */
   .quota-fill {
+    width: 100%;
     height: 100%;
-    border-radius: 99px;
-    transition: width 300ms var(--ease-spring);
+    transform-origin: left center;
+    transition: transform var(--dur-value) var(--ease-std);
+    animation: growX var(--dur-grow) var(--ease-out);
   }
   .quota-fill.ok {
     background: var(--ok);
@@ -700,17 +763,21 @@
   }
 
   .usage-chip {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     color: var(--text-2);
     background: var(--surface);
     padding: 2px 6px;
     border-radius: 6px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   .chevron {
     color: var(--text-3);
     display: inline-flex;
-    transition: transform 200ms var(--ease-spring);
+    transition:
+      transform var(--dur-std) var(--ease-out),
+      color var(--dur-instant) var(--ease-out);
   }
   .chevron.rotated {
     transform: rotate(90deg);
@@ -718,13 +785,14 @@
   }
 
   .engine-drawer {
-    padding: 9px 12px 11px;
     border-top: 0.5px solid var(--divider);
     background: var(--surface);
+  }
+  .drawer-inner {
+    padding: 9px 12px 11px;
     display: flex;
     flex-direction: column;
     gap: 9px;
-    animation: cardReveal 170ms var(--ease-spring);
   }
 
   .drawer-row {
@@ -735,7 +803,7 @@
   }
 
   .drawer-label {
-    font-size: 12px;
+    font-size: var(--fs-body);
     color: var(--text-1);
     font-weight: 500;
   }
@@ -747,7 +815,7 @@
   }
 
   .path-label {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
   }
 
@@ -756,11 +824,50 @@
     gap: 6px;
     align-items: center;
   }
+  .path-controls :global(.btn.ghost) {
+    background: var(--card-solid);
+    border: 0.5px solid var(--border);
+  }
 
-  .count-pill {
-    font-size: 10.5px;
-    font-weight: 600;
+  .pi-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: var(--fs-caption);
+    color: var(--text-2);
+    background: var(--card-solid);
+    border: 0.5px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 8px;
+    line-height: 1.4;
+  }
+
+  .filter-pills {
+    display: inline-flex;
+    gap: 2px;
+  }
+
+  /* Neutral selection: text-colour label on an 8% text-colour tint (spec 06 §2.1). */
+  .filter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
+    font-size: var(--fs-micro);
+    font-weight: 500;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
     color: var(--text-3);
+    background: transparent;
+  }
+  .filter-pill:hover {
+    background: var(--hover-overlay);
+    color: var(--text-1);
+  }
+  .filter-pill.active {
+    background: var(--select-soft);
+    color: var(--text-1);
+    font-weight: 600;
   }
 
   .empty-inline {
@@ -769,10 +876,11 @@
     border-radius: var(--radius-card);
     padding: 14px;
     text-align: center;
-    font-size: 12px;
+    font-size: var(--fs-body);
   }
 
   .session-row {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -785,22 +893,25 @@
   }
 
   .session-title {
-    font-size: 12px;
+    font-size: var(--fs-body);
     font-weight: 500;
     color: var(--text-1);
   }
 
   .session-sub {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
   }
 
   .status-badge {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     font-weight: 600;
     padding: 2px 7px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     flex-shrink: 0;
+    transition:
+      background-color var(--dur-std) var(--ease-std),
+      color var(--dur-std) var(--ease-std);
   }
   .status-badge.accent {
     background: var(--accent-soft);

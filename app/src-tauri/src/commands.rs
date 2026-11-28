@@ -1024,7 +1024,7 @@ pub fn export_diagnostics(state: State<'_, AppHubState>) -> Result<ExportDiagDto
 #[tauri::command]
 pub fn hide_popover(app: AppHandle) {
     if let Some(win) = app.get_webview_window("popover") {
-        let _ = win.hide();
+        crate::begin_hide_popover(&win);
     }
 }
 

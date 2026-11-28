@@ -573,7 +573,7 @@ impl HubRuntime {
         harness: hub_proto::HarnessId,
         native_id: &str,
     ) -> bool {
-        const ITEM_PARSER_REV: &str = "4";
+        const ITEM_PARSER_REV: &str = "5";
         let key = format!("item_parser_rev:{sid}");
         if self.db.get_meta(&key).ok().flatten().as_deref() == Some(ITEM_PARSER_REV) {
             return false;

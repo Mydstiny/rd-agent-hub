@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Dict } from '../lib/i18n';
+  import { fmt, type Dict } from '../lib/i18n';
+  import { DUR, fadeQuick } from '../lib/motion';
   import type { HubSnapshotDto, PairAddress, QrPairDto } from '../lib/types';
   import Icon from './Icons.svelte';
 
@@ -27,6 +28,7 @@
   const RING_R = 9;
   const RING_C = 2 * Math.PI * RING_R;
 
+  let generating = $derived(busyAction === 'qr');
   let remainingSecs = $derived(
     qrPair ? Math.max(0, Math.ceil((qrPair.expiresAtMs - nowMs) / 1000)) : 0,
   );
@@ -41,10 +43,11 @@
     primaryAddresses.length > 0 ? primaryAddresses : snapshot.addresses.slice(0, 3),
   );
 
-  function formatMmSs(secs: number): string {
+  /** "1 分 59 秒" / "1m 59s"; under a minute only seconds. */
+  function formatDuration(secs: number): string {
     const m = Math.floor(secs / 60);
     const s = secs % 60;
-    return `${m}:${s.toString().padStart(2, '0')}`;
+    return m > 0 ? fmt(dict.durMinSec, { m, s }) : fmt(dict.durSec, { s });
   }
 
   function addrTag(addr: PairAddress): string {
@@ -63,31 +66,35 @@
 <div class="tab-pane">
   <section class="qr-card">
     <div class="qr-header">
-      <div>
-        <h2 class="qr-title">{dict.qrTitle}</h2>
-        <p class="qr-hint">{dict.qrHint}</p>
-      </div>
+      <h2 class="qr-title">{dict.qrTitle}</h2>
+      <p class="qr-hint">{dict.qrHint}</p>
     </div>
 
     <div class="qr-stage">
       {#if qrPair}
-        <div class="qr-frame" class:expired>
+        <div class="qr-frame" class:expired in:fadeQuick={{ duration: DUR.std }}>
           <div class="qr-svg">
             {@html qrPair.svgQr}
           </div>
           {#if expired}
-            <div class="expired-scrim">
+            <div class="expired-scrim" in:fadeQuick>
               <span>{dict.qrExpired}</span>
-              <button type="button" class="btn accent sm" onclick={onRefreshQr}>
-                <Icon name="refresh" size={12} />
-                {dict.qrRefresh}
+              <button
+                type="button"
+                class="btn primary sm"
+                class:busy={generating}
+                onclick={onRefreshQr}
+              >
+                <span class="btn-label"><Icon name="refresh" size={12} /> {dict.qrRegenerate}</span>
+                {#if generating}<span class="btn-spinner" aria-hidden="true"></span>{/if}
               </button>
             </div>
           {/if}
         </div>
       {:else}
-        <div class="qr-skeleton">
-          <Icon name="qr" size={32} />
+        <div class="qr-skeleton" role="status" aria-busy="true">
+          <div class="qr-skeleton-block skeleton"></div>
+          <span class="qr-skeleton-text">{dict.qrGenerating}</span>
         </div>
       {/if}
     </div>
@@ -106,45 +113,53 @@
             stroke-dashoffset={ringOffset}
           />
         </svg>
-        <span class="mono tnum ring-text" class:expired>
+        <span class="tnum ring-text" class:expired>
           {#if expired}
             {dict.qrExpired}
+          {:else if qrPair}
+            {dict.qrValidFor} {formatDuration(remainingSecs)}
           {:else}
-            {dict.qrValidFor} {formatMmSs(remainingSecs)}
+            {dict.qrGenerating}
           {/if}
         </span>
       </div>
 
-      <button
-        type="button"
-        class="btn ghost sm"
-        disabled={busyAction === 'qr'}
-        onclick={onRefreshQr}
-      >
-        <Icon name="refresh" size={12} className={busyAction === 'qr' ? 'spin' : ''} />
-        {dict.qrRefresh}
-      </button>
+      {#if !expired}
+        <button
+          type="button"
+          class="btn ghost sm"
+          disabled={generating}
+          onclick={onRefreshQr}
+          transition:fadeQuick
+        >
+          <Icon name="refresh" size={12} className={generating ? 'spin' : ''} />
+          {dict.qrRefresh}
+        </button>
+      {/if}
     </div>
 
     <button
       type="button"
       class="btn lg full"
       class:primary={!copiedLink}
-      class:copied-btn={copiedLink}
+      class:ok-solid={copiedLink}
       disabled={!qrPair || expired}
       onclick={onCopyLink}
     >
-      <Icon name={copiedLink ? 'check' : 'copy'} size={13.5} />
-      {copiedLink ? dict.copied : dict.copyLink}
+      {#key copiedLink}
+        <span class="btn-label" in:fadeQuick={{ duration: 120 }}>
+          <Icon name={copiedLink ? 'check' : 'copy'} size={13.5} />
+          {copiedLink ? dict.copied : dict.copyLink}
+        </span>
+      {/key}
     </button>
   </section>
 
-  <!-- Embedded Reachable Endpoints -->
   {#if snapshot.addresses.length > 0}
     <section class="section">
       <div class="section-head">
         <span class="section-title">{dict.networkReachable}</span>
-        <span class="mono subtle" style="font-size: 10.5px;">:{snapshot.port}</span>
+        <span class="mono subtle port-tag">:{snapshot.port}</span>
       </div>
       <div class="addr-grid">
         {#each displayAddresses as addr (addr.t + ':' + addr.h)}
@@ -174,18 +189,17 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
   }
 
   .qr-title {
-    font-size: 14px;
+    font-size: var(--fs-headline);
     font-weight: 600;
     color: var(--text-1);
     text-align: center;
   }
 
   .qr-hint {
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     text-align: center;
     margin-top: 3px;
@@ -198,18 +212,16 @@
     padding: 2px 0;
   }
 
+  /* The QR frame is the one raised element in the card (stays white for scanners). */
   .qr-frame {
     position: relative;
     width: 196px;
     height: 196px;
     padding: 10px;
-    border-radius: 14px;
+    border-radius: var(--radius-shell);
     background: #ffffff;
-    box-shadow:
-      0 6px 20px rgba(0, 0, 0, 0.08),
-      0 0 0 0.5px rgba(0, 0, 0, 0.06);
+    box-shadow: var(--shadow-qr);
     overflow: hidden;
-    transition: opacity 200ms var(--ease-fast);
   }
 
   .qr-svg {
@@ -218,6 +230,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: opacity 200ms var(--ease-std);
   }
   .qr-svg :global(svg) {
     width: 100%;
@@ -227,8 +240,7 @@
   }
 
   .qr-frame.expired .qr-svg {
-    opacity: 0.18;
-    filter: blur(2px);
+    opacity: 0.3;
   }
 
   .expired-scrim {
@@ -239,20 +251,30 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    background: rgba(255, 255, 255, 0.72);
-    color: #16171b;
-    font-size: 12px;
+    background: var(--scrim);
+    color: var(--scrim-text);
+    font-size: var(--fs-body);
     font-weight: 600;
   }
 
   .qr-skeleton {
     width: 196px;
     height: 196px;
-    border-radius: 14px;
-    background: var(--surface);
+    border-radius: var(--radius-shell);
+    border: 0.5px solid var(--border);
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 12px;
+  }
+  .qr-skeleton-block {
+    width: 132px;
+    height: 132px;
+    border-radius: var(--radius-md);
+  }
+  .qr-skeleton-text {
+    font-size: var(--fs-caption);
     color: var(--text-3);
   }
 
@@ -260,6 +282,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    min-height: 26px;
     padding: 0 2px;
   }
 
@@ -277,19 +300,22 @@
     stroke: var(--border-strong);
     stroke-width: 2.2;
   }
+  /* Linear and exactly as long as the 1s tick, so the ring never stalls between updates. */
   .ring-fg {
     fill: none;
     stroke: var(--accent);
     stroke-width: 2.2;
     stroke-linecap: round;
-    transition: stroke-dashoffset 800ms linear, stroke 200ms ease;
+    transition:
+      stroke-dashoffset var(--dur-tick) linear,
+      stroke var(--dur-std) var(--ease-std);
   }
   .ring-fg.warn {
     stroke: var(--warn);
   }
 
   .ring-text {
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     font-weight: 500;
   }
@@ -297,9 +323,14 @@
     color: var(--err);
   }
 
-  .copied-btn {
-    background: var(--ok);
-    color: #ffffff;
+  .btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .port-tag {
+    font-size: var(--fs-micro);
   }
 
   .addr-grid {
@@ -313,10 +344,10 @@
     align-items: center;
     gap: 5px;
     padding: 5px 9px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     background: var(--card);
     border: 0.5px solid var(--border);
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
   }
   .addr-chip.mesh {
@@ -328,7 +359,7 @@
     font-weight: 600;
   }
   .addr-val {
-    font-size: 11px;
+    font-size: var(--fs-caption);
   }
 
   .security-foot {
@@ -337,7 +368,7 @@
     justify-content: center;
     gap: 6px;
     padding: 4px 8px;
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-3);
     text-align: center;
   }

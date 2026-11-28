@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import DevicesTab from './components/DevicesTab.svelte';
   import Icon from './components/Icons.svelte';
   import LiveAlerts from './components/LiveAlerts.svelte';
@@ -8,8 +8,10 @@
   import PairTab from './components/PairTab.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
   import SettingsTab from './components/SettingsTab.svelte';
-  import { detectInitialLocale, getDict, type Locale } from './lib/i18n';
+  import { describeError, type UiError } from './lib/errors';
+  import { detectInitialLocale, fmt, getDict, type Locale } from './lib/i18n';
   import { ipc, isTauriEnv, listenEvent } from './lib/ipc';
+  import { DUR, EASE_CSS, expand, fall, reducedMotion, rise } from './lib/motion';
   import type {
     DeviceRole,
     EngineRowDto,
@@ -23,17 +25,31 @@
   } from './lib/types';
 
   type TabId = 'overview' | 'pair' | 'devices' | 'settings';
+  interface Toast {
+    id: number;
+    kind: 'err' | 'ok';
+    text: string;
+    detail?: string;
+  }
+
+  const RETRY_MAX_SECS = 30;
 
   let locale = $state<Locale>(detectInitialLocale());
   let dict = $derived(getDict(locale));
+  /** Tab selected in the segmented control (moves immediately). */
   let activeTab = $state<TabId>('overview');
+  /** Tab whose pane is rendered; lags `activeTab` by the old pane's 100ms fade-out. */
+  let shownTab = $state<TabId>('overview');
+  let paneLeaving = $state(false);
 
   let snapshot = $state<HubSnapshotDto | null>(null);
+  let loadError = $state<UiError | null>(null);
+  let retryAt = $state(0);
+  let retrying = $state(false);
   let storageStats = $state<StorageStatsDto | null>(null);
   let firewallStatus = $state<FirewallStatusDto | null>(null);
   let qrPair = $state<QrPairDto | null>(null);
-  let errorToast = $state<string | null>(null);
-  let infoToast = $state<string | null>(null);
+  let toast = $state<Toast | null>(null);
   let copiedLink = $state(false);
   let diagExportedPath = $state<string | null>(null);
   let busyAction = $state<string | null>(null);
@@ -45,6 +61,11 @@
   // on Step 3 NEVER unmounts OnboardingFlow before Step 4 pairing (P1-20).
   let onboardingActive = $state<boolean>(false);
   let onboardingInitialized = false;
+
+  let stageEl = $state<HTMLElement | null>(null);
+  let contentEl = $state<HTMLElement | null>(null);
+
+  let retryInSecs = $derived(Math.max(0, Math.ceil((retryAt - nowMs) / 1000)));
 
   let navOptions = $derived([
     { value: 'overview', label: dict.tabOverview },
@@ -59,8 +80,32 @@
 
   let unlistenState: (() => void) | null = null;
   let unlistenNav: (() => void) | null = null;
+  let unlistenShown: (() => void) | null = null;
+  let unlistenHiding: (() => void) | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let paneTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
+  let toastSeq = 0;
+  /** The exit pose is held (fill: forwards) until the next show; focus restores it as a fallback. */
+  let exiting = false;
+
+  function handleWindowFocus() {
+    if (exiting) playEnter();
+  }
+
+  const platform =
+    typeof document !== 'undefined' ? (document.documentElement.dataset.platform ?? '') : '';
+  /** The panel slides from the side nearest the tray icon: menu bar on top, taskbar at the bottom. */
+  const slideDir = platform === 'windows' ? 1 : -1;
+  /** macOS fades the native window alpha (vibrancy and shadow included), so CSS only translates. */
+  const cssFades = platform !== 'mac';
+
+  $effect(() => {
+    document.documentElement.lang = locale === 'zh-CN' ? 'zh-CN' : 'en';
+  });
 
   function applyConfigLocale(lang: string) {
     if (lang === 'zh-CN') locale = 'zh-CN';
@@ -68,20 +113,44 @@
     else locale = detectInitialLocale();
   }
 
-  function showError(err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    errorToast = msg;
+  function pushToast(next: Omit<Toast, 'id'>, ms: number) {
+    toast = { ...next, id: ++toastSeq };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast = null;
+    }, ms);
+    void keepLastRowVisible();
+  }
+
+  /** When the list is scrolled to the end, follow the extra bottom padding the toast reserves. */
+  async function keepLastRowVisible() {
+    const el = contentEl;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+    if (!atBottom || el.scrollHeight <= el.clientHeight) return;
+    await tick();
     setTimeout(() => {
-      if (errorToast === msg) errorToast = null;
-    }, 4500);
+      el.scrollTo({ top: el.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
+    }, DUR.std);
+  }
+
+  function showError(err: unknown) {
+    const e = describeError(err, dict, locale);
+    pushToast({ kind: 'err', text: e.text, detail: e.detail }, 4500);
   }
 
   function showInfo(msg: string) {
-    infoToast = msg;
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      infoToast = null;
-    }, 2400);
+    pushToast({ kind: 'ok', text: msg }, 2400);
+  }
+
+  function scheduleRetry() {
+    const delay = Math.min(RETRY_MAX_SECS, 2 ** retryAttempt);
+    retryAttempt += 1;
+    retryAt = Date.now() + delay * 1000;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      void refreshSnapshot();
+    }, delay * 1000);
   }
 
   async function refreshSnapshot() {
@@ -89,6 +158,9 @@
     try {
       const snap = await ipc.hubSnapshot();
       snapshot = snap;
+      loadError = null;
+      retryAttempt = 0;
+      if (retryTimer) clearTimeout(retryTimer);
       applyConfigLocale(snap.language);
       if (!onboardingInitialized) {
         onboardingInitialized = true;
@@ -98,8 +170,21 @@
         }
       }
     } catch (e) {
-      showError(e);
+      if (!snapshot) {
+        // Nothing to show yet: leave "Connecting…" for an error state with retry + backoff.
+        loadError = describeError(e, dict, locale);
+        scheduleRetry();
+      } else {
+        showError(e);
+      }
     }
+  }
+
+  async function retryNow() {
+    if (retryTimer) clearTimeout(retryTimer);
+    retrying = true;
+    await refreshSnapshot();
+    retrying = false;
   }
 
   async function loadStorageStats() {
@@ -127,11 +212,12 @@
     try {
       await navigator.clipboard.writeText(qrPair.pairLink);
       copiedLink = true;
-      setTimeout(() => {
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
         copiedLink = false;
-      }, 1800);
-    } catch (e) {
-      showError(e);
+      }, 1200 + DUR.reduced * 2);
+    } catch {
+      showError(dict.errClipboard);
     }
   }
 
@@ -143,6 +229,18 @@
     if (next === 'settings') {
       void loadStorageStats();
     }
+    if (paneTimer) clearTimeout(paneTimer);
+    if (next === shownTab) {
+      paneLeaving = false;
+      return;
+    }
+    // Old pane fades out (100ms), then the new one mounts at the top and rises.
+    paneLeaving = true;
+    paneTimer = setTimeout(() => {
+      shownTab = activeTab;
+      paneLeaving = false;
+      if (contentEl) contentEl.scrollTop = 0;
+    }, DUR.paneOut);
   }
 
   async function runAction(key: string, fn: () => Promise<void>) {
@@ -180,7 +278,48 @@
     }
   }
 
+  /** Popover open: 6px from the tray side + opacity, 160ms ease-out (spec 03-hub §16.2). */
+  function playEnter() {
+    const el = stageEl;
+    if (!el || typeof el.animate !== 'function') return;
+    el.getAnimations().forEach((a) => a.cancel());
+    exiting = false;
+    const reduced = reducedMotion();
+    el.animate(
+      [
+        {
+          opacity: cssFades ? 0 : 1,
+          transform: reduced ? 'none' : `translateY(${slideDir * 6}px)`,
+        },
+        { opacity: 1, transform: 'none' },
+      ],
+      { duration: reduced ? DUR.reduced : DUR.quick, easing: EASE_CSS.out },
+    );
+  }
+
+  /** Popover close: back toward the tray, 120ms ease-in, while Rust fades the window. */
+  function playExit() {
+    const el = stageEl;
+    if (!el || typeof el.animate !== 'function') return;
+    el.getAnimations().forEach((a) => a.cancel());
+    exiting = true;
+    const reduced = reducedMotion();
+    el.animate(
+      [
+        { opacity: 1, transform: 'none' },
+        {
+          opacity: cssFades ? 0 : 1,
+          transform: reduced ? 'none' : `translateY(${slideDir * 6}px)`,
+        },
+      ],
+      { duration: 120, easing: EASE_CSS.in, fill: 'forwards' },
+    );
+  }
+
   onMount(async () => {
+    playEnter();
+    unlistenShown = await listenEvent('hub-popover-shown', () => playEnter());
+    unlistenHiding = await listenEvent('hub-popover-hiding', () => playExit());
     await refreshSnapshot();
     unlistenState = await listenEvent('hub-state-changed', () => {
       void refreshSnapshot();
@@ -199,253 +338,309 @@
   onDestroy(() => {
     unlistenState?.();
     unlistenNav?.();
+    unlistenShown?.();
+    unlistenHiding?.();
     if (tickTimer) clearInterval(tickTimer);
     if (toastTimer) clearTimeout(toastTimer);
+    if (copiedTimer) clearTimeout(copiedTimer);
+    if (retryTimer) clearTimeout(retryTimer);
+    if (paneTimer) clearTimeout(paneTimer);
   });
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onfocus={handleWindowFocus} />
 
 <main class="shell">
-  <!-- Subtle Top Drag / Title Header -->
-  <header class="topbar" data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region>
-      <div class="brand-mark mono">&gt;_</div>
-      <div class="brand-meta">
-        <div class="brand-title">{dict.appName}</div>
-        {#if snapshot}
-          <div class="brand-sub truncate">{snapshot.hostName}</div>
-        {/if}
+  <div class="shell-stage" bind:this={stageEl}>
+    <header class="topbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <div class="brand-mark mono" aria-hidden="true">&gt;_</div>
+        <div class="brand-meta">
+          <div class="brand-title">{dict.appName}</div>
+          {#if snapshot}
+            <div class="brand-sub truncate">{snapshot.hostName}</div>
+          {/if}
+        </div>
       </div>
-    </div>
 
-    {#if snapshot}
-      <div class="top-actions">
-        <button
-          type="button"
-          class="icon-btn"
-          class:paused-btn={snapshot.paused}
-          title={snapshot.paused ? dict.resumeHub : dict.pauseHub}
-          onclick={() => runAction('pause', () => ipc.setPaused(!snapshot!.paused))}
-        >
-          <Icon name={snapshot.paused ? 'play' : 'pause'} size={13} />
-        </button>
+      {#if snapshot}
+        <div class="top-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            class:paused-btn={snapshot.paused}
+            title={snapshot.paused ? dict.resumeHub : dict.pauseHub}
+            aria-label={snapshot.paused ? dict.resumeHub : dict.pauseHub}
+            onclick={() => runAction('pause', () => ipc.setPaused(!snapshot!.paused))}
+          >
+            <Icon name={snapshot.paused ? 'play' : 'pause'} size={13} />
+          </button>
+        </div>
+      {/if}
+    </header>
+
+    {#if !snapshot}
+      {#if loadError}
+        <div class="load-error" role="alert">
+          <span class="load-error-icon"><Icon name="alert" size={18} /></span>
+          <div class="load-error-title">{dict.loadFailed}</div>
+          <div class="load-error-sub clamp-2" title={loadError.detail}>{loadError.text}</div>
+          <button
+            type="button"
+            class="btn primary sm"
+            class:busy={retrying}
+            onclick={() => void retryNow()}
+          >
+            <span class="btn-label"><Icon name="refresh" size={12} /> {dict.retry}</span>
+            {#if retrying}<span class="btn-spinner" aria-hidden="true"></span>{/if}
+          </button>
+          {#if !retrying && retryInSecs > 0}
+            <div class="load-error-hint tnum">{fmt(dict.loadRetryIn, { n: retryInSecs })}</div>
+          {/if}
+        </div>
+      {:else}
+        <div class="loading-state" role="status" aria-busy="true" aria-label={dict.loading}>
+          <div class="sk-nav skeleton"></div>
+          <div class="sk-hero skeleton"></div>
+          <div class="sk-title skeleton"></div>
+          <div class="sk-group">
+            {#each [0, 1, 2] as i (i)}
+              <div class="sk-row">
+                <span class="sk-badge skeleton"></span>
+                <span class="sk-lines">
+                  <span class="sk-line skeleton" style="width: 46%"></span>
+                  <span class="sk-line short skeleton" style="width: 28%"></span>
+                </span>
+              </div>
+            {/each}
+          </div>
+          <div class="loading-text">{dict.loading}</div>
+        </div>
+      {/if}
+    {:else if onboardingActive}
+      <OnboardingFlow
+        {dict}
+        {snapshot}
+        {qrPair}
+        {copiedLink}
+        {busyAction}
+        onPickFolder={() =>
+          runAction('pick-folder', async () => {
+            const picked = await ipc.pickFolderDialog();
+            if (picked) await ipc.addProjectRoot(picked);
+          })}
+        onAddRoot={(p) =>
+          runAction('add-root', async () => {
+            await ipc.addProjectRoot(p);
+          })}
+        onRemoveRoot={(p) =>
+          runAction('rm-root', async () => {
+            await ipc.removeProjectRoot(p);
+          })}
+        onRefreshQr={() => void generateQr()}
+        onCopyLink={() => void copyPairLink()}
+        onComplete={finishOnboarding}
+      />
+    {:else}
+      <nav class="nav-wrap">
+        <SegmentedControl
+          options={navOptions}
+          value={activeTab}
+          onchange={(val) => switchTab(val as TabId)}
+        />
+      </nav>
+
+      <div class="content" class:has-toast={toast !== null} bind:this={contentEl}>
+        {#if !snapshot.listening}
+          <div class="banner err" role="alert" transition:expand={{ gap: 12 }}>
+            <Icon name="alert" size={14} />
+            <div class="banner-body">
+              <div class="banner-title">{dict.statusListenError}</div>
+              {#if snapshot.serverError}
+                <div class="banner-sub mono clamp-2" title={snapshot.serverError}>
+                  {snapshot.serverError}
+                </div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        {#if snapshot.updateInfo?.updateAvailable && snapshot.updateInfo.latestVersion}
+          <div class="banner info" transition:expand={{ gap: 12 }}>
+            <Icon name="download" size={14} />
+            <div class="banner-body">
+              <div class="banner-title">
+                {dict.updateAvailable} · v{snapshot.updateInfo.latestVersion}
+              </div>
+              {#if snapshot.updateInfo.activeSessionsWarning}
+                <div class="banner-sub">{dict.updateActiveWarn}</div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        <LiveAlerts
+          {dict}
+          pendingSas={snapshot.pendingSas}
+          pendingTextBindings={snapshot.pendingTextBindings}
+          {nowMs}
+          {busyAction}
+          onApproveSas={(pairId) => runAction('sas-ok', () => ipc.approveSasPair(pairId))}
+          onDenySas={(pairId) => runAction('sas-deny', () => ipc.denySasPair(pairId))}
+          onApproveTextBinding={(bindingId, idx) =>
+            runAction(`th-ok-${bindingId}`, () => ipc.approveTextBinding(bindingId, idx))}
+          onDenyTextBinding={(bindingId) =>
+            runAction(`th-deny-${bindingId}`, async () => {
+              await ipc.denyTextBinding(bindingId);
+            })}
+        />
+
+        <div class="pane-host" class:leaving={paneLeaving}>
+          {#if shownTab === 'overview'}
+            <OverviewTab
+              {dict}
+              {locale}
+              {snapshot}
+              {busyAction}
+              onRescanEngines={() => runAction('rescan', () => ipc.refreshEngines())}
+              onToggleEngine={(eng: EngineRowDto, enabled: boolean) =>
+                runAction(`eng-${eng.id}`, () => ipc.setEngineEnabled(eng.id, enabled))}
+              onSaveEnginePath={(id: string, path: string) =>
+                runAction(`path-${id}`, () => ipc.setEnginePath(id, path))}
+              onGoPair={() => switchTab('pair')}
+              onNotify={showInfo}
+              onError={showError}
+            />
+          {:else if shownTab === 'pair'}
+            <PairTab
+              {dict}
+              {snapshot}
+              {qrPair}
+              {nowMs}
+              {busyAction}
+              onRefreshQr={() => void generateQr()}
+              onCopyLink={() => void copyPairLink()}
+              {copiedLink}
+            />
+          {:else if shownTab === 'devices'}
+            <DevicesTab
+              {dict}
+              {snapshot}
+              {nowMs}
+              {busyAction}
+              onUpdateDevice={(dev: PairedDeviceDto, role: DeviceRole, cap: string) =>
+                runAction(`dev-${dev.id}`, () =>
+                  ipc.updateDevice(dev.id, null, role, cap === 'global' ? null : cap),
+                )}
+              onRevokeDevice={(id: string) =>
+                runAction(`rm-${id}`, async () => {
+                  await ipc.revokeDevice(id);
+                })}
+              onRevokeBinding={(bindingId: string) =>
+                runAction(`rb-${bindingId}`, async () => {
+                  await ipc.revokeTextBinding(bindingId);
+                })}
+              onGoPair={() => switchTab('pair')}
+            />
+          {:else}
+            <SettingsTab
+              {dict}
+              {locale}
+              {snapshot}
+              storage={storageStats}
+              {firewallStatus}
+              {busyAction}
+              {diagExportedPath}
+              onSetGlobalCap={(cap: NormMode) => runAction('cap', () => ipc.setGlobalCap(cap))}
+              onPickFolder={() =>
+                runAction('pick-folder', async () => {
+                  const picked = await ipc.pickFolderDialog();
+                  if (picked) await ipc.addProjectRoot(picked);
+                })}
+              onAddManualRoot={(path: string) =>
+                runAction('add-root', async () => {
+                  await ipc.addProjectRoot(path);
+                })}
+              onRemoveRoot={(path: string) =>
+                runAction('rm-root', async () => {
+                  await ipc.removeProjectRoot(path);
+                })}
+              onToggleTextHelper={(enabled: boolean) =>
+                runAction('th', () => ipc.setTexthelperEnabled(enabled))}
+              onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
+              onToggleDiscovery={(enabled: boolean) =>
+                runAction('disc', () => ipc.setDiscoveryPairing(enabled))}
+              onSetQueueMode={(mode: QueueMode) => runAction('queue', () => ipc.setQueueMode(mode))}
+              onToggleAutostart={(enabled: boolean) =>
+                runAction('autostart', async () => {
+                  await ipc.setAutostartEnabled(enabled);
+                })}
+              onSavePort={(port: number) =>
+                runAction('port', async () => {
+                  await ipc.setHubPort(port);
+                  showInfo(dict.portRestartNote);
+                })}
+              onSaveWorktreeDir={(dir: string) =>
+                runAction('wtdir', async () => {
+                  await ipc.setWorktreeDir(dir);
+                })}
+              onSetLogLevel={(lvl: string) => runAction('loglvl', () => ipc.setLogLevel(lvl))}
+              onClearCache={() =>
+                runAction('cache', async () => {
+                  const res = await ipc.clearHubCache();
+                  storageStats = res.storage;
+                  showInfo(
+                    res.removedBlobs > 0
+                      ? fmt(dict.cacheClearedCount, { n: res.removedBlobs })
+                      : dict.cacheCleared,
+                  );
+                })}
+              onCheckFirewall={() =>
+                runAction('fw', async () => {
+                  firewallStatus = await ipc.checkFirewallStatus();
+                })}
+              onCheckUpdates={() =>
+                runAction('upd', async () => {
+                  const info = await ipc.checkForUpdates();
+                  if (!info.updateAvailable && !info.error) {
+                    showInfo(dict.upToDate);
+                  } else if (info.error) {
+                    showError(info.error);
+                  }
+                })}
+              onExportDiag={() =>
+                runAction('diag', async () => {
+                  const res = await ipc.exportDiagnostics();
+                  diagExportedPath = res.path;
+                })}
+              onToggleLocale={() => {
+                const nextLang = locale === 'zh-CN' ? 'en' : 'zh-CN';
+                void runAction('lang', () => ipc.setLanguage(nextLang));
+              }}
+              onTogglePause={() => runAction('pause', () => ipc.setPaused(!snapshot!.paused))}
+              onQuit={() => void ipc.quitApp()}
+            />
+          {/if}
+        </div>
       </div>
     {/if}
-  </header>
+  </div>
 
-  {#if !snapshot}
-    <div class="loading-state">
-      <div class="loading-mark mono">&gt;_</div>
-      <span class="subtle">{dict.loading}</span>
-    </div>
-  {:else if onboardingActive}
-    <OnboardingFlow
-      {dict}
-      {snapshot}
-      {qrPair}
-      {copiedLink}
-      onPickFolder={() =>
-        runAction('pick-folder', async () => {
-          const picked = await ipc.pickFolderDialog();
-          if (picked) await ipc.addProjectRoot(picked);
-        })}
-      onAddRoot={(p) =>
-        runAction('add-root', async () => {
-          await ipc.addProjectRoot(p);
-        })}
-      onRemoveRoot={(p) =>
-        runAction('rm-root', async () => {
-          await ipc.removeProjectRoot(p);
-        })}
-      onRefreshQr={() => void generateQr()}
-      onCopyLink={() => void copyPairLink()}
-      onComplete={finishOnboarding}
-    />
-  {:else}
-    <!-- Segmented Navigation Bar -->
-    <nav class="nav-wrap">
-      <SegmentedControl
-        options={navOptions}
-        value={activeTab}
-        onchange={(val) => switchTab(val as TabId)}
-      />
-    </nav>
-
-    <!-- Scrollable Popover Body -->
-    <div class="content">
-      {#if !snapshot.listening}
-        <div class="banner err" role="alert">
-          <Icon name="alert" size={14} />
-          <div class="banner-body">
-            <div class="banner-title">{dict.statusListenError}</div>
-            {#if snapshot.serverError}
-              <div class="banner-sub mono">{snapshot.serverError}</div>
-            {/if}
-          </div>
-        </div>
-      {/if}
-
-      {#if snapshot.updateInfo?.updateAvailable && snapshot.updateInfo.latestVersion}
-        <div class="banner info">
-          <Icon name="download" size={14} />
-          <div class="banner-body">
-            <div class="banner-title">
-              {dict.updateAvailable} · v{snapshot.updateInfo.latestVersion}
-            </div>
-            {#if snapshot.updateInfo.activeSessionsWarning}
-              <div class="banner-sub">{dict.updateActiveWarn}</div>
-            {/if}
-          </div>
-        </div>
-      {/if}
-
-      <LiveAlerts
-        {dict}
-        pendingSas={snapshot.pendingSas}
-        pendingTextBindings={snapshot.pendingTextBindings}
-        {nowMs}
-        onApproveSas={(pairId) => runAction('sas-ok', () => ipc.approveSasPair(pairId))}
-        onDenySas={(pairId) => runAction('sas-deny', () => ipc.denySasPair(pairId))}
-        onApproveTextBinding={(bindingId, idx) =>
-          runAction('th-ok', () => ipc.approveTextBinding(bindingId, idx))}
-        onDenyTextBinding={(bindingId) =>
-          runAction('th-deny', async () => {
-            await ipc.denyTextBinding(bindingId);
-          })}
-      />
-
-      {#if activeTab === 'overview'}
-        <OverviewTab
-          {dict}
-          {snapshot}
-          {busyAction}
-          onRescanEngines={() => runAction('rescan', () => ipc.refreshEngines())}
-          onToggleEngine={(eng: EngineRowDto, enabled: boolean) =>
-            runAction(`eng-${eng.id}`, () => ipc.setEngineEnabled(eng.id, enabled))}
-          onSaveEnginePath={(id: string, path: string) =>
-            runAction(`path-${id}`, () => ipc.setEnginePath(id, path))}
-          onGoPair={() => switchTab('pair')}
-          onNotify={showInfo}
-        />
-      {:else if activeTab === 'pair'}
-        <PairTab
-          {dict}
-          {snapshot}
-          {qrPair}
-          {nowMs}
-          {busyAction}
-          onRefreshQr={() => void generateQr()}
-          onCopyLink={() => void copyPairLink()}
-          {copiedLink}
-        />
-      {:else if activeTab === 'devices'}
-        <DevicesTab
-          {dict}
-          {snapshot}
-          {nowMs}
-          onUpdateDevice={(dev: PairedDeviceDto, role: DeviceRole, cap: string) =>
-            runAction(`dev-${dev.id}`, () =>
-              ipc.updateDevice(dev.id, null, role, cap === 'global' ? null : cap),
-            )}
-          onRevokeDevice={(id: string) =>
-            runAction(`rm-${id}`, async () => {
-              await ipc.revokeDevice(id);
-            })}
-          onRevokeBinding={(bindingId: string) =>
-            runAction(`rb-${bindingId}`, async () => {
-              await ipc.revokeTextBinding(bindingId);
-            })}
-          onGoPair={() => switchTab('pair')}
-        />
-      {:else}
-        <SettingsTab
-          {dict}
-          {locale}
-          {snapshot}
-          storage={storageStats}
-          {firewallStatus}
-          {busyAction}
-          {diagExportedPath}
-          onSetGlobalCap={(cap: NormMode) => runAction('cap', () => ipc.setGlobalCap(cap))}
-          onPickFolder={() =>
-            runAction('pick-folder', async () => {
-              const picked = await ipc.pickFolderDialog();
-              if (picked) await ipc.addProjectRoot(picked);
-            })}
-          onAddManualRoot={(path: string) =>
-            runAction('add-root', async () => {
-              await ipc.addProjectRoot(path);
-            })}
-          onRemoveRoot={(path: string) =>
-            runAction('rm-root', async () => {
-              await ipc.removeProjectRoot(path);
-            })}
-          onToggleTextHelper={(enabled: boolean) =>
-            runAction('th', () => ipc.setTexthelperEnabled(enabled))}
-          onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
-          onToggleDiscovery={(enabled: boolean) =>
-            runAction('disc', () => ipc.setDiscoveryPairing(enabled))}
-          onSetQueueMode={(mode: QueueMode) => runAction('queue', () => ipc.setQueueMode(mode))}
-          onToggleAutostart={(enabled: boolean) =>
-            runAction('autostart', async () => {
-              await ipc.setAutostartEnabled(enabled);
-            })}
-          onSavePort={(port: number) =>
-            runAction('port', async () => {
-              await ipc.setHubPort(port);
-              showInfo(dict.portRestartNote);
-            })}
-          onSaveWorktreeDir={(dir: string) =>
-            runAction('wtdir', async () => {
-              await ipc.setWorktreeDir(dir);
-            })}
-          onSetLogLevel={(lvl: string) => runAction('loglvl', () => ipc.setLogLevel(lvl))}
-          onClearCache={() =>
-            runAction('cache', async () => {
-              const res = await ipc.clearHubCache();
-              storageStats = res.storage;
-              showInfo(`${dict.cacheCleared} (${res.removedBlobs} blobs)`);
-            })}
-          onCheckFirewall={() =>
-            runAction('fw', async () => {
-              firewallStatus = await ipc.checkFirewallStatus();
-            })}
-          onCheckUpdates={() =>
-            runAction('upd', async () => {
-              const info = await ipc.checkForUpdates();
-              if (!info.updateAvailable && !info.error) {
-                showInfo(dict.upToDate);
-              } else if (info.error) {
-                showError(info.error);
-              }
-            })}
-          onExportDiag={() =>
-            runAction('diag', async () => {
-              const res = await ipc.exportDiagnostics();
-              diagExportedPath = res.path;
-            })}
-          onToggleLocale={() => {
-            const nextLang = locale === 'zh-CN' ? 'en' : 'zh-CN';
-            void runAction('lang', () => ipc.setLanguage(nextLang));
-          }}
-          onTogglePause={() => runAction('pause', () => ipc.setPaused(!snapshot!.paused))}
-          onQuit={() => void ipc.quitApp()}
-        />
-      {/if}
-    </div>
-  {/if}
-
-  {#if errorToast}
-    <div class="floating-toast err" role="alert">
-      <Icon name="alert" size={13} />
-      <span class="truncate">{errorToast}</span>
-    </div>
-  {:else if infoToast}
-    <div class="floating-toast ok" role="status">
-      <Icon name="check" size={13} />
-      <span class="truncate">{infoToast}</span>
-    </div>
+  {#if toast}
+    {#key toast.id}
+      <div
+        class="floating-toast {toast.kind}"
+        role={toast.kind === 'err' ? 'alert' : 'status'}
+        title={toast.detail}
+        in:rise|global={{ y: 8 }}
+        out:fall|global={{ y: 4 }}
+      >
+        <span class="toast-icon">
+          <Icon name={toast.kind === 'err' ? 'alert' : 'check'} size={13} />
+        </span>
+        <span class="clamp-2">{toast.text}</span>
+      </div>
+    {/key}
   {/if}
 </main>
 
@@ -475,11 +670,10 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 12px;
+    font-size: var(--fs-body);
     font-weight: 700;
     letter-spacing: -0.05em;
     flex-shrink: 0;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
   }
 
   .brand-meta {
@@ -495,7 +689,7 @@
   }
 
   .brand-sub {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-3);
     line-height: 1.25;
   }
@@ -523,7 +717,7 @@
     gap: 8px;
     padding: 9px 11px;
     border-radius: var(--radius-md);
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
   }
   .banner.err {
     background: var(--err-soft);
@@ -544,34 +738,111 @@
     line-height: 1.3;
   }
   .banner-sub {
-    font-size: 10.5px;
+    font-size: var(--fs-micro);
     opacity: 0.9;
     margin-top: 2px;
-    word-break: break-word;
   }
 
+  /* Loading skeleton mirrors the overview layout so data arrival does not reflow much. */
   .loading-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 2px 14px 16px;
+  }
+  .sk-nav {
+    height: 30px;
+    border-radius: var(--radius-md);
+    margin-bottom: 4px;
+  }
+  .sk-hero {
+    height: 92px;
+    border-radius: var(--radius-card);
+  }
+  .sk-title {
+    width: 84px;
+    height: 10px;
+    margin: 6px 4px 0;
+  }
+  .sk-group {
+    border: 0.5px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 4px 0;
+  }
+  .sk-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 11px;
+  }
+  .sk-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    flex-shrink: 0;
+  }
+  .sk-lines {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sk-line {
+    height: 9px;
+    border-radius: var(--radius-xs);
+  }
+  .sk-line.short {
+    height: 8px;
+  }
+  .loading-text {
+    margin-top: auto;
+    text-align: center;
+    font-size: var(--fs-caption);
+    color: var(--text-3);
+  }
+
+  .load-error {
     flex: 1;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    font-size: 12px;
+    gap: 8px;
+    padding: 0 28px 24px;
+    text-align: center;
+    animation: rise var(--dur-std) var(--ease-out) both;
   }
-
-  .loading-mark {
+  .load-error-icon {
     width: 40px;
     height: 40px;
     border-radius: 11px;
-    background: var(--surface);
-    color: var(--text-2);
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 15px;
-    font-weight: 700;
-    animation: pulseDot 1.6s ease-in-out infinite;
+    background: var(--err-soft);
+    color: var(--err);
+    margin-bottom: 2px;
+  }
+  .load-error-title {
+    font-size: var(--fs-title);
+    font-weight: 600;
+    color: var(--text-1);
+  }
+  .load-error-sub {
+    font-size: var(--fs-footnote);
+    color: var(--text-2);
+    line-height: 1.4;
+    margin-bottom: 4px;
+  }
+  .load-error-hint {
+    font-size: var(--fs-caption);
+    color: var(--text-3);
+  }
+  .btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
 
   .floating-toast {
@@ -584,15 +855,19 @@
     gap: 7px;
     padding: 8px 11px;
     border-radius: 10px;
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     font-weight: 500;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
-    animation: cardReveal 180ms var(--ease-spring);
+    line-height: 1.35;
+    box-shadow: var(--shadow-float);
     z-index: 20;
+  }
+  .toast-icon {
+    display: inline-flex;
+    flex-shrink: 0;
   }
   .floating-toast.err {
     background: var(--err);
-    color: #ffffff;
+    color: var(--on-err);
   }
   .floating-toast.ok {
     background: var(--primary-bg);

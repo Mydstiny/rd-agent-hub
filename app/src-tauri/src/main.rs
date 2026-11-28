@@ -29,6 +29,17 @@ const POPOVER_LABEL: &str = "popover";
 const POPOVER_WIDTH_LOGICAL: f64 = 372.0;
 const POPOVER_HEIGHT_LOGICAL: f64 = 560.0;
 const IDLE_WEBVIEW_DESTROY_SECS: u64 = 60;
+/// Popover open fade (spec 03-hub §16.2: 160 ms ease-out in, 120 ms ease-in out).
+const POPOVER_FADE_IN_MS: u64 = 160;
+const POPOVER_FADE_OUT_MS: u64 = 120;
+const POPOVER_FADE_FRAME_MS: u64 = 16;
+
+/// Bumped by every fade so an in-flight fade aborts as soon as a newer one starts (interruptible).
+static POPOVER_FADE_GEN: AtomicU64 = AtomicU64::new(0);
+/// True between the start of a fade-out and the actual `hide()`; a show during this window reverses it.
+static POPOVER_HIDING: AtomicBool = AtomicBool::new(false);
+/// Last alpha written to the native window, as `f64` bits, so a reversed fade starts where it is.
+static POPOVER_ALPHA_BITS: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 
 #[derive(Clone)]
@@ -217,8 +228,110 @@ fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64, f64)
     };
 
     let _ = win.set_position(PhysicalPosition::new(x, y));
+    reveal_popover(win);
+}
+
+/// Writes the native window alpha. Must run on the main thread. The NSWindow alpha covers the
+/// vibrancy material and the window shadow, so the whole popover fades as one surface; other
+/// platforms only record the value and let the WebView's CSS fade carry the motion.
+fn set_popover_alpha(win: &WebviewWindow, alpha: f64) {
+    POPOVER_ALPHA_BITS.store(alpha.to_bits(), Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(ptr) = win.ns_window() else {
+            return;
+        };
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ns_window` returns the live `NSWindow*` owned by this webview window, and every
+        // caller runs on the main thread (window events, tray events or `run_on_main_thread`).
+        unsafe {
+            let obj = &*(ptr as *const objc2::runtime::AnyObject);
+            let _: () = objc2::msg_send![obj, setAlphaValue: alpha];
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win;
+    }
+}
+
+/// Animates the popover alpha from its current value to `to`; a newer fade cancels this one.
+/// With `hide_at_end` the window is hidden (and its alpha restored) once the fade completes.
+fn animate_popover_alpha(
+    win: &WebviewWindow,
+    to: f64,
+    duration_ms: u64,
+    ease_in: bool,
+    hide_at_end: bool,
+) {
+    let generation = POPOVER_FADE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let from = f64::from_bits(POPOVER_ALPHA_BITS.load(Ordering::SeqCst));
+    let win = win.clone();
+    std::thread::spawn(move || {
+        let frames = (duration_ms / POPOVER_FADE_FRAME_MS).max(1);
+        for i in 1..=frames {
+            std::thread::sleep(Duration::from_millis(POPOVER_FADE_FRAME_MS));
+            if POPOVER_FADE_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let t = i as f64 / frames as f64;
+            let eased = if ease_in {
+                t * t * t
+            } else {
+                1.0 - (1.0 - t).powi(3)
+            };
+            let alpha = from + (to - from) * eased;
+            let w = win.clone();
+            let _ = win.run_on_main_thread(move || {
+                if POPOVER_FADE_GEN.load(Ordering::SeqCst) == generation {
+                    set_popover_alpha(&w, alpha);
+                }
+            });
+        }
+        if hide_at_end {
+            let w = win.clone();
+            let _ = win.run_on_main_thread(move || {
+                if POPOVER_FADE_GEN.load(Ordering::SeqCst) == generation {
+                    let _ = w.hide();
+                    set_popover_alpha(&w, 1.0);
+                    POPOVER_HIDING.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+}
+
+/// Shows and focuses the popover with the open fade, reversing a fade-out that is still running.
+fn reveal_popover(win: &WebviewWindow) {
+    POPOVER_HIDING.store(false, Ordering::SeqCst);
+    if !win.is_visible().unwrap_or(false) {
+        set_popover_alpha(win, 0.0);
+    }
     let _ = win.show();
     let _ = win.set_focus();
+    let _ = win.emit("hub-popover-shown", ());
+    animate_popover_alpha(win, 1.0, POPOVER_FADE_IN_MS, false, false);
+}
+
+/// Starts the close fade (the WebView gets `hub-popover-hiding` to play its exit) and hides the
+/// window when it ends. Returns false when the popover was not visible.
+fn begin_hide_popover(win: &WebviewWindow) -> bool {
+    if !win.is_visible().unwrap_or(false) {
+        return false;
+    }
+    if POPOVER_HIDING.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let _ = win.emit("hub-popover-hiding", ());
+    animate_popover_alpha(win, 0.0, POPOVER_FADE_OUT_MS, true, true);
+    true
+}
+
+/// Visible and not already on its way out.
+fn popover_is_open(win: &WebviewWindow) -> bool {
+    win.is_visible().unwrap_or(false) && !POPOVER_HIDING.load(Ordering::SeqCst)
 }
 
 fn schedule_idle_destroy(app: &AppHandle, life: &PopoverLifecycle) {
@@ -252,13 +365,13 @@ fn attach_popover_handlers(win: &WebviewWindow, app: &AppHandle, life: &PopoverL
                 && !life_clone.window_fallback_mode
                 && !life_clone.in_modal_dialog.load(Ordering::SeqCst)
             {
-                let _ = win_clone.hide();
+                begin_hide_popover(&win_clone);
                 schedule_idle_destroy(&app_clone, &life_clone);
             }
         }
         WindowEvent::CloseRequested { api, .. } if !life_clone.window_fallback_mode => {
             api.prevent_close();
-            let _ = win_clone.hide();
+            begin_hide_popover(&win_clone);
             schedule_idle_destroy(&app_clone, &life_clone);
         }
         _ => {}
@@ -324,9 +437,9 @@ fn ensure_popover_window(app: &AppHandle, life: &PopoverLifecycle) -> Option<Web
 
 fn toggle_popover(app: &AppHandle, life: &PopoverLifecycle, anchor: Option<(f64, f64, f64)>) {
     if let Some(win) = app.get_webview_window(POPOVER_LABEL)
-        && win.is_visible().unwrap_or(false)
+        && popover_is_open(&win)
     {
-        let _ = win.hide();
+        begin_hide_popover(&win);
         schedule_idle_destroy(app, life);
         return;
     }
@@ -491,8 +604,7 @@ fn main() {
             {
                 show_popover(app, life, None);
             } else if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
-                let _ = win.show();
-                let _ = win.set_focus();
+                reveal_popover(&win);
             }
         }))
         .plugin(tauri_plugin_autostart::init(

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Dict } from '../lib/i18n';
+  import { expand } from '../lib/motion';
   import type { PendingSasDto, PendingTextBindingDto } from '../lib/types';
   import Icon from './Icons.svelte';
 
@@ -8,6 +9,7 @@
     pendingSas = null,
     pendingTextBindings = [],
     nowMs,
+    busyAction,
     onApproveSas,
     onDenySas,
     onApproveTextBinding,
@@ -17,13 +19,19 @@
     pendingSas?: PendingSasDto | null;
     pendingTextBindings: PendingTextBindingDto[];
     nowMs: number;
+    busyAction: string | null;
     onApproveSas: (pairId: string) => void;
     onDenySas: (pairId: string) => void;
     onApproveTextBinding: (bindingId: string, candidateIndex: number) => void;
     onDenyTextBinding: (bindingId: string) => void;
   } = $props();
 
+  /** `.content` gap, cancelled while a card expands so neighbours slide instead of jumping. */
+  const GAP = 12;
+
   let selectedCandidateByBinding = $state<Record<string, number>>({});
+
+  let sasBusy = $derived(busyAction === 'sas-ok' || busyAction === 'sas-deny');
 
   function formatSas(code: string | null | undefined): string {
     if (!code) return '··· ···';
@@ -40,12 +48,12 @@
 
   function sasProgress(expiresAtMs: number): number {
     const secs = Math.max(0, (expiresAtMs - nowMs) / 1000);
-    return Math.min(100, Math.max(0, (secs / 120) * 100));
+    return Math.min(1, Math.max(0, secs / 120));
   }
 </script>
 
 {#if pendingSas}
-  <section class="alert-card sas" aria-live="polite">
+  <section class="alert-card sas" role="alert" transition:expand={{ gap: GAP }}>
     <div class="alert-top">
       <div class="alert-title-row">
         <span class="alert-icon accent">
@@ -63,7 +71,10 @@
       <div class="sas-digits mono">{formatSas(pendingSas.sas)}</div>
       <div class="sas-desc">{pendingSas.sas ? dict.pendingSasDesc : dict.pendingSasWaiting}</div>
       <div class="sas-track">
-        <div class="sas-fill" style={`width: ${sasProgress(pendingSas.expiresAtMs)}%`}></div>
+        <div
+          class="sas-fill"
+          style={`transform: scaleX(${sasProgress(pendingSas.expiresAtMs)})`}
+        ></div>
       </div>
     </div>
 
@@ -71,25 +82,32 @@
       <button
         type="button"
         class="btn ghost flex-1"
+        class:busy={busyAction === 'sas-deny'}
+        disabled={sasBusy && busyAction !== 'sas-deny'}
         onclick={() => onDenySas(pendingSas.pairId)}
       >
-        {dict.deny}
+        <span>{dict.deny}</span>
+        {#if busyAction === 'sas-deny'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
       </button>
       <button
         type="button"
         class="btn accent flex-1"
-        disabled={!pendingSas.sas}
+        class:busy={busyAction === 'sas-ok'}
+        disabled={!pendingSas.sas || (sasBusy && busyAction !== 'sas-ok')}
         onclick={() => onApproveSas(pendingSas.pairId)}
       >
-        <Icon name="check" size={13} />
-        {dict.allowPair}
+        <span class="btn-label"><Icon name="check" size={13} /> {dict.allowPair}</span>
+        {#if busyAction === 'sas-ok'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
       </button>
     </div>
   </section>
 {/if}
 
 {#each pendingTextBindings as req (req.bindingId)}
-  <section class="alert-card warn" aria-live="polite">
+  {@const okKey = `th-ok-${req.bindingId}`}
+  {@const denyKey = `th-deny-${req.bindingId}`}
+  {@const busy = busyAction === okKey || busyAction === denyKey}
+  <section class="alert-card warn" aria-live="polite" transition:expand={{ gap: GAP }}>
     <div class="alert-top">
       <div class="alert-title-row">
         <span class="alert-icon warn">
@@ -107,13 +125,15 @@
     <p class="alert-body">{dict.pendingTextDesc}</p>
 
     {#if req.candidates.length > 1}
-      <div class="candidate-list">
+      <div class="candidate-list" role="radiogroup">
         {#each req.candidates as cand, idx (idx)}
           {@const selected = (selectedCandidateByBinding[req.bindingId] ?? 0) === idx}
           <button
             type="button"
             class="candidate-pill"
             class:selected
+            role="radio"
+            aria-checked={selected}
             onclick={() => {
               selectedCandidateByBinding = { ...selectedCandidateByBinding, [req.bindingId]: idx };
             }}
@@ -129,18 +149,23 @@
       <button
         type="button"
         class="btn ghost flex-1"
+        class:busy={busyAction === denyKey}
+        disabled={busy && busyAction !== denyKey}
         onclick={() => onDenyTextBinding(req.bindingId)}
       >
-        {dict.deny}
+        <span>{dict.deny}</span>
+        {#if busyAction === denyKey}<span class="btn-spinner" aria-hidden="true"></span>{/if}
       </button>
       <button
         type="button"
         class="btn primary flex-1"
+        class:busy={busyAction === okKey}
+        disabled={busy && busyAction !== okKey}
         onclick={() =>
           onApproveTextBinding(req.bindingId, selectedCandidateByBinding[req.bindingId] ?? 0)}
       >
-        <Icon name="check" size={13} />
-        {dict.allow}
+        <span class="btn-label"><Icon name="check" size={13} /> {dict.allow}</span>
+        {#if busyAction === okKey}<span class="btn-spinner" aria-hidden="true"></span>{/if}
       </button>
     </div>
   </section>
@@ -155,8 +180,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
-    animation: cardReveal 220ms var(--ease-spring);
   }
 
   .alert-card.warn {
@@ -202,23 +225,23 @@
   }
 
   .alert-title {
-    font-size: 12.5px;
+    font-size: var(--fs-callout);
     font-weight: 600;
     color: var(--text-1);
   }
 
   .alert-sub {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
   }
 
   .countdown-pill {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     font-weight: 600;
-    color: var(--accent);
-    background: var(--accent-soft);
+    color: var(--text-2);
+    background: var(--surface);
     padding: 2px 7px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     flex-shrink: 0;
   }
 
@@ -233,7 +256,7 @@
   }
 
   .sas-digits {
-    font-size: 26px;
+    font-size: var(--fs-sas);
     font-weight: 700;
     letter-spacing: 0.14em;
     color: var(--text-1);
@@ -241,7 +264,7 @@
   }
 
   .sas-desc {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
     text-align: center;
   }
@@ -249,21 +272,23 @@
   .sas-track {
     width: 100%;
     height: 3px;
-    border-radius: 99px;
+    border-radius: var(--radius-full);
     background: var(--border);
     overflow: hidden;
     margin-top: 2px;
   }
 
+  /* Countdown: linear and exactly one tick long, so the bar moves continuously. */
   .sas-fill {
+    width: 100%;
     height: 100%;
     background: var(--accent);
-    border-radius: 99px;
-    transition: width 800ms linear;
+    transform-origin: left center;
+    transition: transform var(--dur-tick) linear;
   }
 
   .alert-body {
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     line-height: 1.45;
   }
@@ -274,29 +299,39 @@
     gap: 4px;
   }
 
+  /* Neutral selection: 1.5px text-colour border, background unchanged (spec 06 §2.1). */
   .candidate-pill {
     width: 100%;
+    min-height: 30px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 7px 9px;
+    padding: 6px 9px;
     border-radius: var(--radius-sm);
     background: var(--surface);
-    border: 1px solid transparent;
-    font-size: 11.5px;
+    border: 1.5px solid transparent;
+    font-size: var(--fs-footnote);
     text-align: left;
   }
-
+  .candidate-pill:hover {
+    background: var(--surface-hover);
+  }
   .candidate-pill.selected {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    border-color: var(--text-1);
+    color: var(--text-1);
+    font-weight: 500;
   }
 
   .alert-actions {
     display: flex;
     gap: 8px;
+  }
+
+  .btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .flex-1 {

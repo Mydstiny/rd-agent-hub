@@ -56,7 +56,10 @@
     justify-content: center;
     flex-shrink: 0;
     position: relative;
-    transition: border-color 180ms var(--ease-fast), box-shadow 180ms var(--ease-fast);
+    transition:
+      border-color var(--dur-std) var(--ease-std),
+      box-shadow var(--dur-std) var(--ease-std),
+      opacity var(--dur-std) var(--ease-std);
   }
   @media (prefers-color-scheme: dark) {
     .engine-badge {

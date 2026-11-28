@@ -7,6 +7,7 @@
     QueueMode,
     StorageStatsDto,
   } from '../lib/types';
+  import { expand, fadeQuick } from '../lib/motion';
   import Icon from './Icons.svelte';
   import SegmentedControl from './SegmentedControl.svelte';
   import Toggle from './Toggle.svelte';
@@ -86,12 +87,12 @@
     { value: 'native', label: dict.queueNative },
   ]);
 
-  let logLevelOptions = [
-    { value: 'error', label: 'Error' },
-    { value: 'warn', label: 'Warn' },
-    { value: 'info', label: 'Info' },
-    { value: 'debug', label: 'Debug' },
-  ];
+  let logLevelOptions = $derived([
+    { value: 'error', label: dict.logError },
+    { value: 'warn', label: dict.logWarn },
+    { value: 'info', label: dict.logInfo },
+    { value: 'debug', label: dict.logDebug },
+  ]);
 
   let activeCapDescription = $derived.by(() => {
     if (snapshot.globalCap === 'read_only') return dict.capDescReadOnly;
@@ -162,12 +163,13 @@
         options={capOptions}
         value={snapshot.globalCap}
         compact={true}
+        ariaLabel={dict.globalCapTitle}
         onchange={requestCapChange}
       />
       <p class="cap-desc">{activeCapDescription}</p>
 
       {#if confirmGlobalFull}
-        <div class="warn-box">
+        <div class="warn-box" transition:expand={{ gap: 9 }}>
           <div class="warn-line">
             <Icon name="alert" size={13} />
             <span>{dict.capFullWarn}</span>
@@ -196,7 +198,7 @@
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.rootsTitle}</span>
-      <button type="button" class="link-btn" onclick={onPickFolder}>
+      <button type="button" class="link-action" onclick={onPickFolder}>
         <Icon name="plus" size={12} />
         {dict.addFolder}
       </button>
@@ -221,7 +223,9 @@
             <button
               type="button"
               class="del-btn"
-              title="Remove"
+              title={dict.removeRoot}
+              aria-label={`${dict.removeRoot} · ${folderName(root)}`}
+              aria-expanded={confirmRemoveRoot === root}
               onclick={() => {
                 confirmRemoveRoot = confirmRemoveRoot === root ? null : root;
               }}
@@ -230,7 +234,7 @@
             </button>
           </div>
           {#if confirmRemoveRoot === root}
-            <div class="root-confirm-bar">
+            <div class="root-confirm-bar" transition:expand>
               <span class="root-confirm-text">{dict.rootRemoveHint}</span>
               <div class="warn-actions">
                 <button
@@ -259,11 +263,12 @@
       <div class="group-divider"></div>
       <div class="manual-footer">
         {#if showManualPath}
-          <div class="manual-row">
+          <div class="manual-row" in:fadeQuick>
             <input
               type="text"
               class="text-input mono"
               placeholder={dict.addPathPlaceholder}
+              aria-label={dict.addManualToggle}
               bind:value={manualPathDraft}
               onkeydown={(e) => {
                 if (e.key === 'Enter') submitManualRoot();
@@ -271,7 +276,7 @@
             />
             <button
               type="button"
-              class="btn accent sm"
+              class="btn primary sm"
               disabled={!manualPathDraft.trim()}
               onclick={submitManualRoot}
             >
@@ -379,6 +384,7 @@
               options={queueOptions}
               value={snapshot.queueMode}
               compact={true}
+              ariaLabel={dict.queueModeTitle}
               onchange={(m) => onSetQueueMode(m as QueueMode)}
             />
           </div>
@@ -445,6 +451,7 @@
           options={logLevelOptions}
           value={snapshot.logLevel}
           compact={true}
+          ariaLabel={dict.logLevelLabel}
           onchange={(lvl) => onSetLogLevel(lvl)}
         />
       </div>
@@ -453,15 +460,15 @@
         <button
           type="button"
           class="btn ghost sm full"
-          disabled={busyAction === 'fw'}
+          class:busy={busyAction === 'fw'}
           onclick={onCheckFirewall}
         >
-          <Icon name="shield" size={12} />
-          {dict.firewallCheck}
+          <span class="btn-label"><Icon name="shield" size={12} /> {dict.firewallCheck}</span>
+          {#if busyAction === 'fw'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
         </button>
       </div>
       {#if firewallStatus}
-        <div class="fw-note mono">{firewallStatus.detail}</div>
+        <div class="fw-note mono" transition:expand={{ gap: 9 }}>{firewallStatus.detail}</div>
       {/if}
     </div>
   </section>
@@ -470,7 +477,7 @@
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.storageTitle}</span>
-      <span class="mono subtle" style="font-size: 10.5px;">v{snapshot.version}</span>
+      <span class="mono subtle version-tag">v{snapshot.version}</span>
     </div>
     <div class="card stack-sm">
       {#if storage}
@@ -489,42 +496,49 @@
           </div>
         </div>
       {:else}
-        <div class="subtle" style="font-size: 11px;">{dict.storageLoading}</div>
+        <div class="stat-grid" role="status" aria-busy="true" aria-label={dict.storageLoading}>
+          {#each [0, 1, 2] as i (i)}
+            <div class="stat-cell">
+              <span class="sk-line skeleton" style="width: 60%"></span>
+              <span class="sk-line tall skeleton" style="width: 44%"></span>
+            </div>
+          {/each}
+        </div>
       {/if}
 
       <div class="btn-row-2">
         <button
           type="button"
           class="btn ghost sm full"
-          disabled={busyAction === 'cache'}
+          class:busy={busyAction === 'cache'}
           onclick={onClearCache}
         >
-          <Icon name="trash" size={12} />
-          {dict.clearCache}
+          <span class="btn-label"><Icon name="trash" size={12} /> {dict.clearCache}</span>
+          {#if busyAction === 'cache'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
         </button>
         <button
           type="button"
           class="btn ghost sm full"
-          disabled={busyAction === 'upd'}
+          class:busy={busyAction === 'upd'}
           onclick={onCheckUpdates}
         >
-          <Icon name="refresh" size={12} />
-          {dict.checkUpdates}
+          <span class="btn-label"><Icon name="refresh" size={12} /> {dict.checkUpdates}</span>
+          {#if busyAction === 'upd'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
         </button>
       </div>
 
       <button
         type="button"
         class="btn ghost full"
-        disabled={busyAction === 'diag'}
+        class:busy={busyAction === 'diag'}
         onclick={onExportDiag}
       >
-        <Icon name="download" size={13} />
-        {dict.exportDiag}
+        <span class="btn-label"><Icon name="download" size={13} /> {dict.exportDiag}</span>
+        {#if busyAction === 'diag'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
       </button>
 
       {#if diagExportedPath}
-        <div class="diag-toast mono truncate" title={diagExportedPath}>
+        <div class="diag-toast mono truncate" title={diagExportedPath} transition:expand={{ gap: 9 }}>
           {dict.diagExported} {compactPath(diagExportedPath)}
         </div>
       {/if}
@@ -572,7 +586,11 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    animation: cardReveal 160ms var(--ease-spring);
+  }
+  /* Controls inside tinted drawers use the solid card colour, not another translucent layer. */
+  .warn-box :global(.btn.ghost),
+  .root-confirm-bar :global(.btn.ghost) {
+    background: var(--card-solid);
   }
 
   .warn-line {
@@ -595,31 +613,36 @@
     display: flex;
     flex-direction: column;
     gap: 7px;
-    animation: cardReveal 140ms var(--ease-spring);
   }
   .root-confirm-text {
-    font-size: 11px;
+    font-size: var(--fs-caption);
     color: var(--err);
     line-height: 1.4;
   }
 
-  .link-btn {
+  .version-tag {
+    font-size: var(--fs-micro);
+  }
+
+  .btn-label {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--accent);
-    padding: 2px 6px;
-    border-radius: 6px;
+    gap: 6px;
   }
-  .link-btn:hover {
-    background: var(--accent-soft);
+
+  .sk-line {
+    display: block;
+    height: 8px;
+    border-radius: var(--radius-xs);
+  }
+  .sk-line.tall {
+    height: 12px;
+    margin-top: 2px;
   }
 
   .empty-row {
     padding: 14px 12px;
-    font-size: 12px;
+    font-size: var(--fs-body);
     color: var(--text-3);
     text-align: center;
   }
@@ -634,9 +657,9 @@
   .folder-icon {
     width: 26px;
     height: 26px;
-    border-radius: 7px;
-    background: var(--accent-soft);
-    color: var(--accent);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text-2);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -680,10 +703,11 @@
 
   .manual-toggle {
     width: 100%;
+    min-height: 24px;
     text-align: left;
-    font-size: 11.5px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
-    padding: 2px 0;
+    padding: 0;
   }
   .manual-toggle:hover {
     color: var(--accent);
@@ -784,7 +808,7 @@
     align-items: center;
   }
   .field-hint {
-    font-size: 10px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
   }
   .fw-note {
@@ -812,7 +836,7 @@
   }
 
   .stat-label {
-    font-size: 10px;
+    font-size: var(--fs-micro);
     color: var(--text-3);
   }
 
