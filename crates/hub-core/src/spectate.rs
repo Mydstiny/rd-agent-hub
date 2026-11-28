@@ -301,13 +301,18 @@ impl HubRuntime {
                 }
             }
             AdapterEvent::ItemCompleted { mut item } => {
-                item.seq = self
-                    .db
-                    .get_item(&item.id)
-                    .ok()
-                    .flatten()
-                    .map(|existing| existing.seq)
+                let existing = self.db.get_item(&item.id).ok().flatten();
+                item.seq = existing
+                    .as_ref()
+                    .map(|e| e.seq)
                     .unwrap_or_else(|| self.db.next_item_seq(sid).unwrap_or(1));
+                // 观看开始时适配器会把整份记录重放一遍；内容没变的条目不再落库和广播，
+                // 否则每次打开长会话都会刷出上万条 item.completed。
+                if let Some(e) = &existing
+                    && serde_json::to_value(e).ok() == serde_json::to_value(&item).ok()
+                {
+                    return;
+                }
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
                     let _ = self.publish_event(EventKind::ItemCompleted, Some(sid), val);

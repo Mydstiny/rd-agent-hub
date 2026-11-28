@@ -2564,6 +2564,19 @@ fn count_diff_lines(diff: &str) -> (u32, u32) {
     (added, removed)
 }
 
+/// 按窗口时长判断是 5 小时、每周还是每月，而不是按 primary / secondary 的位置。
+/// 有些套餐（实测 `prolite`）只有一个窗口，而且它放在 primary 里却是周窗口：按位置判断会把
+/// 「136 小时后重置」的周额度标成「5 小时窗口」。
+fn codex_window_kind(w: &Value, fallback: QuotaWindowKind) -> QuotaWindowKind {
+    match w.get("windowDurationMins").and_then(Value::as_i64) {
+        Some(m) if m > 0 && m <= 6 * 60 => QuotaWindowKind::FiveHours,
+        Some(m) if (6 * 24 * 60..=8 * 24 * 60).contains(&m) => QuotaWindowKind::Week,
+        Some(m) if (28 * 24 * 60..=31 * 24 * 60).contains(&m) => QuotaWindowKind::Month,
+        Some(m) if m > 0 => QuotaWindowKind::Other,
+        _ => fallback,
+    }
+}
+
 fn parse_codex_rate_limits(val: &Value) -> Option<Quota> {
     let rl = val.get("rateLimits").unwrap_or(val);
     let mut windows = Vec::new();
@@ -2571,7 +2584,7 @@ fn parse_codex_rate_limits(val: &Value) -> Option<Quota> {
         && let Some(used) = primary.get("usedPercent").and_then(Value::as_f64)
     {
         windows.push(QuotaWindow {
-            kind: QuotaWindowKind::FiveHours,
+            kind: codex_window_kind(primary, QuotaWindowKind::FiveHours),
             label: None,
             used_percent: used,
             resets_at: primary
@@ -2584,7 +2597,7 @@ fn parse_codex_rate_limits(val: &Value) -> Option<Quota> {
         && let Some(used) = secondary.get("usedPercent").and_then(Value::as_f64)
     {
         windows.push(QuotaWindow {
-            kind: QuotaWindowKind::Week,
+            kind: codex_window_kind(secondary, QuotaWindowKind::Week),
             label: None,
             used_percent: used,
             resets_at: secondary
@@ -2721,6 +2734,9 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
     let mut items = Vec::new();
     let mut seq = 0u64;
     let mut turn_idx = 0u32;
+    // 每行自带的时间；没有时沿用上一行，保证同一份记录每次解析出的条目完全一致。
+    let mut last_ts = 0i64;
+    let mut call_index: HashMap<String, usize> = HashMap::new();
 
     for (line_idx, v) in lines.iter().enumerate() {
         if v.get("type").and_then(Value::as_str) != Some("response_item") {
@@ -2730,7 +2746,14 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
             continue;
         };
         let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-        let ts = now_ms();
+        if let Some(line_ts) = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        {
+            last_ts = line_ts.timestamp_millis();
+        }
+        let ts = last_ts;
         let native_item_id = p
             .get("id")
             .or_else(|| p.get("call_id"))
@@ -2810,13 +2833,10 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                     .unwrap_or("tool")
                     .to_string();
                 let class = classify_tool(&name, None);
-                let target = p
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .chars()
-                    .take(120)
-                    .collect();
+                let target = codex_call_target(p);
+                if let Some(call_id) = p.get("call_id").and_then(Value::as_str) {
+                    call_index.insert(call_id.to_string(), items.len());
+                }
                 seq += 1;
                 items.push(Item {
                     id: native_item_id,
@@ -2836,11 +2856,170 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                     },
                 });
             }
+            "function_call_output" | "custom_tool_call_output" => {
+                let Some(idx) = p
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|c| call_index.get(c).copied())
+                else {
+                    continue;
+                };
+                if let Some(text) = codex_call_output_text(p)
+                    && let Some(Item {
+                        payload: ItemPayload::Tool { output, .. },
+                        ..
+                    }) = items.get_mut(idx)
+                {
+                    *output = Some(text);
+                }
+            }
             _ => {}
         }
     }
 
     items
+}
+
+/// 工具输出：`output` 可能是字符串，也可能是 `[{type:"input_text", text}]` 片段数组。
+/// 只留前 16 KB，超出时标记截断（完整内容仍在电脑上的记录里）。
+fn codex_call_output_text(p: &Value) -> Option<ToolOutput> {
+    const MAX_BYTES: usize = 16 * 1024;
+    let text = match p.get("output")? {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|x| x.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim_end();
+    if text.is_empty() {
+        return None;
+    }
+    let truncated = text.len() > MAX_BYTES;
+    let mut end = text.len().min(MAX_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(ToolOutput {
+        text: text[..end].to_string(),
+        truncated,
+        blob: None,
+    })
+}
+
+/// 从记录里的一次工具调用取出给人看的目标：命令、路径或查询词。
+/// `function_call` 的参数在 `arguments`（JSON 字符串），`custom_tool_call` 的在 `input`（自由文本）。
+/// 以前只读 `arguments`，Codex 的 `exec` 自定义工具因此全都没有目标，时间线上只剩一排排「执行命令」。
+fn codex_call_target(p: &Value) -> String {
+    let raw = p
+        .get("arguments")
+        .and_then(Value::as_str)
+        .or_else(|| p.get("input").and_then(Value::as_str))
+        .unwrap_or("");
+    let mut picked: Option<String> = None;
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
+        for key in [
+            "cmd",
+            "command",
+            "path",
+            "file_path",
+            "query",
+            "pattern",
+            "url",
+        ] {
+            match obj.get(key) {
+                Some(Value::String(v)) if !v.trim().is_empty() => {
+                    picked = Some(v.clone());
+                    break;
+                }
+                Some(Value::Array(parts)) if !parts.is_empty() => {
+                    let joined = parts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    // `["bash", "-lc", "<脚本>"]` 这种包装只留真正的命令。
+                    let shown = parts
+                        .last()
+                        .and_then(Value::as_str)
+                        .filter(|_| parts.len() >= 3)
+                        .map(ToString::to_string)
+                        .unwrap_or(joined);
+                    if !shown.trim().is_empty() {
+                        picked = Some(shown);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Codex 的 code 模式把调用写成 JS：`await tools.exec_command({cmd:"…"})`，取出里面真正的命令或路径。
+    let text = picked
+        .or_else(|| js_call_string_arg(raw))
+        .unwrap_or_else(|| raw.to_string());
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.chars().take(120).collect()
+}
+
+/// 在 code 模式的 JS 片段里找第一个 `cmd:"…"`（其次 `command`/`path`/`file_path`/`query`/`url`）的字符串值。
+fn js_call_string_arg(src: &str) -> Option<String> {
+    if !src.contains("tools.") {
+        return None;
+    }
+    for key in ["cmd", "command", "path", "file_path", "query", "url"] {
+        let mut from = 0;
+        while let Some(pos) = src[from..].find(key) {
+            let start = from + pos;
+            from = start + key.len();
+            let before_ok = start == 0
+                || !src[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !before_ok {
+                continue;
+            }
+            let rest = src[from..].trim_start_matches(['"', '\'']);
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let mut chars = rest.chars();
+            let Some(quote) = chars.next().filter(|c| matches!(c, '"' | '\'' | '`')) else {
+                continue;
+            };
+            let mut out = String::new();
+            let mut escaped = false;
+            for c in chars {
+                if escaped {
+                    out.push(match c {
+                        'n' => '\n',
+                        't' => '\t',
+                        other => other,
+                    });
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            if !out.trim().is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
 }
 
 fn extract_codex_message_text(payload: &Value) -> Option<String> {
@@ -2879,4 +3058,100 @@ fn parse_codex_thread_read_items(res: &Value, _native_id: &str) -> Vec<Item> {
         }
     }
     items
+}
+
+#[cfg(test)]
+mod call_target_tests {
+    #[test]
+    fn rollout_items_use_line_time_and_attach_output() {
+        let lines = vec![
+            serde_json::json!({"timestamp":"2026-11-27T16:26:07.873Z","type":"response_item","payload":{
+                "type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"exec",
+                "input":"const r=await tools.exec_command({cmd:\"ls\"});"}}),
+            serde_json::json!({"timestamp":"2026-11-27T16:26:08.000Z","type":"response_item","payload":{
+                "type":"custom_tool_call_output","call_id":"call_1",
+                "output":[{"type":"input_text","text":"a\nb\n"}]}}),
+        ];
+        let items = super::parse_codex_rollout_entries(&lines, "n");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].ts, 1_795_796_767_873);
+        let again = super::parse_codex_rollout_entries(&lines, "n");
+        assert_eq!(items, again);
+        match &items[0].payload {
+            hub_proto::ItemPayload::Tool { target, output, .. } => {
+                assert_eq!(target, "ls");
+                assert_eq!(output.as_ref().map(|o| o.text.as_str()), Some("a\nb"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_mode_js_takes_inner_command() {
+        let p = serde_json::json!({
+            "input": "const q=await tools.exec_command({cmd:\"date '+%H'\\njq .\", yield_time_ms:1000});"
+        });
+        assert_eq!(super::codex_call_target(&p), "date '+%H'");
+        let p = serde_json::json!({
+            "input": "const i=await tools.view_image({path:\"/tmp/a.png\"});image(i.image_url)"
+        });
+        assert_eq!(super::codex_call_target(&p), "/tmp/a.png");
+    }
+
+    use super::codex_call_target;
+    use serde_json::json;
+
+    #[test]
+    fn custom_tool_input_uses_first_line() {
+        let p = json!({"type": "custom_tool_call", "name": "exec", "input": "\n  cargo test -p hub-core\nmore"});
+        assert_eq!(codex_call_target(&p), "cargo test -p hub-core");
+    }
+
+    #[test]
+    fn function_call_arguments_pick_command() {
+        let p = json!({"arguments": "{\"cmd\": \"git status\", \"workdir\": \"/x\"}"});
+        assert_eq!(codex_call_target(&p), "git status");
+        let p = json!({"arguments": "{\"command\": [\"bash\", \"-lc\", \"ls -la\"]}"});
+        assert_eq!(codex_call_target(&p), "ls -la");
+        let p = json!({"arguments": "{\"path\": \"src/main.rs\"}"});
+        assert_eq!(codex_call_target(&p), "src/main.rs");
+    }
+
+    #[test]
+    fn empty_stays_empty() {
+        assert_eq!(codex_call_target(&json!({})), "");
+    }
+}
+
+#[cfg(test)]
+mod window_kind_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn single_weekly_primary_window_is_labelled_week() {
+        let q = parse_codex_rate_limits(&json!({"rateLimits": {"primary": {
+            "usedPercent": 94.0, "windowDurationMins": 10080, "resetsAt": 1796327584
+        }}}))
+        .unwrap();
+        assert_eq!(q.windows.len(), 1);
+        assert_eq!(q.windows[0].kind, QuotaWindowKind::Week);
+    }
+
+    #[test]
+    fn usual_pair_keeps_five_hours_and_week() {
+        let q = parse_codex_rate_limits(&json!({"rateLimits": {
+            "primary": {"usedPercent": 10.0, "windowDurationMins": 300},
+            "secondary": {"usedPercent": 20.0, "windowDurationMins": 10080}
+        }}))
+        .unwrap();
+        assert_eq!(q.windows[0].kind, QuotaWindowKind::FiveHours);
+        assert_eq!(q.windows[1].kind, QuotaWindowKind::Week);
+    }
+
+    #[test]
+    fn missing_duration_falls_back_to_position() {
+        let q = parse_codex_rate_limits(&json!({"primary": {"usedPercent": 1.0}})).unwrap();
+        assert_eq!(q.windows[0].kind, QuotaWindowKind::FiveHours);
+    }
 }

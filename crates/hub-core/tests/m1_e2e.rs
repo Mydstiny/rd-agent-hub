@@ -1335,6 +1335,36 @@ async fn e2e_ws_protocol_echo_adapter_approvals_queue_replay_and_blobs() {
     assert_eq!(r_evicted["ok"], true);
     assert_eq!(r_evicted["r"]["resume"]["ok"], false);
 
+    // A backlog larger than half the outbound queue must not be replayed in one burst
+    // (it used to overflow the queue and close the socket with 4008 on every reconnect).
+    // The hub asks the client to resync instead and the connection stays open.
+    let backlog_from = rt.db.current_event_seq().unwrap();
+    // More than the whole queue: the old code overflowed here and closed with 4008.
+    let burst = rt.tuning.outbound_queue_cap + 50;
+    for _ in 0..burst {
+        rt.publish_hub_updated().unwrap();
+    }
+    let mut ws_backlog = TestWsClient::connect(
+        addr,
+        rt.pki.server_name(),
+        rt.pki.ca_der(),
+        &dev2.certificate,
+        &key2,
+    )
+    .await;
+    let r_backlog = ws_backlog.hello(None, Some(backlog_from)).await;
+    assert_eq!(r_backlog["ok"], true);
+    assert_eq!(r_backlog["r"]["resume"]["ok"], false);
+    assert_eq!(
+        r_backlog["r"]["seq"].as_u64().unwrap(),
+        rt.db.current_event_seq().unwrap()
+    );
+    rt.publish_hub_updated().unwrap();
+    let live = ws_backlog
+        .wait_for_event(Duration::from_secs(3), |e| e["k"] == "hub.updated")
+        .await;
+    assert!(live["seq"].as_u64().unwrap() > backlog_from + burst as u64);
+
     // Also test global config change helper (NormMode) and EventKind sanity
     assert!(EventKind::HubUpdated.is_index_level());
     assert_eq!(NormMode::AutoEdit.rank(), 2);

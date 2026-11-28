@@ -249,7 +249,15 @@ pub async fn start_server(rt: Arc<HubRuntime>, bind_addr: SocketAddr) -> HubResu
                                 acceptor_conn.accept(stream),
                             ).await {
                                 Ok(Ok(s)) => s,
-                                _ => return,
+                                Ok(Err(e)) => {
+                                    // 配对时的证书指纹探测会在握手后主动断开，属于正常情况，所以只记 debug。
+                                    tracing::debug!(peer = %peer_addr, error = %e, "tls handshake failed");
+                                    return;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(peer = %peer_addr, "tls handshake timed out");
+                                    return;
+                                }
                             };
 
                             let peer_cert_der = tls_stream
@@ -391,7 +399,10 @@ async fn require_client_cert_auth(
     };
     let (device, matched_next) = match rt.authenticate_client_cert(meta.peer_cert_der.as_deref()) {
         Ok(pair) => pair,
-        Err(code) => return device_auth_401(code),
+        Err(code) => {
+            tracing::info!(peer = %meta.peer_addr, code = ?code, path = %req.uri().path(), "client certificate rejected");
+            return device_auth_401(code);
+        }
     };
     let Some(peer_fingerprint) = meta.peer_fingerprint else {
         return device_auth_401(DeviceAuthErrorCode::DeviceUnknown);
@@ -530,12 +541,17 @@ async fn route_pair_finish(State(rt): State<Arc<HubRuntime>>, body: Body) -> Res
 async fn route_ws(
     State(rt): State<Arc<HubRuntime>>,
     Extension(auth): Extension<AuthenticatedDevice>,
+    Extension(meta): Extension<ConnMeta>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let ws = match ws {
         Ok(up) => up,
-        Err(rej) => return rej.into_response(),
+        Err(rej) => {
+            tracing::info!(peer = %meta.peer_addr, device = %auth.device.id, rejection = %rej, "websocket upgrade rejected");
+            return rej.into_response();
+        }
     };
+    tracing::info!(peer = %meta.peer_addr, device = %auth.device.id, name = %auth.device.name, "websocket connected");
 
     ws.max_message_size(MAX_TEXT_FRAME_BYTES)
         .max_frame_size(MAX_TEXT_FRAME_BYTES)

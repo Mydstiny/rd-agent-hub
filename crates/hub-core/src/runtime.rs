@@ -183,6 +183,10 @@ impl OutboundQueue {
                 .items
                 .retain(|m| !matches!(m, OutboundMsg::Frame { is_delta: true, .. }));
             if guard.items.len() >= guard.capacity {
+                tracing::warn!(
+                    capacity = guard.capacity,
+                    "outbound queue overflow, closing websocket"
+                );
                 guard.closed = true;
                 guard.items.clear();
                 guard.items.push_back(OutboundMsg::Close {
@@ -205,15 +209,14 @@ impl OutboundQueue {
     }
 
     pub fn push_close(&self, code: u16, reason: impl Into<String>) {
+        let reason = reason.into();
         let mut guard = self.inner.lock().unwrap();
         if guard.closed {
             return;
         }
         guard.closed = true;
-        guard.items.push_back(OutboundMsg::Close {
-            code,
-            reason: reason.into(),
-        });
+        tracing::info!(code, reason = %reason, "websocket closing");
+        guard.items.push_back(OutboundMsg::Close { code, reason });
         drop(guard);
         self.notify.notify_one();
     }
@@ -1584,7 +1587,23 @@ impl HubRuntime {
                                 replay_frames.push(text);
                             }
                         }
-                        true
+                        // 补发的帧会一次性进入这条连接的发送队列。积压太多时（例如设备离线一夜，
+                        // 期间会话索引反复刷新）整批补发会撑爆队列、连接以 4008 被断开，客户端随即
+                        // 重连、再次撑爆，形成死循环。超过队列一半时改为要求客户端整体重拉
+                        // （resume.ok = false，见 02-protocol.md 5.4）。
+                        let replay_limit = (self.tuning.outbound_queue_cap / 2).max(64);
+                        if replay_frames.len() > replay_limit {
+                            tracing::info!(
+                                backlog = replay_frames.len(),
+                                limit = replay_limit,
+                                "resume backlog too large, asking client to resync"
+                            );
+                            replay_frames.clear();
+                            max_replayed_seq = current_seq;
+                            false
+                        } else {
+                            true
+                        }
                     }
                     None => false,
                 }

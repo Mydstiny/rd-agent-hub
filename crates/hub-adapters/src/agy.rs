@@ -307,8 +307,19 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let raw_kind = upd.get("kind").and_then(Value::as_str).unwrap_or(&title);
+            // ACP 的 kind 只有粗分类；DSH 常报 kind = "other"，真正的工具名（bash、glob…）在 title 里。
+            let acp_kind = upd.get("kind").and_then(Value::as_str).unwrap_or("");
+            let raw_kind: &str = if acp_kind.is_empty() || acp_kind == "other" {
+                &title
+            } else {
+                acp_kind
+            };
             let class = classify_tool(raw_kind, Some(&title));
+            // 目标优先取实际参数（命令、路径、匹配模式），取不到才用标题。
+            let target = upd
+                .get("rawInput")
+                .and_then(crate::common::input_target)
+                .unwrap_or_else(|| title.clone());
             let item = Item {
                 id: call_id.clone(),
                 turn: turn_id,
@@ -320,7 +331,7 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
                     category: class.category,
                     name: raw_kind.to_string(),
                     verb_key: class.verb_key.to_string(),
-                    target: title,
+                    target,
                     output: None,
                     stats: None,
                     images: None,
@@ -1103,6 +1114,48 @@ impl AgyAdapter {
         })
     }
 
+    /// 会话的创建与更新时间。ACP 的 `session/list` 条目里有 `updatedAt` 就用它；没有时用对话文件
+    /// （命令行与桌面端各一个目录）的修改与创建时间；都拿不到就返回 0。
+    /// 绝不能用当前时间：那会让 Hub 每次索引都认为会话变了，每分钟重新广播一遍（2026-11-28 实测
+    /// 一晚上积压了五千多条 `session.upserted`）。
+    fn session_times(&self, id: &str, entry: &Value) -> (i64, i64) {
+        let from_acp = entry.get("updatedAt").and_then(|v| match v {
+            Value::String(t) => chrono::DateTime::parse_from_rfc3339(t)
+                .ok()
+                .map(|d| d.timestamp_millis()),
+            Value::Number(n) => n.as_i64(),
+            _ => None,
+        });
+        let mut dirs_to_try: Vec<PathBuf> = Vec::new();
+        if let Some(presence) = self.presence_dir()
+            && let Some(cli_dir) = presence.parent()
+        {
+            dirs_to_try.push(cli_dir.to_path_buf());
+        }
+        if self.presence_dir_override.is_none()
+            && let Some(home) = dirs::home_dir()
+        {
+            dirs_to_try.push(
+                home.join(".gemini")
+                    .join("antigravity")
+                    .join("conversations"),
+            );
+        }
+        let file_meta = dirs_to_try
+            .iter()
+            .find_map(|d| std::fs::metadata(d.join(format!("{id}.db"))).ok());
+        let to_ms = |t: std::io::Result<std::time::SystemTime>| -> Option<i64> {
+            t.ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+        };
+        let file_updated = file_meta.as_ref().and_then(|m| to_ms(m.modified()));
+        let file_created = file_meta.as_ref().and_then(|m| to_ms(m.created()));
+        let updated = from_acp.or(file_updated).unwrap_or(0);
+        let created = file_created.unwrap_or(updated);
+        (created, updated)
+    }
+
     fn resolve_exe(&self, env: &LoginEnv) -> Option<PathBuf> {
         if let Some(ref fake) = self.fake_exe {
             return Some(fake.clone());
@@ -1293,7 +1346,7 @@ impl HarnessAdapter for AgyAdapter {
         if let Some(arr) = res.get("sessions").and_then(Value::as_array) {
             for s in arr {
                 if let Some(id) = s.get("sessionId").and_then(Value::as_str) {
-                    let now = now_ms();
+                    let (created_at, updated_at) = self.session_times(id, s);
                     items.push(NativeSessionMeta {
                         native_id: id.to_string(),
                         cwd: PathBuf::from(s.get("cwd").and_then(Value::as_str).unwrap_or(".")),
@@ -1301,8 +1354,8 @@ impl HarnessAdapter for AgyAdapter {
                             .get("title")
                             .and_then(Value::as_str)
                             .map(ToString::to_string),
-                        created_at: now,
-                        updated_at: now,
+                        created_at,
+                        updated_at,
                         turn_count: 0,
                         config: SessionConfig {
                             model: None,

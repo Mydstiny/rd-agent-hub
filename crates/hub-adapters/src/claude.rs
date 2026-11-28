@@ -2369,6 +2369,8 @@ fn parse_claude_entries_to_items(
     let mut tool_index_by_use_id: HashMap<String, usize> = HashMap::new();
     let mut seq = 0u64;
     let mut turn_idx = 0u32;
+    // 条目时间取记录行自带的 timestamp（缺失时沿用上一行），同一份记录每次解析结果一致。
+    let mut last_ts = 0i64;
 
     for (idx, v) in entries.iter().enumerate() {
         // Skip internal Claude meta entries (`isMeta: true`, P3-04)
@@ -2376,7 +2378,14 @@ fn parse_claude_entries_to_items(
             continue;
         }
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
-        let ts = now_ms();
+        if let Some(line_ts) = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        {
+            last_ts = line_ts.timestamp_millis();
+        }
+        let ts = last_ts;
         let parent_agent = agent_scope.map(ToString::to_string).or_else(|| {
             v.get("parent_tool_use_id")
                 .and_then(Value::as_str)

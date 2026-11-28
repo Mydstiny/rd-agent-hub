@@ -335,7 +335,10 @@ impl HubRuntime {
                         existing.summary.title = t.clone();
                         changed = true;
                     }
-                    if meta.updated_at > existing.summary.updated_at {
+                    // 不由 Hub 持有的会话，以 harness 自己给出的时间为准（可以往回改）。
+                    // 只取较大值会把错误的时间永久留下：旧版 Antigravity 适配器把更新时间填成「当前时间」，
+                    // 这些会话从此一直排在列表最前面。
+                    if meta.updated_at > 0 && meta.updated_at != existing.summary.updated_at {
                         existing.summary.updated_at = meta.updated_at;
                         changed = true;
                     }
@@ -524,6 +527,16 @@ impl HubRuntime {
             }
             items = hydrated;
             more = page.more;
+        } else if params.before.is_none()
+            && !items.is_empty()
+            && !self.sessions.contains(&params.sid).await
+            && self
+                .refresh_stale_items(&params.sid, row.harness, &row.native_id)
+                .await
+        {
+            (items, more) = self
+                .db
+                .list_items(&params.sid, params.before, limit, tail)?;
         }
 
         // Overlay latest in-memory streaming text for any running items.
@@ -549,6 +562,54 @@ impl HubRuntime {
             more,
             seq,
         })
+    }
+
+    /// 外部会话的条目是早先按旧解析规则缓存的；解析规则升级后（例如补上命令目标），
+    /// 打开会话时按源文件重新解析一次，只改写已缓存条目的内容，保留原有 seq。
+    /// 每个会话按 `ITEM_PARSER_REV` 只做一次，返回是否改写了任何条目。
+    async fn refresh_stale_items(
+        &self,
+        sid: &str,
+        harness: hub_proto::HarnessId,
+        native_id: &str,
+    ) -> bool {
+        const ITEM_PARSER_REV: &str = "4";
+        let key = format!("item_parser_rev:{sid}");
+        if self.db.get_meta(&key).ok().flatten().as_deref() == Some(ITEM_PARSER_REV) {
+            return false;
+        }
+        let Ok(adapter) = self.get_adapter(harness) else {
+            return false;
+        };
+        let Ok(page) = adapter
+            .read_history(
+                native_id,
+                PageReq {
+                    before: None,
+                    limit: usize::MAX,
+                },
+            )
+            .await
+        else {
+            return false;
+        };
+        let mut changed = 0usize;
+        for mut item in page.items {
+            let Ok(Some(existing)) = self.db.get_item(&item.id) else {
+                continue;
+            };
+            item.seq = existing.seq;
+            item.turn = existing.turn.clone();
+            let same = serde_json::to_value(&existing).ok() == serde_json::to_value(&item).ok();
+            if !same && self.db.upsert_item(sid, &item).is_ok() {
+                changed += 1;
+            }
+        }
+        let _ = self.db.set_meta(&key, ITEM_PARSER_REV);
+        if changed > 0 {
+            tracing::info!(sid, changed, "refreshed cached items from source");
+        }
+        changed > 0
     }
 
     pub(crate) async fn handle_session_create(

@@ -1022,3 +1022,59 @@ pub fn is_method_unsupported_error(err: &AdapterError) -> bool {
         _ => false,
     }
 }
+
+/// 从工具调用的参数对象里取给人看的目标：命令、路径、匹配模式、查询词或网址。只取第一行，最多 120 个字符。
+pub fn input_target(input: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let obj = input.as_object()?;
+    for key in [
+        "command",
+        "cmd",
+        "file_path",
+        "path",
+        "pattern",
+        "query",
+        "url",
+        "glob",
+    ] {
+        let text = match obj.get(key) {
+            Some(Value::String(v)) => v.clone(),
+            Some(Value::Array(parts)) if parts.len() >= 3 => parts
+                .last()
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => continue,
+        };
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+        if let Some(l) = line {
+            return Some(l.chars().take(120).collect());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod input_target_tests {
+    use super::input_target;
+    use serde_json::json;
+
+    #[test]
+    fn picks_command_then_path() {
+        assert_eq!(
+            input_target(&json!({"command": "ls -la\n"})).as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(
+            input_target(&json!({"pattern": "**/*.json"})).as_deref(),
+            Some("**/*.json")
+        );
+        assert_eq!(input_target(&json!({"other": 1})), None);
+        assert_eq!(input_target(&json!("str")), None);
+    }
+}
