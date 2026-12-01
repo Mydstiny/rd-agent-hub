@@ -5,6 +5,9 @@ set -euo pipefail
 # from the Release Tauri binary, generating `AppIcon.icns` and ad-hoc signing it.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="$(awk -F '"' '/^version =/{print $2; exit}' "$ROOT_DIR/Cargo.toml")"
+VERSION="${VERSION:-0.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
 APP_BUNDLE="${1:-$ROOT_DIR/target/release/bundle/macos/RD Agent Hub.app}"
 BIN_PATH="$ROOT_DIR/target/release/rd-agent-hub-app"
 ICON_PNG="$ROOT_DIR/app/src-tauri/icons/icon.png"
@@ -34,7 +37,7 @@ if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   rm -rf "$(dirname "$TMP_ICONSET")"
 fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -56,9 +59,11 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${BUILD_NUMBER}</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>MIT License · free and open source</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>

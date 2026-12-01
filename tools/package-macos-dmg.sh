@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds `RD Agent Hub.app` and packages a polished, compressed macOS `.dmg`
-# with custom Retina installer artwork, `/Applications` drag target, and bilingual
-# first-run Gatekeeper & silent-autostart guidance.
+# Builds `RD Agent Hub.app` and packages it as a compressed, drag-to-install DMG:
+#   RD-Agent-Hub_<version>_<arch>.dmg   (+ SHA256SUMS next to it)
+# Contents: the app, an `Applications` symlink, a bilingual 安装指南 / Install Guide, a designed
+# Retina background (tools/dmg/make-background.swift) and a Finder icon layout.
+#
+# Env:
+#   SKIP_BUILD=1        reuse target/release/rd-agent-hub-app (see package-macos-app.sh)
+#   SKIP_FINDER=1       skip the Finder AppleScript layout (CI / sandboxes without Automation)
+#   OUT_DIR=...         output directory (default target/release/bundle/dmg)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ARCH="$(uname -m)"
-if [[ "$ARCH" == "arm64" ]]; then
-  ARCH_TAG="arm64"
-else
-  ARCH_TAG="x64"
-fi
+case "$(uname -m)" in
+  arm64) ARCH_TAG="arm64" ;;
+  *) ARCH_TAG="x64" ;;
+esac
 
 VERSION="$(awk -F '"' '/^version =/{print $2; exit}' "$ROOT_DIR/Cargo.toml")"
 VERSION="${VERSION:-0.1.0}"
@@ -20,217 +24,229 @@ OUT_DIR="${OUT_DIR:-$ROOT_DIR/target/release/bundle/dmg}"
 APP_BUNDLE="${APP_BUNDLE:-$ROOT_DIR/target/release/bundle/macos/RD Agent Hub.app}"
 DMG_NAME="RD-Agent-Hub_${VERSION}_${ARCH_TAG}.dmg"
 FINAL_DMG="${1:-$OUT_DIR/$DMG_NAME}"
-VOL_NAME="RD Agent Hub"
+VOL_NAME="RD Agent Hub ${VERSION}"
+GUIDE_NAME="安装指南 · Install Guide.txt"
 
-echo "==> Step 1/4: Building macOS .app bundle..."
+echo "==> [1/5] Building macOS .app bundle"
 bash "$ROOT_DIR/tools/package-macos-app.sh" "$APP_BUNDLE"
 
 mkdir -p "$OUT_DIR"
-WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdhub-dmg.XXXXXX")"
+DEVICE=""
+cleanup() {
+  if [[ -n "$DEVICE" ]]; then
+    hdiutil detach "$DEVICE" -quiet 2>/dev/null || hdiutil detach "$DEVICE" -force -quiet 2>/dev/null || true
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
 
 STAGE_DIR="$WORK_DIR/stage"
 mkdir -p "$STAGE_DIR/.background"
-cp -R "$APP_BUNDLE" "$STAGE_DIR/RD Agent Hub.app"
+ditto "$APP_BUNDLE" "$STAGE_DIR/RD Agent Hub.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 
-# Bilingual install & first-run guide inside the DMG
-cat > "$STAGE_DIR/安装与首次放行说明.txt" <<'GUIDE'
-RD Agent Hub — macOS 安装与使用引导
-====================================
+cat > "$STAGE_DIR/$GUIDE_NAME" <<GUIDE
+RD Agent Hub ${VERSION} — macOS 安装指南
+========================================
 
-1. 安装应用
-   将左侧「RD Agent Hub.app」拖入右侧「Applications（应用程序）」文件夹即可。
+RD Agent Hub 是免费、开源（MIT）的菜单栏应用，让鸿蒙设备上的 RemoteDesktop
+通过局域网或虚拟组网驱动这台 Mac 上已安装的编程 AI（Codex、Claude Code、pi、
+DSH、Antigravity）。它不读取、不保存任何 AI 工具的登录凭据，也不经过云端中转。
 
-2. 首次打开放行（开源自签名应用）
-   首次双击打开时，如 macOS 提示“无法验证开发者”或“已损坏/来自身份不明开发者”：
-   - 方法 A：打开「系统设置 → 隐私与安全性」，滑到底部点击「仍要打开」。
-   - 方法 B：在终端执行以下命令移除隔离属性后重新打开：
+1. 安装
+   把左边的「RD Agent Hub」拖到右边的「Applications（应用程序）」文件夹。
+   已安装旧版本时选择「替换」，配对设备和设置都会保留。
+
+2. 第一次打开（未签名应用的放行）
+   本应用没有付费的开发者签名，macOS 第一次会拦截：
+   - 在「应用程序」里双击 RD Agent Hub，看到“无法验证开发者”时点「完成」；
+   - 打开「系统设置 → 隐私与安全性」，滑到底部，点 RD Agent Hub 旁边的「仍要打开」，
+     输入密码确认；
+   - 或者在「终端」里运行下面这行后再打开：
        xattr -dr com.apple.quarantine "/Applications/RD Agent Hub.app"
+   之后每次更新到新版本时可能需要再放行一次。
 
-3. 首次配置与开机静默启动
-   - 首次启动会自动弹出 4 步引导，检测本机已安装的 AI 工具（Codex / Claude Code / pi / DSH / Antigravity），授权允许访问的项目目录，并生成扫码配对二维码。
-   - 在引导第 4 步或「设置 → 开机静默启动」开启后，开机登录时自动在菜单栏静默运行，不会弹窗打扰。
-   - 如 macOS 询问是否允许接收传入网络连接，请点击「允许」以放行局域网 / 虚拟组网端口 9450。
+3. 首次设置（菜单栏面板会自动打开）
+   ① 欢迎与放行说明  ② 检测本机编程 AI  ③ 选择允许访问的项目目录
+   ④ 网络权限：macOS 询问“允许传入网络连接 / 查找本地网络上的设备”时点「允许」；
+      文字输入助手是可选项，需要在「隐私与安全性 → 辅助功能」里勾选 RD Agent Hub
+   ⑤ 开机时静默启动：开启后每次登录只在菜单栏运行，不弹窗口
+   ⑥ 用鸿蒙端 RemoteDesktop 扫码配对
 
-------------------------------------
-RD Agent Hub — macOS Quick Start
-------------------------------------
-1. Drag "RD Agent Hub.app" into "Applications".
-2. If macOS Gatekeeper warns on first launch, go to:
-   System Settings -> Privacy & Security -> Open Anyway
-   (or run: xattr -dr com.apple.quarantine "/Applications/RD Agent Hub.app")
-3. Complete the 4-step popover onboarding, enable "Launch silently at login" if desired,
-   and scan the QR code from RemoteDesktop AI Workbench on HarmonyOS.
+4. 日常使用
+   - 点菜单栏图标打开面板；在 Finder 里再次打开应用也会弹出面板。
+   - 关闭开机启动：面板「设置 → 开机时静默启动」，或「系统设置 → 通用 → 登录项」。
+   - 卸载：在菜单栏图标右键菜单选「退出」，把应用拖到废纸篓；
+     数据在 ~/Library/Application Support/RD Agent Hub（需要时手动删除）。
+
+5. 校验下载文件
+   在终端运行：shasum -a 256 ${DMG_NAME}
+   结果应与同目录 SHA256SUMS 中的值一致。
+
+----------------------------------------
+RD Agent Hub ${VERSION} — macOS Install Guide
+----------------------------------------
+
+RD Agent Hub is a free, open-source (MIT) menu-bar app that lets RemoteDesktop on
+HarmonyOS drive the coding AIs already installed on this Mac over LAN or a virtual
+network. It never reads or stores any AI tool credentials and uses no cloud relay.
+
+1. Install: drag "RD Agent Hub" onto "Applications". Replacing an older copy keeps
+   your paired devices and settings.
+
+2. First launch (unsigned app):
+   - Double-click the app; when macOS says it cannot verify the developer, click Done.
+   - Open System Settings → Privacy & Security, scroll down and click "Open Anyway"
+     next to RD Agent Hub, then confirm with your password.
+   - Or run in Terminal, then open the app again:
+       xattr -dr com.apple.quarantine "/Applications/RD Agent Hub.app"
+   You may need to do this again after updating.
+
+3. First-run setup (the menu-bar panel opens by itself):
+   welcome → detected coding AIs → project folders → network permission (click
+   Allow when macOS asks about incoming connections / local network; the optional
+   text helper needs Accessibility) → start silently at login → scan the QR code
+   in RemoteDesktop on your HarmonyOS device.
+
+4. Everyday use: click the menu-bar icon. Opening the app again from Finder shows the
+   panel. Turn off login start in Settings → "Start silently at login" or in System
+   Settings → General → Login Items. To uninstall, quit from the menu-bar icon menu
+   and move the app to the Trash; data lives in ~/Library/Application Support/RD Agent Hub.
+
+5. Verify: shasum -a 256 ${DMG_NAME} must match SHA256SUMS.
 GUIDE
 
-echo "==> Step 2/4: Generating Retina DMG installer background..."
-BG_PNG="$STAGE_DIR/.background/bg.png"
-if command -v swift >/dev/null 2>&1; then
-  swift - "$BG_PNG" <<'SWIFT' || true
-import AppKit
-import Foundation
-
-let outPath = CommandLine.arguments[1]
-let width = 660
-let height = 420
-let scale = 2
-let pw = width * scale
-let ph = height * scale
-
-guard let rep = NSBitmapImageRep(
-    bitmapDataPlanes: nil,
-    pixelsWide: pw,
-    pixelsHigh: ph,
-    bitsPerSample: 8,
-    samplesPerPixel: 4,
-    hasAlpha: true,
-    isPlanar: false,
-    colorSpaceName: .deviceRGB,
-    bytesPerRow: 0,
-    bitsPerPixel: 0
-) else { exit(1) }
-rep.size = NSSize(width: width, height: height)
-
-NSGraphicsContext.saveGraphicsState()
-NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-guard let ctx = NSGraphicsContext.current?.cgContext else { exit(1) }
-
-// Subtle light Liquid Glass backdrop gradient
-let colors = [
-    NSColor(calibratedRed: 0.955, green: 0.968, blue: 0.992, alpha: 1.0).cgColor,
-    NSColor(calibratedRed: 0.918, green: 0.938, blue: 0.975, alpha: 1.0).cgColor,
-] as CFArray
-if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
-    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: CGFloat(height)), end: CGPoint(x: CGFloat(width), y: 0), options: [])
-}
-
-// Soft ambient color blooms
-func drawBloom(cx: CGFloat, cy: CGFloat, r: CGFloat, color: NSColor) {
-    let cols = [color.cgColor, color.withAlphaComponent(0.0).cgColor] as CFArray
-    if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cols, locations: [0, 1]) {
-        ctx.drawRadialGradient(g, startCenter: CGPoint(x: cx, y: cy), startRadius: 0, endCenter: CGPoint(x: cx, y: cy), endRadius: r, options: [])
-    }
-}
-drawBloom(cx: 170, cy: 250, r: 210, color: NSColor(calibratedRed: 0.25, green: 0.62, blue: 0.98, alpha: 0.14))
-drawBloom(cx: 500, cy: 190, r: 220, color: NSColor(calibratedRed: 0.68, green: 0.36, blue: 0.94, alpha: 0.10))
-
-// Frosted glass inner stage card
-let cardRect = CGRect(x: 36, y: 120, width: 588, height: 216)
-let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 24, cornerHeight: 24, transform: nil)
-ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.56).cgColor)
-ctx.addPath(cardPath)
-ctx.fillPath()
-ctx.setStrokeColor(NSColor(calibratedWhite: 1.0, alpha: 0.88).cgColor)
-ctx.setLineWidth(1.2)
-ctx.addPath(cardPath)
-ctx.strokePath()
-
-// Glass arrow from left (.app) to right (Applications)
-let arrowY: CGFloat = 228
-ctx.setStrokeColor(NSColor(calibratedRed: 0.22, green: 0.28, blue: 0.38, alpha: 0.42).cgColor)
-ctx.setLineWidth(3.0)
-ctx.setLineCap(.round)
-ctx.setLineJoin(.round)
-ctx.move(to: CGPoint(x: 276, y: arrowY))
-ctx.addLine(to: CGPoint(x: 382, y: arrowY))
-ctx.move(to: CGPoint(x: 368, y: arrowY + 12))
-ctx.addLine(to: CGPoint(x: 384, y: arrowY))
-ctx.addLine(to: CGPoint(x: 368, y: arrowY - 12))
-ctx.strokePath()
-
-// Header & footer copy
-let para = NSMutableParagraphStyle()
-para.alignment = .center
-
-let titleAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 22, weight: .bold),
-    .foregroundColor: NSColor(calibratedRed: 0.10, green: 0.12, blue: 0.16, alpha: 1.0),
-    .paragraphStyle: para,
-]
-let subAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-    .foregroundColor: NSColor(calibratedRed: 0.34, green: 0.38, blue: 0.46, alpha: 1.0),
-    .paragraphStyle: para,
-]
-let tipAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-    .foregroundColor: NSColor(calibratedRed: 0.42, green: 0.46, blue: 0.54, alpha: 1.0),
-    .paragraphStyle: para,
-]
-
-("RD Agent Hub" as NSString).draw(in: NSRect(x: 40, y: 368, width: 580, height: 30), withAttributes: titleAttrs)
-("将应用拖到右侧「应用程序」完成安装 · Drag to Applications" as NSString)
-    .draw(in: NSRect(x: 40, y: 344, width: 580, height: 22), withAttributes: subAttrs)
-("首次打开如遇系统拦截：系统设置 → 隐私与安全性 → 仍要打开" as NSString)
-    .draw(in: NSRect(x: 40, y: 20, width: 580, height: 18), withAttributes: tipAttrs)
-
-NSGraphicsContext.restoreGraphicsState()
-
-if let pngData = rep.representation(using: .png, properties: [:]) {
-    try? pngData.write(to: URL(fileURLWithPath: outPath))
-}
-SWIFT
+echo "==> [2/5] Rendering the installer background"
+BG_DIR="$WORK_DIR/bg"
+mkdir -p "$BG_DIR"
+HAS_BG=0
+if command -v swift >/dev/null 2>&1 && swift "$ROOT_DIR/tools/dmg/make-background.swift" "$BG_DIR"; then
+  if command -v tiffutil >/dev/null 2>&1; then
+    tiffutil -cathidpicheck "$BG_DIR/bg.png" "$BG_DIR/bg@2x.png" -out "$STAGE_DIR/.background/bg.tiff" >/dev/null 2>&1 \
+      && HAS_BG=1
+  fi
+  if [[ "$HAS_BG" != "1" ]]; then
+    cp "$BG_DIR/bg.png" "$STAGE_DIR/.background/bg.png" && HAS_BG=1
+  fi
+else
+  echo "    swift unavailable: the DMG keeps Finder's default background"
 fi
+BG_FILE="$(ls "$STAGE_DIR/.background" 2>/dev/null | head -1 || true)"
 
-echo "==> Step 3/4: Creating writable DMG and applying Finder layout..."
+
+echo "==> [3/5] Creating a writable image and applying the Finder layout"
 RW_DMG="$WORK_DIR/rw.dmg"
+APP_MB="$(du -sm "$STAGE_DIR" | awk '{print $1}')"
 hdiutil create \
   -srcfolder "$STAGE_DIR" \
   -volname "$VOL_NAME" \
   -fs HFS+ \
   -fsargs "-c c=64,a=16,e=16" \
   -format UDRW \
-  -size 120m \
+  -size "$((APP_MB + 40))m" \
   "$RW_DMG" >/dev/null
 
-# Detach any leftover volume with the same name first
+# Mount under /Volumes (Finder only treats volumes there as disks it can lay out). A leftover
+# volume with the same name from an aborted run would shadow ours, so detach it first.
 if [[ -d "/Volumes/$VOL_NAME" ]]; then
-  hdiutil detach "/Volumes/$VOL_NAME" -force -quiet || true
+  hdiutil detach "/Volumes/$VOL_NAME" -force -quiet 2>/dev/null || true
 fi
+ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
+DEVICE="$(awk '/^\/dev\//{print $1; exit}' <<<"$ATTACH_OUT")"
+MOUNT_DIR="$(awk -F '\t' '/\/Volumes\//{print $NF; exit}' <<<"$ATTACH_OUT" | sed 's/[[:space:]]*$//')"
+MOUNT_DIR="${MOUNT_DIR:-/Volumes/$VOL_NAME}"
+DISK_NAME="$(basename "$MOUNT_DIR")"
 
-DEVICE="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" | awk '/^\/dev\//{print $1; exit}')"
-MOUNT_VOL="/Volumes/$VOL_NAME"
-sleep 1
 
-if [[ -n "$DEVICE" && -d "$MOUNT_VOL" && -f "$MOUNT_VOL/.background/bg.png" ]] && command -v osascript >/dev/null 2>&1; then
-  osascript <<APPLESCRIPT || true
+# Finder layout needs Apple Events access to Finder. It is attempted with a watchdog so a
+# sandbox (or a missing Automation grant) can never hang the build: the DMG is still valid,
+# only the icon positions and background fall back to Finder defaults.
+LAYOUT_OK=0
+if [[ "${SKIP_FINDER:-0}" != "1" && -n "$DEVICE" ]] && command -v osascript >/dev/null 2>&1; then
+  BG_CLAUSE=""
+  if [[ "$HAS_BG" == "1" && -n "$BG_FILE" ]]; then
+    # A Finder object specifier (resolved by Finder) rather than an HFS path string, which
+    # osascript would try to resolve against the startup disk itself.
+    # Absolute POSIX path: an HFS string such as ".background:bg.tiff" is resolved against the
+    # startup disk by osascript, and Finder will not address the hidden folder by name.
+    BG_CLAUSE="set background picture of viewOptions to (POSIX file \"${MOUNT_DIR}/.background/${BG_FILE}\" as alias)"
+  fi
+  cat > "$WORK_DIR/layout.applescript" <<APPLESCRIPT
 tell application "Finder"
-  tell disk "$VOL_NAME"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    set bounds of container window to {180, 120, 840, 540}
-    set viewOptions to the icon view options of container window
-    set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to 92
-    set text size of viewOptions to 12
-    set background picture of viewOptions to file ".background:bg.png"
-    set position of item "RD Agent Hub.app" of container window to {175, 192}
-    set position of item "Applications" of container window to {485, 192}
-    set position of item "安装与首次放行说明.txt" of container window to {330, 344}
-    close
-    open
-    update without registering applications
-    delay 1
-    close
-  end tell
+  set theDisk to disk "$DISK_NAME"
+  open theDisk
+  set theWindow to container window of theDisk
+  set current view of theWindow to icon view
+  set toolbar visible of theWindow to false
+  set statusbar visible of theWindow to false
+  set sidebar width of theWindow to 0
+  set bounds of theWindow to {200, 120, 860, 562}
+  set viewOptions to the icon view options of theWindow
+  set arrangement of viewOptions to not arranged
+  set icon size of viewOptions to 96
+  set text size of viewOptions to 12
+  set shows item info of viewOptions to false
+  ${BG_CLAUSE}
+  set position of item "RD Agent Hub.app" of theDisk to {170, 200}
+  set position of item "Applications" of theDisk to {490, 200}
+  set position of item "${GUIDE_NAME}" of theDisk to {330, 336}
+  close theWindow
+  open theDisk
+  update theDisk without registering applications
+  delay 1
+  close container window of theDisk
 end tell
 APPLESCRIPT
+  osascript "$WORK_DIR/layout.applescript" >/dev/null 2>"$WORK_DIR/layout.err" &
+  OSA_PID=$!
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$OSA_PID" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  if kill -0 "$OSA_PID" 2>/dev/null; then
+    kill "$OSA_PID" 2>/dev/null || true
+    echo "    Finder layout timed out (no Automation access?): using Finder defaults"
+  elif wait "$OSA_PID"; then
+    LAYOUT_OK=1
+  else
+    echo "    Finder layout skipped: $(tr '\n' ' ' < "$WORK_DIR/layout.err" | cut -c1-600)"
+  fi
+fi
+if [[ "$LAYOUT_OK" == "1" ]]; then
+  echo "    Finder layout applied"
+  # Give Finder a moment to flush .DS_Store before the volume is detached.
+  for _ in $(seq 1 10); do
+    [[ -f "$MOUNT_DIR/.DS_Store" ]] && break
+    sleep 0.5
+  done
 fi
 
+# Volume icon (desktop / Finder sidebar while mounted). Added after the Finder layout because
+# Finder drops a .VolumeIcon.icns that exists while it rewrites the window settings.
+if [[ -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]]; then
+  cp "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$MOUNT_DIR/.VolumeIcon.icns" || true
+  if command -v SetFile >/dev/null 2>&1; then
+    SetFile -c icnC "$MOUNT_DIR/.VolumeIcon.icns" 2>/dev/null || true
+    SetFile -a C "$MOUNT_DIR" 2>/dev/null || true
+  fi
+fi
+
+rm -rf "$MOUNT_DIR/.fseventsd" "$MOUNT_DIR/.Trashes" 2>/dev/null || true
+chmod -Rf go-w "$MOUNT_DIR" 2>/dev/null || true
 sync
-if [[ -n "${DEVICE:-}" ]]; then
-  hdiutil detach "$DEVICE" -quiet || hdiutil detach "$DEVICE" -force -quiet || true
-fi
+hdiutil detach "$DEVICE" -quiet 2>/dev/null || hdiutil detach "$DEVICE" -force -quiet
+DEVICE=""
 
-echo "==> Step 4/4: Compressing final DMG..."
+echo "==> [4/5] Compressing the final image"
 rm -f "$FINAL_DMG"
 hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$FINAL_DMG" >/dev/null
 
-SHA256="$(shasum -a 256 "$FINAL_DMG" | awk '{print $1}')"
-echo "${SHA256}  $(basename "$FINAL_DMG")" > "$(dirname "$FINAL_DMG")/SHA256SUMS.txt"
+echo "==> [5/5] Writing SHA256SUMS"
+DMG_DIR="$(cd "$(dirname "$FINAL_DMG")" && pwd)"
+(cd "$DMG_DIR" && shasum -a 256 "$(basename "$FINAL_DMG")" > SHA256SUMS)
+hdiutil verify "$FINAL_DMG" >/dev/null
 
-echo "Packaged macOS DMG: $FINAL_DMG"
-echo "SHA-256: $SHA256"
+SIZE="$(du -h "$FINAL_DMG" | awk '{print $1}')"
+echo "Packaged: $FINAL_DMG ($SIZE)"
+cat "$DMG_DIR/SHA256SUMS"
