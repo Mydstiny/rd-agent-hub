@@ -103,6 +103,20 @@ fn linux_has_status_notifier_watcher() -> bool {
     false
 }
 
+/// True for a packaged app (a macOS `.app` bundle, or a Windows exe outside a cargo `target`
+/// directory), false for `cargo run` / `cargo tauri dev` binaries.
+fn is_installed_build() -> bool {
+    let Ok(exe) = env::current_exe() else {
+        return false;
+    };
+    let path = exe.to_string_lossy().replace('\\', "/");
+    if cfg!(target_os = "macos") {
+        path.contains(".app/Contents/MacOS/")
+    } else {
+        !path.contains("/target/debug/") && !path.contains("/target/release/")
+    }
+}
+
 fn resolve_hub_paths() -> HubPaths {
     if let Ok(dir) = env::var("RD_AGENT_HUB_DATA_DIR")
         && !dir.trim().is_empty()
@@ -379,29 +393,169 @@ fn attach_popover_handlers(win: &WebviewWindow, app: &AppHandle, life: &PopoverL
     });
 }
 
+/// Minimal CoreGraphics geometry with Objective-C encodings, so the glass installer can call
+/// `-[NSView bounds]` / `-[NSView initWithFrame:]` through plain `msg_send!`.
+#[cfg(target_os = "macos")]
+mod cg {
+    use objc2::encode::{Encode, Encoding};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CGPoint {
+        pub x: f64,
+        pub y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CGRect {
+        pub origin: CGPoint,
+        pub size: CGSize,
+    }
+
+    // SAFETY: the layouts above are `#[repr(C)]` and match CoreGraphics' 64-bit definitions.
+    unsafe impl Encode for CGPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    unsafe impl Encode for CGSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+    unsafe impl Encode for CGRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
+    }
+}
+
+/// Puts a native Liquid Glass `NSGlassEffectView` (macOS 26+) behind the transparent WKWebView.
+/// The class is looked up at runtime, so the same binary still runs on older macOS; returns false
+/// there (or on any failure) and the caller falls back to the HudWindow vibrancy material.
+/// Must run on the main thread.
+#[cfg(target_os = "macos")]
+fn install_liquid_glass(win: &WebviewWindow) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    if env::var("RD_AGENT_HUB_NO_GLASS").is_ok_and(|v| v == "1" || v == "true") {
+        return false;
+    }
+    let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView") else {
+        return false;
+    };
+    let Ok(ptr) = win.ns_window() else {
+        return false;
+    };
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ns_window` is the live NSWindow of this webview window and we are on the main
+    // thread. Every selector used here exists on NSView / NSGlassEffectView (checked with
+    // `respondsToSelector:` where it is newer than NSView). `alloc`+`initWithFrame:` returns a +1
+    // reference that the superview retains on `addSubview:`, so we balance it with `release`.
+    unsafe {
+        let ns_window = &*(ptr as *const AnyObject);
+        let content: *mut AnyObject = msg_send![ns_window, contentView];
+        let Some(content) = content.as_ref() else {
+            return false;
+        };
+
+        // Already installed (window effects re-applied after a recreate or a theme change).
+        let subviews: *mut AnyObject = msg_send![content, subviews];
+        if let Some(subviews) = subviews.as_ref() {
+            let count: usize = msg_send![subviews, count];
+            for i in 0..count {
+                let view: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                if let Some(view) = view.as_ref() {
+                    let is_glass: Bool = msg_send![view, isKindOfClass: glass_cls];
+                    if is_glass.as_bool() {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let bounds: cg::CGRect = msg_send![content, bounds];
+        let alloc: *mut AnyObject = msg_send![glass_cls, alloc];
+        let glass: *mut AnyObject = msg_send![alloc, initWithFrame: bounds];
+        let Some(glass) = glass.as_ref() else {
+            return false;
+        };
+        // NSViewWidthSizable (2) | NSViewHeightSizable (16): follow every popover resize.
+        let _: () = msg_send![glass, setAutoresizingMask: 18usize];
+        let can_round: Bool = msg_send![glass, respondsToSelector: objc2::sel!(setCornerRadius:)];
+        if can_round.as_bool() {
+            let _: () = msg_send![glass, setCornerRadius: POPOVER_CORNER_RADIUS];
+        }
+        // NSGlassEffectViewStyleRegular (0): the frosted variant meant for panels with text.
+        let can_style: Bool = msg_send![glass, respondsToSelector: objc2::sel!(setStyle:)];
+        if can_style.as_bool() {
+            let _: () = msg_send![glass, setStyle: 0isize];
+        }
+        // NSWindowBelow (-1) relative to nil: behind the WKWebView that wry already added.
+        let nil: *const AnyObject = std::ptr::null();
+        let _: () = msg_send![content, addSubview: glass, positioned: -1isize, relativeTo: nil];
+        let _: () = msg_send![glass, release];
+        // The shadow follows the glass shape only after the window recomputes it.
+        let _: () = msg_send![ns_window, invalidateShadow];
+    }
+    true
+}
+
+/// Native material behind the popover WebView: 0 none, 1 Liquid Glass, 2 vibrancy, 3 acrylic,
+/// 4 mica. Read by the UI through `popover_material` so CSS can pick matching translucent layers.
+static POPOVER_MATERIAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn announce_material(material: u8) {
+    POPOVER_MATERIAL.store(material, Ordering::SeqCst);
+}
+
+pub(crate) fn popover_material_name() -> &'static str {
+    match POPOVER_MATERIAL.load(Ordering::SeqCst) {
+        1 => "glass",
+        2 => "vibrancy",
+        3 => "acrylic",
+        4 => "mica",
+        _ => "none",
+    }
+}
+
 fn apply_popover_vibrancy(win: &WebviewWindow, window_fallback_mode: bool) {
     if window_fallback_mode {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        let effects = tauri::window::EffectsBuilder::new()
-            .effect(tauri::window::Effect::HudWindow)
-            .state(tauri::window::EffectState::Active)
-            .radius(POPOVER_CORNER_RADIUS)
-            .build();
-        let _ = win.set_effects(Some(effects));
+        if install_liquid_glass(win) {
+            let _ = win.set_effects(None);
+            announce_material(1);
+        } else {
+            let effects = tauri::window::EffectsBuilder::new()
+                .effect(tauri::window::Effect::HudWindow)
+                .state(tauri::window::EffectState::Active)
+                .radius(POPOVER_CORNER_RADIUS)
+                .build();
+            let _ = win.set_effects(Some(effects));
+            announce_material(2);
+        }
     }
     #[cfg(target_os = "windows")]
     {
         let acrylic = tauri::window::EffectsBuilder::new()
             .effect(tauri::window::Effect::Acrylic)
             .build();
-        if win.set_effects(Some(acrylic)).is_err() {
+        if win.set_effects(Some(acrylic)).is_ok() {
+            announce_material(3);
+        } else {
             let mica = tauri::window::EffectsBuilder::new()
                 .effect(tauri::window::Effect::Mica)
                 .build();
-            let _ = win.set_effects(Some(mica));
+            if win.set_effects(Some(mica)).is_ok() {
+                announce_material(4);
+            }
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -666,6 +820,7 @@ fn main() {
             commands::export_diagnostics,
             commands::hide_popover,
             commands::resize_popover,
+            commands::popover_material,
             commands::quit_app,
         ])
         .setup(move |app| {
@@ -676,6 +831,11 @@ fn main() {
 
             if let Ok(enabled) = app.autolaunch().is_enabled() {
                 autostart_for_setup.store(enabled, Ordering::Relaxed);
+                // An installed build re-registers itself so the login item follows the app when it
+                // was moved or replaced (it stores an absolute path); dev builds never touch it.
+                if enabled && is_installed_build() {
+                    let _ = app.autolaunch().enable();
+                }
             }
 
             let is_zh = detect_is_zh(&monitor_rt.get_config().language);
@@ -809,33 +969,27 @@ fn main() {
                     .unwrap_or(true);
             let has_server_err = !monitor_rt.server_status().0;
 
-            if let Some(win) = app.get_webview_window(POPOVER_LABEL) {
-                apply_popover_vibrancy(&win, final_life.window_fallback_mode);
-                attach_popover_handlers(&win, app.handle(), &final_life);
-
+            // The popover WebView is created lazily (tauri.conf.json declares no windows): a silent
+            // login launch, or a normal launch of an already configured Hub, starts with no WebView
+            // at all and lives only in the menu bar / tray until the icon is clicked.
+            let should_show = final_life.window_fallback_mode
+                || show_window_on_start
+                || (!launched_silently && (is_first_run || has_server_err));
+            if should_show && let Some(win) = ensure_popover_window(app.handle(), &final_life) {
                 if final_life.window_fallback_mode {
-                    let _ = win.set_decorations(true);
-                    let _ = win.set_skip_taskbar(false);
-                    let _ = win.set_always_on_top(false);
                     let _ = win.center();
                     let _ = win.show();
                     let _ = win.set_focus();
-                } else if show_window_on_start
-                    || (!launched_silently && (is_first_run || has_server_err))
-                {
+                } else {
                     let scale = win.scale_factor().unwrap_or(2.0);
                     let anchor = tray_opt
                         .as_ref()
                         .and_then(|t| t.rect().ok().flatten())
                         .and_then(|rect| tray_rect_to_physical_anchor(rect, scale));
                     position_and_show_popover(&win, anchor);
-                } else {
-                    // Launched silently at login or already configured: stay quietly in menu bar / tray.
-                    schedule_idle_destroy(app.handle(), &final_life);
                 }
 
-                if (final_life.window_fallback_mode || show_window_on_start || is_first_run)
-                    && let Ok(start_tab) = env::var("RD_AGENT_HUB_START_TAB")
+                if let Ok(start_tab) = env::var("RD_AGENT_HUB_START_TAB")
                     && !start_tab.trim().is_empty()
                 {
                     let handle_nav = app.handle().clone();
@@ -844,6 +998,10 @@ fn main() {
                         let _ = handle_nav.emit("hub-navigate-tab", start_tab.trim());
                     });
                 }
+            } else {
+                tracing::info!(
+                    "starting in the menu bar only (silent={launched_silently}, first_run={is_first_run})"
+                );
             }
 
             // Event-driven background monitor: zero 900ms polling! Driven by `HubRuntime::subscribe_ui_updates()`,

@@ -468,7 +468,15 @@ fn emit_state_changed(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub async fn hub_snapshot(state: State<'_, AppHubState>) -> Result<HubSnapshotDto, String> {
+pub async fn hub_snapshot(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+) -> Result<HubSnapshotDto, String> {
+    // Re-read the login item every time the panel asks: the user may have removed it in System
+    // Settings → General → Login Items (or Task Manager → Startup apps) behind our back.
+    if let Ok(enabled) = app.autolaunch().is_enabled() {
+        state.autostart_enabled.store(enabled, Ordering::Relaxed);
+    }
     build_snapshot(&state).await
 }
 
@@ -1042,8 +1050,18 @@ pub fn hide_popover(app: AppHandle) {
 pub fn resize_popover(app: AppHandle, height: f64) {
     if let Some(win) = app.get_webview_window("popover") {
         let clamped = height.clamp(380.0, 640.0);
-        let _ = win.set_size(Size::Logical(LogicalSize::new(372.0, clamped)));
+        let _ = win.set_size(Size::Logical(LogicalSize::new(
+            crate::POPOVER_WIDTH_LOGICAL,
+            clamped,
+        )));
     }
+}
+
+/// Native material drawn behind the popover WebView ("glass", "vibrancy", "acrylic", "mica" or
+/// "none"), so the UI can switch to translucent layers only when something real is behind them.
+#[tauri::command]
+pub fn popover_material() -> &'static str {
+    crate::popover_material_name()
 }
 
 #[tauri::command]
