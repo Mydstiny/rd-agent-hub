@@ -41,6 +41,9 @@
   /** Tab whose pane is rendered; lags `activeTab` by the old pane's 100ms fade-out. */
   let shownTab = $state<TabId>('overview');
   let paneLeaving = $state(false);
+  /** +1 when the newly selected tab is to the right of the shown one, -1 to the left. */
+  let paneDir = $state<1 | -1>(1);
+  const TAB_ORDER: TabId[] = ['overview', 'pair', 'devices', 'settings'];
 
   let snapshot = $state<HubSnapshotDto | null>(null);
   let loadError = $state<UiError | null>(null);
@@ -234,6 +237,7 @@
       paneLeaving = false;
       return;
     }
+    paneDir = TAB_ORDER.indexOf(next) >= TAB_ORDER.indexOf(shownTab) ? 1 : -1;
     // Old pane fades out (100ms), then the new one mounts at the top and rises.
     paneLeaving = true;
     paneTimer = setTimeout(() => {
@@ -319,7 +323,18 @@
     );
   }
 
+  /** Which native material sits behind the WebView decides how translucent the layers are. */
+  async function detectMaterial() {
+    if (!isTauriEnv()) return;
+    try {
+      document.documentElement.dataset.material = await ipc.popoverMaterial();
+    } catch {
+      document.documentElement.dataset.material = 'none';
+    }
+  }
+
   onMount(async () => {
+    void detectMaterial();
     playEnter();
     unlistenShown = await listenEvent('hub-popover-shown', () => playEnter());
     unlistenHiding = await listenEvent('hub-popover-hiding', () => playExit());
@@ -442,10 +457,18 @@
           })}
         onRefreshQr={() => void generateQr()}
         onCopyLink={() => void copyPairLink()}
+        {firewallStatus}
         onToggleAutostart={(enabled: boolean) =>
           runAction('autostart', async () => {
             await ipc.setAutostartEnabled(enabled);
           })}
+        onCheckFirewall={() =>
+          runAction('fw', async () => {
+            firewallStatus = await ipc.checkFirewallStatus();
+          })}
+        onToggleTextHelper={(enabled: boolean) =>
+          runAction('th', () => ipc.setTexthelperEnabled(enabled))}
+        onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
         onComplete={finishOnboarding}
       />
     {:else}
@@ -502,7 +525,7 @@
             })}
         />
 
-        <div class="pane-host" class:leaving={paneLeaving}>
+        <div class="pane-host" class:leaving={paneLeaving} style={`--pane-dir: ${paneDir}`}>
           {#if shownTab === 'overview'}
             <OverviewTab
               {dict}

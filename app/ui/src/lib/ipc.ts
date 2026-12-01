@@ -84,4 +84,5 @@ export const ipc = {
   hidePopover: () => call<void>('hide_popover'),
   resizePopover: (height: number) => call<void>('resize_popover', { height }),
   quitApp: () => call<void>('quit_app'),
+  popoverMaterial: () => call<string>('popover_material'),
 };

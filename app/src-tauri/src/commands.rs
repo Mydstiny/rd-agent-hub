@@ -807,7 +807,9 @@ fn probe_os_firewall(port: u16) -> (String, String) {
             .output();
         if let Ok(o) = out {
             let txt = String::from_utf8_lossy(&o.stdout);
-            if txt.to_ascii_uppercase().contains("ON") {
+            // `State  ON` per profile; compare whole tokens so words such as "CONFIGURATION" do
+            // not count. Localised Windows prints translated states and falls through to unknown.
+            if txt.split_whitespace().any(|w| w.eq_ignore_ascii_case("ON")) {
                 return (
                     "enabled".to_string(),
                     format!(

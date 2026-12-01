@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { pop } from '../lib/motion';
+  import AnimatedNumber from './AnimatedNumber.svelte';
   export interface SegOption {
     value: string;
     label: string;
@@ -28,6 +30,26 @@
     ),
   );
 
+  /**
+   * The thumb glides on a spring and briefly stretches along its travel (a Liquid Glass droplet
+   * feel). Restarted on every index change; skipped on first render and under reduced motion.
+   */
+  let moving = $state(false);
+  let prevIndex = -1;
+  let moveTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const idx = activeIndex;
+    if (prevIndex !== -1 && idx !== prevIndex) {
+      moving = false;
+      requestAnimationFrame(() => {
+        moving = true;
+        if (moveTimer) clearTimeout(moveTimer);
+        moveTimer = setTimeout(() => (moving = false), 340);
+      });
+    }
+    prevIndex = idx;
+  });
+
   /** Arrow keys / Home / End move the selection, roving focus with it (WAI-ARIA tabs). */
   function handleKeydown(e: KeyboardEvent) {
     let next = -1;
@@ -54,7 +76,7 @@
   onkeydown={handleKeydown}
   style={`--count: ${options.length}; --idx: ${activeIndex};`}
 >
-  <span class="seg-thumb" aria-hidden="true"></span>
+  <span class="seg-thumb" class:moving aria-hidden="true"></span>
   {#each options as opt, i (opt.value)}
     <button
       type="button"
@@ -67,7 +89,7 @@
     >
       <span class="seg-label">{opt.label}</span>
       {#if opt.badge && opt.badge > 0}
-        <span class="seg-badge tnum">{opt.badge}</span>
+        <span class="seg-badge tnum" transition:pop><AnimatedNumber value={opt.badge} /></span>
       {/if}
     </button>
   {/each}
@@ -105,9 +127,28 @@
     border-radius: var(--radius-full);
     background: var(--seg-thumb);
     box-shadow: var(--seg-shadow);
-    transform: translateX(calc(var(--idx) * 100%));
-    transition: transform 280ms var(--ease-spring);
+    translate: calc(var(--idx) * 100%) 0;
+    transition: translate 320ms var(--ease-spring);
     pointer-events: none;
+  }
+  .seg-thumb.moving {
+    animation: thumbStretch 320ms var(--ease-out);
+  }
+  @keyframes thumbStretch {
+    35% {
+      scale: 1.07 0.92;
+    }
+    to {
+      scale: 1 1;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .seg-thumb {
+      transition-duration: 120ms;
+    }
+    .seg-thumb.moving {
+      animation: none;
+    }
   }
 
   .seg.compact .seg-thumb {
@@ -148,9 +189,15 @@
     border-radius: 5.5px;
   }
 
+  .seg-btn {
+    transition: color var(--dur-quick) var(--ease-out);
+  }
   .seg-btn.active {
     color: var(--text-1);
     font-weight: 600;
+  }
+  .seg-btn:active:not(.active) .seg-label {
+    opacity: 0.7;
   }
 
   .seg-label {

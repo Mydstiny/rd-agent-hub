@@ -1,8 +1,8 @@
 <script lang="ts">
   import type { TransitionConfig } from 'svelte/transition';
   import { fmt, type Dict } from '../lib/i18n';
-  import { DUR, EASE, fadeQuick, reducedMotion, rise } from '../lib/motion';
-  import type { HubSnapshotDto, QrPairDto } from '../lib/types';
+  import { DUR, EASE, expand, fadeQuick, qrReveal, reducedMotion, rise } from '../lib/motion';
+  import type { FirewallStatusDto, HubSnapshotDto, QrPairDto } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
   import Toggle from './Toggle.svelte';
@@ -13,12 +13,16 @@
     qrPair = null,
     copiedLink,
     busyAction,
+    firewallStatus = null,
     onPickFolder,
     onAddRoot,
     onRemoveRoot,
     onRefreshQr,
     onCopyLink,
     onToggleAutostart,
+    onCheckFirewall,
+    onToggleTextHelper,
+    onOpenAxSettings,
     onComplete,
   }: {
     dict: Dict;
@@ -26,28 +30,48 @@
     qrPair?: QrPairDto | null;
     copiedLink: boolean;
     busyAction: string | null;
+    firewallStatus?: FirewallStatusDto | null;
     onPickFolder: () => void;
     onAddRoot: (path: string) => void;
     onRemoveRoot: (path: string) => void;
     onRefreshQr: () => void;
     onCopyLink: () => void;
     onToggleAutostart?: (enabled: boolean) => void;
+    onCheckFirewall?: () => void;
+    onToggleTextHelper?: (enabled: boolean) => void;
+    onOpenAxSettings?: () => void;
     onComplete: () => void;
   } = $props();
 
-  let step = $state<1 | 2 | 3 | 4>(1);
+  const STEPS = [1, 2, 3, 4, 5, 6] as const;
+  type Step = (typeof STEPS)[number];
+  const LAST: Step = 6;
+  const QUARANTINE_CMD = 'xattr -dr com.apple.quarantine "/Applications/RD Agent Hub.app"';
+
+  const platform =
+    typeof document !== 'undefined' ? (document.documentElement.dataset.platform ?? '') : '';
+  const isMac = platform === 'mac';
+  const isWindows = platform === 'windows';
+
+  let step = $state<Step>(1);
   /** 1 = forward, -1 = back; drives which side the step content enters from. */
   let stepDir = $state<1 | -1>(1);
+  let cmdCopied = $state(false);
+  let firewallAsked = false;
 
-  /** New step enters 24px from the direction of travel (250ms); old leaves 12px the other way. */
+  /** New step enters 28px from the direction of travel on a soft spring; old leaves 12px. */
   function stepIn(_node: Element): TransitionConfig {
     if (reducedMotion()) return { duration: DUR.reduced, css: (t) => `opacity: ${t}` };
-    const dx = 24 * stepDir;
+    const dx = 28 * stepDir;
     return {
-      duration: 250,
-      delay: 60,
-      easing: EASE.out,
-      css: (t, u) => `opacity: ${t}; transform: translateX(${u * dx}px)`,
+      duration: 420,
+      delay: 70,
+      easing: (t) => t,
+      css: (t) => {
+        const e = EASE.out(t);
+        const s = 1 - Math.exp(-8 * t) * Math.cos(7 * t);
+        return `opacity: ${Math.min(1, e * 1.6)}; transform: translateX(${(1 - s) * dx}px)`;
+      },
     };
   }
   function stepOut(_node: Element): TransitionConfig {
@@ -56,28 +80,42 @@
     return {
       duration: DUR.quick,
       easing: EASE.in,
-      css: (t, u) => `opacity: ${t}; transform: translateX(${u * dx}px)`,
+      css: (t, u) => `opacity: ${t}; transform: translateX(${u * dx}px) scale(${1 - u * 0.015})`,
     };
+  }
+
+  function enter(next: Step) {
+    step = next;
+    if (next === 4 && !firewallAsked && onCheckFirewall) {
+      firewallAsked = true;
+      onCheckFirewall();
+    }
+    if (next === LAST && !qrPair) onRefreshQr();
   }
 
   function goNext() {
     stepDir = 1;
-    if (step === 1) step = 2;
-    else if (step === 2) step = 3;
-    else if (step === 3) {
-      if (snapshot.roots.length === 0) return;
-      step = 4;
-      if (!qrPair) onRefreshQr();
-    } else {
+    if (step === 3 && snapshot.roots.length === 0) return;
+    if (step === LAST) {
       onComplete();
+      return;
     }
+    enter((step + 1) as Step);
   }
 
   function goBack() {
     stepDir = -1;
-    if (step === 2) step = 1;
-    else if (step === 3) step = 2;
-    else if (step === 4) step = 3;
+    if (step > 1) enter((step - 1) as Step);
+  }
+
+  async function copyCmd() {
+    try {
+      await navigator.clipboard.writeText(QUARANTINE_CMD);
+      cmdCopied = true;
+      setTimeout(() => (cmdCopied = false), 1600);
+    } catch {
+      /* clipboard unavailable: the command stays selectable */
+    }
   }
 
   function compactPath(p: string): string {
@@ -86,12 +124,23 @@
       .replace(/^\/home\/[^/]+/, '~')
       .replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~');
   }
+
+  let fwLabel = $derived(
+    !firewallStatus
+      ? null
+      : firewallStatus.firewallState === 'open'
+        ? dict.onbFwOpen
+        : firewallStatus.firewallState === 'enabled'
+          ? dict.onbFwEnabled
+          : dict.onbFwUnknown,
+  );
+  let axGranted = $derived(snapshot.texthelper.permission === 'granted');
 </script>
 
 <div class="onb-wrap">
   <div class="onb-head">
     <div class="step-dots" role="img" aria-label={fmt(dict.onbStep, { n: step })}>
-      {#each [1, 2, 3, 4] as s (s)}
+      {#each STEPS as s (s)}
         <span class="step-dot" class:active={s === step} class:done={s < step}></span>
       {/each}
     </div>
@@ -109,7 +158,33 @@
           </div>
           <h1 class="onb-title">{dict.onb1Title}</h1>
           <p class="onb-desc">{dict.onb1Body}</p>
-          <div class="trust-card">
+          <div class="info-card" in:rise|global={{ delay: 160 }}>
+            <div class="info-head">
+              <span class="info-icon ok"><Icon name="check" size={13} /></span>
+              <span class="info-title">{dict.onbGateTitle}</span>
+            </div>
+            <p class="info-desc">{isWindows ? dict.onbGateBodyWin : dict.onbGateBodyMac}</p>
+            {#if isMac}
+              <div class="cmd-label">{dict.onbGateCmd}</div>
+              <div class="cmd-row">
+                <code class="cmd mono">{QUARANTINE_CMD}</code>
+                <button
+                  type="button"
+                  class="icon-btn cmd-copy"
+                  title={dict.onbCopyCmd}
+                  aria-label={cmdCopied ? dict.onbCmdCopied : dict.onbCopyCmd}
+                  onclick={() => void copyCmd()}
+                >
+                  {#key cmdCopied}
+                    <span class="cmd-icon" in:fadeQuick={{ duration: 140 }}>
+                      <Icon name={cmdCopied ? 'check' : 'copy'} size={12} />
+                    </span>
+                  {/key}
+                </button>
+              </div>
+            {/if}
+          </div>
+          <div class="trust-card" in:rise|global={{ delay: 230 }}>
             <Icon name="shield" size={16} />
             <span>{dict.lanNote}</span>
           </div>
@@ -118,7 +193,7 @@
           <p class="onb-desc">{dict.onb2Body}</p>
           <div class="group-card onb-list">
             {#each snapshot.engines as eng, idx (eng.id)}
-              <div class="onb-row" class:divided={idx > 0} in:rise|global={{ delay: 120 + idx * 80 }}>
+              <div class="onb-row" class:divided={idx > 0} in:rise|global={{ delay: 120 + idx * 70 }}>
                 <EngineBadge engineId={eng.id} size={28} dimmed={!eng.installed} />
                 <div class="onb-row-text">
                   <div class="onb-row-name">{eng.displayName}</div>
@@ -137,10 +212,13 @@
           <p class="onb-desc">{dict.onb3Body}</p>
           <div class="group-card onb-list">
             {#if snapshot.roots.length === 0}
-              <div class="onb-empty">{dict.rootsEmpty}</div>
+              <div class="onb-empty" in:fadeQuick>
+                <Icon name="folder" size={18} />
+                <span>{dict.rootsEmpty}</span>
+              </div>
             {:else}
               {#each snapshot.roots as root, idx (root)}
-                <div class="onb-row" class:divided={idx > 0} in:fadeQuick>
+                <div class="onb-row" class:divided={idx > 0} transition:expand>
                   <Icon name="folder" size={15} />
                   <span class="mono truncate flex-1 root-path">{compactPath(root)}</span>
                   <button
@@ -165,11 +243,11 @@
             <span class="btn-label"><Icon name="plus" size={14} /> {dict.addFolder}</span>
             {#if busyAction === 'pick-folder'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
           </button>
-          {#if snapshot.suggestedRoots.length > 0}
+          {#if snapshot.suggestedRoots.filter((d) => !snapshot.roots.includes(d)).length > 0}
             <div class="suggested-wrap">
               <div class="suggested-label">{dict.onbSuggestedDirs}</div>
               <div class="suggested-chips">
-                {#each snapshot.suggestedRoots as dir (dir)}
+                {#each snapshot.suggestedRoots.filter((d) => !snapshot.roots.includes(d)) as dir (dir)}
                   <button
                     type="button"
                     class="suggested-chip mono press-sm"
@@ -185,13 +263,112 @@
           {#if snapshot.roots.length === 0}
             <div class="need-root-hint">{dict.onbNeedRoot}</div>
           {/if}
+        {:else if step === 4}
+          <h2 class="onb-title">{dict.onbPermTitle}</h2>
+          <p class="onb-desc">{fmt(dict.onbPermBody, { port: snapshot.port })}</p>
+
+          <div class="perm-card" in:rise|global={{ delay: 120 }}>
+            <div class="perm-head">
+              <span class="perm-icon"><Icon name="wifi" size={14} /></span>
+              <div class="perm-text">
+                <div class="perm-title">{dict.onbNetTitle}</div>
+                <div class="perm-desc">{isWindows ? dict.onbNetDescWin : dict.onbNetDescMac}</div>
+              </div>
+            </div>
+            <div class="perm-status-row">
+              <span class="status-dot" class:ok={snapshot.listening} class:err={!snapshot.listening}></span>
+              <span class="perm-status mono">
+                {fmt(snapshot.listening ? dict.onbNetListening : dict.onbNetNotListening, {
+                  port: snapshot.port,
+                })}
+              </span>
+              {#if onCheckFirewall}
+                <button
+                  type="button"
+                  class="link-action"
+                  disabled={busyAction === 'fw'}
+                  onclick={onCheckFirewall}
+                >
+                  <Icon name="refresh" size={11} className={busyAction === 'fw' ? 'spin' : ''} />
+                  {dict.firewallCheck}
+                </button>
+              {/if}
+            </div>
+            {#if fwLabel}
+              <div
+                class="fw-line"
+                class:warn={firewallStatus?.firewallState === 'enabled'}
+                transition:expand
+              >
+                {fwLabel}
+              </div>
+            {/if}
+          </div>
+
+          {#if isMac && onToggleTextHelper}
+            <div class="perm-card" in:rise|global={{ delay: 190 }}>
+              <div class="perm-head">
+                <span class="perm-icon"><Icon name="accessibility" size={14} /></span>
+                <div class="perm-text">
+                  <div class="perm-title">{dict.onbAxTitle}</div>
+                  <div class="perm-desc">{dict.onbAxDesc}</div>
+                </div>
+                <Toggle
+                  checked={snapshot.texthelper.enabled}
+                  ariaLabel={dict.onbAxTitle}
+                  onchange={(next) => onToggleTextHelper(next)}
+                />
+              </div>
+              {#if snapshot.texthelper.enabled}
+                <div class="perm-status-row" transition:expand>
+                  <span class="status-dot" class:ok={axGranted} class:warn={!axGranted}></span>
+                  <span class="perm-status">{axGranted ? dict.permGranted : dict.permDenied}</span>
+                  {#if !axGranted && onOpenAxSettings}
+                    <button type="button" class="link-action" onclick={onOpenAxSettings}>
+                      <Icon name="external" size={11} />
+                      {dict.openAxSettings}
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        {:else if step === 5}
+          <div class="login-emblem" class:on={snapshot.autostartEnabled} aria-hidden="true">
+            <Icon name="power" size={26} />
+          </div>
+          <h2 class="onb-title">{dict.onbLoginTitle}</h2>
+          <p class="onb-desc">{dict.onbLoginBody}</p>
+          {#if onToggleAutostart}
+            <div class="onb-autostart-card" in:rise|global={{ delay: 140 }}>
+              <div class="onb-autostart-text">
+                <div class="onb-autostart-title">{dict.onbAutostartTitle}</div>
+                {#key snapshot.autostartEnabled}
+                  <div class="onb-autostart-desc" in:fadeQuick>
+                    {snapshot.autostartEnabled ? dict.onbLoginOn : dict.onbLoginOff}
+                  </div>
+                {/key}
+              </div>
+              <Toggle
+                checked={snapshot.autostartEnabled}
+                disabled={busyAction === 'autostart'}
+                ariaLabel={dict.onbAutostartTitle}
+                onchange={(next) => onToggleAutostart(next)}
+              />
+            </div>
+            <div class="login-where">{isWindows ? dict.onbLoginWhereWin : dict.onbLoginWhere}</div>
+          {/if}
         {:else}
           <h2 class="onb-title">{dict.onb4Title}</h2>
           <p class="onb-desc">{dict.onb4Body}</p>
           <div class="onb-qr-wrap">
             {#if qrPair}
               <div class="onb-qr-frame" in:fadeQuick={{ duration: DUR.std }}>
-                {@html qrPair.svgQr}
+                {#key qrPair.pairLink}
+                  <div class="onb-qr-svg" in:qrReveal={{ delay: 60 }}>
+                    {@html qrPair.svgQr}
+                  </div>
+                {/key}
               </div>
             {:else}
               <div class="onb-qr-placeholder" role="status" aria-busy="true">
@@ -208,19 +385,6 @@
               </span>
             {/key}
           </button>
-          {#if onToggleAutostart}
-            <div class="onb-autostart-card">
-              <div class="onb-autostart-text">
-                <div class="onb-autostart-title">{dict.onbAutostartTitle}</div>
-                <div class="onb-autostart-desc">{dict.onbAutostartDesc}</div>
-              </div>
-              <Toggle
-                checked={snapshot.autostartEnabled}
-                ariaLabel={dict.onbAutostartTitle}
-                onchange={(next) => onToggleAutostart(next)}
-              />
-            </div>
-          {/if}
         {/if}
       </div>
     {/key}
@@ -228,7 +392,7 @@
 
   <div class="onb-foot">
     {#if step > 1}
-      <button type="button" class="btn ghost lg" onclick={goBack}>
+      <button type="button" class="btn ghost lg" onclick={goBack} transition:fadeQuick>
         {dict.onbBack}
       </button>
     {/if}
@@ -238,7 +402,7 @@
       disabled={step === 3 && snapshot.roots.length === 0}
       onclick={goNext}
     >
-      {step === 4 ? dict.onbDone : dict.onbNext}
+      {step === LAST ? dict.onbDone : dict.onbNext}
     </button>
   </div>
 </div>
@@ -423,7 +587,11 @@
   }
 
   .onb-empty {
-    padding: 16px;
+    padding: 18px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
     text-align: center;
     font-size: var(--fs-body);
     color: var(--text-3);
@@ -456,10 +624,8 @@
     background: #ffffff;
     box-shadow: var(--shadow-qr);
   }
-  .onb-qr-frame :global(svg) {
-    width: 100%;
-    height: 100%;
-    display: block;
+  .onb-qr-frame {
+    overflow: hidden;
   }
 
   .onb-qr-placeholder {
@@ -560,6 +726,177 @@
     color: var(--text-3);
     margin-top: 1px;
     line-height: 1.35;
+  }
+
+
+  .info-card,
+  .perm-card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 11px 12px;
+    border-radius: var(--radius-card);
+    background: var(--card);
+    border: 0.5px solid var(--border);
+    box-shadow: var(--card-shadow);
+    text-align: left;
+  }
+  .info-head,
+  .perm-head {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .info-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-full);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--surface);
+    color: var(--text-2);
+    flex-shrink: 0;
+  }
+  .info-icon.ok {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .info-title,
+  .perm-title {
+    font-size: var(--fs-body);
+    font-weight: 600;
+    color: var(--text-1);
+  }
+  .info-desc,
+  .perm-desc {
+    font-size: var(--fs-caption);
+    color: var(--text-2);
+    line-height: 1.45;
+  }
+  .cmd-label {
+    font-size: var(--fs-micro);
+    color: var(--text-3);
+  }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .cmd {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    font-size: 10.5px;
+    color: var(--text-1);
+    white-space: nowrap;
+    overflow-x: auto;
+    user-select: text;
+    -webkit-user-select: text;
+    scrollbar-width: none;
+  }
+  .cmd::-webkit-scrollbar {
+    display: none;
+  }
+  .cmd-copy {
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+  }
+  .cmd-icon {
+    display: inline-flex;
+  }
+
+  .perm-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--surface);
+    color: var(--text-1);
+    flex-shrink: 0;
+  }
+  .perm-text {
+    flex: 1;
+    min-width: 0;
+  }
+  .perm-status-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding-left: 37px;
+  }
+  .perm-status {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-caption);
+    color: var(--text-2);
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-3);
+    flex-shrink: 0;
+    transition: background-color var(--dur-std) var(--ease-std);
+  }
+  .status-dot.ok {
+    background: var(--ok);
+  }
+  .status-dot.warn {
+    background: var(--warn);
+  }
+  .status-dot.err {
+    background: var(--err);
+  }
+  .fw-line {
+    padding-left: 37px;
+    font-size: var(--fs-caption);
+    color: var(--text-3);
+    line-height: 1.4;
+  }
+  .fw-line.warn {
+    color: var(--warn);
+  }
+
+  .login-emblem {
+    width: 60px;
+    height: 60px;
+    border-radius: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--card);
+    border: 0.5px solid var(--border);
+    box-shadow: var(--card-shadow);
+    color: var(--text-3);
+    transition:
+      color var(--dur-slow) var(--ease-std),
+      transform var(--dur-slow) var(--ease-spring);
+  }
+  .login-emblem.on {
+    color: var(--ok);
+    transform: scale(1.04);
+  }
+  .login-where {
+    font-size: var(--fs-micro);
+    color: var(--text-3);
+    text-align: center;
+  }
+
+  .onb-qr-svg {
+    width: 100%;
+    height: 100%;
+  }
+  .onb-qr-svg :global(svg) {
+    width: 100%;
+    height: 100%;
+    display: block;
   }
 
   .flex-1 {

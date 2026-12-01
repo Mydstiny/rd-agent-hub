@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fmt, type Dict } from '../lib/i18n';
-  import { DUR, fadeQuick } from '../lib/motion';
+  import { DUR, fadeQuick, qrReveal } from '../lib/motion';
   import type { HubSnapshotDto, PairAddress, QrPairDto } from '../lib/types';
   import Icon from './Icons.svelte';
 
@@ -73,9 +73,12 @@
     <div class="qr-stage">
       {#if qrPair}
         <div class="qr-frame" class:expired in:fadeQuick={{ duration: DUR.std }}>
-          <div class="qr-svg">
-            {@html qrPair.svgQr}
-          </div>
+          {#key qrPair.pairLink}
+            <div class="qr-svg" in:qrReveal={{ delay: 60 }}>
+              {@html qrPair.svgQr}
+            </div>
+            <span class="qr-sheen" aria-hidden="true"></span>
+          {/key}
           {#if expired}
             <div class="expired-scrim" in:fadeQuick>
               <span>{dict.qrExpired}</span>
@@ -222,6 +225,32 @@
     background: #ffffff;
     box-shadow: var(--shadow-qr);
     overflow: hidden;
+  }
+
+  /* One diagonal glint across the fresh code once it has resolved (decorative, non-repeating). */
+  .qr-sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      115deg,
+      transparent 30%,
+      rgba(255, 255, 255, 0.6) 48%,
+      transparent 66%
+    );
+    mix-blend-mode: screen;
+    transform: translateX(-120%);
+    animation: qrSheen 900ms var(--ease-out) 520ms both;
+  }
+  @keyframes qrSheen {
+    to {
+      transform: translateX(120%);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .qr-sheen {
+      display: none;
+    }
   }
 
   .qr-svg {

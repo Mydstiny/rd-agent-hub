@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AnimatedNumber from './AnimatedNumber.svelte';
   import { fmt, type Dict } from '../lib/i18n';
   import { engineAccent } from '../lib/engineGlyphs';
   import type { EngineRowDto, QuotaModelUsage, QuotaWindow } from '../lib/types';
@@ -257,7 +258,7 @@
                     <span class="win-label truncate">
                       {#if scope === 'all'}{item.engineName} · {/if}{windowLabel(item.w)}
                     </span>
-                    <span class="win-pct mono">{Math.round(item.w.usedPercent)}%</span>
+                    <span class="win-pct mono"><AnimatedNumber value={item.w.usedPercent} format={(n) => `${Math.round(n)}%`} /></span>
                   </div>
                   <div class="win-track">
                     <div
@@ -273,14 +274,14 @@
           <div class="kpi-pair">
             <div class="kpi-box" title={dict.usageApiCostHint}>
               <span class="kpi-label">{dict.tokensToday}</span>
-              <span class="kpi-val mono">{formatTokens(summary.tokensToday)}</span>
+              <span class="kpi-val mono"><AnimatedNumber value={summary.tokensToday} format={formatTokens} /></span>
               {#if summary.hasCost && summary.costToday > 0}
                 <span class="kpi-cost mono">≈{formatUsd(summary.costToday)}</span>
               {/if}
             </div>
             <div class="kpi-box" title={dict.usageApiCostHint}>
               <span class="kpi-label">{dict.usage7d}</span>
-              <span class="kpi-val mono">{formatTokens(summary.tokens7d)}</span>
+              <span class="kpi-val mono"><AnimatedNumber value={summary.tokens7d} format={formatTokens} /></span>
               {#if summary.hasCost && summary.cost7d > 0}
                 <span class="kpi-cost mono">≈{formatUsd(summary.cost7d)}</span>
               {/if}
@@ -300,7 +301,7 @@
           {#if summary.cacheHit !== null}
             <div class="cache-badge mono">
               <span>{dict.usageCacheHit}</span>
-              <strong>{summary.cacheHit}%</strong>
+              <strong><AnimatedNumber value={summary.cacheHit} format={(n) => `${Math.round(n)}%`} /></strong>
             </div>
           {/if}
         </div>
@@ -338,7 +339,7 @@
                   {#if m.costUsd > 0}
                     <span class="model-cost mono" title={dict.usageApiCostHint}>{formatUsd(m.costUsd)}</span>
                   {/if}
-                  <span class="model-share mono">{Math.round(m.share)}%</span>
+                  <span class="model-share mono"><AnimatedNumber value={m.share} format={(n) => `${Math.round(n)}%`} /></span>
                 </div>
               {/each}
             </div>
