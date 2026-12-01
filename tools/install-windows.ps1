@@ -42,7 +42,7 @@ if ($Uninstall) {
     Remove-ItemProperty -Path $RunKeyPath -Name $RunValueName -ErrorAction SilentlyContinue
     if (Test-Path $ShortcutPath) { Remove-Item -Force $ShortcutPath }
     if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
-    Write-Host "RD Agent Hub uninstalled (user data in %APPDATA%\rd-agent-hub preserved)." -ForegroundColor Green
+    Write-Host "RD Agent Hub uninstalled (user data in %APPDATA%\RD Agent Hub preserved)." -ForegroundColor Green
     exit 0
 }
 

@@ -833,8 +833,8 @@ fn main() {
                 autostart_for_setup.store(enabled, Ordering::Relaxed);
                 // An installed build re-registers itself so the login item follows the app when it
                 // was moved or replaced (it stores an absolute path); dev builds never touch it.
-                if enabled && is_installed_build() {
-                    let _ = app.autolaunch().enable();
+                if enabled && is_installed_build() && app.autolaunch().enable().is_ok() {
+                    commands::quote_windows_run_entry(app.handle());
                 }
             }
 

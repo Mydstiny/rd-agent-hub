@@ -714,6 +714,7 @@ pub fn set_autostart_enabled(
     let mgr = app.autolaunch();
     if enabled {
         mgr.enable().map_err(|e| e.to_string())?;
+        quote_windows_run_entry(&app);
     } else {
         mgr.disable().map_err(|e| e.to_string())?;
     }
@@ -721,6 +722,44 @@ pub fn set_autostart_enabled(
     state.autostart_enabled.store(actual, Ordering::Relaxed);
     emit_state_changed(&app);
     Ok(actual)
+}
+
+/// `auto-launch` writes the Windows Run value as `C:\path with spaces\app.exe --silent` with no
+/// quotes, and the default install folder (`%LOCALAPPDATA%\RD Agent Hub`) has spaces. Rewrite the
+/// current-user value with a quoted path so the shell never has to guess where the exe ends.
+/// No-op on other platforms.
+pub(crate) fn quote_windows_run_entry(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let name = app.package_info().name.clone();
+        let value = format!("\"{}\" --silent", exe.display());
+        let status = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                &name,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if let Err(e) = status {
+            tracing::warn!("could not quote the login Run entry: {e}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
 }
 
 #[tauri::command]
