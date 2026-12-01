@@ -278,7 +278,7 @@
     }
   }
 
-  /** Popover open: 6px from the tray side + opacity, 160ms ease-out (spec 03-hub §16.2). */
+  /** Liquid Glass popover open: spring-lift 8px + subtle 0.978 -> 1 scale (230ms). */
   function playEnter() {
     const el = stageEl;
     if (!el || typeof el.animate !== 'function') return;
@@ -289,15 +289,18 @@
       [
         {
           opacity: cssFades ? 0 : 1,
-          transform: reduced ? 'none' : `translateY(${slideDir * 6}px)`,
+          transform: reduced ? 'none' : `translateY(${slideDir * 8}px) scale(0.978)`,
         },
         { opacity: 1, transform: 'none' },
       ],
-      { duration: reduced ? DUR.reduced : DUR.quick, easing: EASE_CSS.out },
+      {
+        duration: reduced ? DUR.reduced : 230,
+        easing: reduced ? EASE_CSS.out : 'cubic-bezier(0.22, 1.12, 0.36, 1)',
+      },
     );
   }
 
-  /** Popover close: back toward the tray, 120ms ease-in, while Rust fades the window. */
+  /** Liquid Glass popover close: back toward the tray, 130ms ease-in, while Rust fades the window. */
   function playExit() {
     const el = stageEl;
     if (!el || typeof el.animate !== 'function') return;
@@ -309,10 +312,10 @@
         { opacity: 1, transform: 'none' },
         {
           opacity: cssFades ? 0 : 1,
-          transform: reduced ? 'none' : `translateY(${slideDir * 6}px)`,
+          transform: reduced ? 'none' : `translateY(${slideDir * 6}px) scale(0.985)`,
         },
       ],
-      { duration: 120, easing: EASE_CSS.in, fill: 'forwards' },
+      { duration: 130, easing: EASE_CSS.in, fill: 'forwards' },
     );
   }
 
@@ -439,6 +442,10 @@
           })}
         onRefreshQr={() => void generateQr()}
         onCopyLink={() => void copyPairLink()}
+        onToggleAutostart={(enabled: boolean) =>
+          runAction('autostart', async () => {
+            await ipc.setAutostartEnabled(enabled);
+          })}
         onComplete={finishOnboarding}
       />
     {:else}
@@ -503,6 +510,7 @@
               {snapshot}
               {busyAction}
               onRescanEngines={() => runAction('rescan', () => ipc.refreshEngines())}
+              onRefreshUsage={() => runAction('usage', () => ipc.refreshUsageStats())}
               onToggleEngine={(eng: EngineRowDto, enabled: boolean) =>
                 runAction(`eng-${eng.id}`, () => ipc.setEngineEnabled(eng.id, enabled))}
               onSaveEnginePath={(id: string, path: string) =>

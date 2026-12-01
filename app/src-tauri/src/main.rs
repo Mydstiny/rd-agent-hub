@@ -26,8 +26,9 @@ use tray_icon::{TrayVisualState, build_tray_image_ex};
 
 const TRAY_ID: &str = "rd-agent-hub-tray";
 const POPOVER_LABEL: &str = "popover";
-const POPOVER_WIDTH_LOGICAL: f64 = 372.0;
-const POPOVER_HEIGHT_LOGICAL: f64 = 560.0;
+const POPOVER_WIDTH_LOGICAL: f64 = 388.0;
+const POPOVER_HEIGHT_LOGICAL: f64 = 600.0;
+const POPOVER_CORNER_RADIUS: f64 = 18.0;
 const IDLE_WEBVIEW_DESTROY_SECS: u64 = 60;
 /// Popover open fade (spec 03-hub §16.2: 160 ms ease-out in, 120 ms ease-in out).
 const POPOVER_FADE_IN_MS: u64 = 160;
@@ -385,13 +386,25 @@ fn apply_popover_vibrancy(win: &WebviewWindow, window_fallback_mode: bool) {
     #[cfg(target_os = "macos")]
     {
         let effects = tauri::window::EffectsBuilder::new()
-            .effect(tauri::window::Effect::Popover)
+            .effect(tauri::window::Effect::HudWindow)
             .state(tauri::window::EffectState::Active)
-            .radius(14.0)
+            .radius(POPOVER_CORNER_RADIUS)
             .build();
         let _ = win.set_effects(Some(effects));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let acrylic = tauri::window::EffectsBuilder::new()
+            .effect(tauri::window::Effect::Acrylic)
+            .build();
+        if win.set_effects(Some(acrylic)).is_err() {
+            let mica = tauri::window::EffectsBuilder::new()
+                .effect(tauri::window::Effect::Mica)
+                .build();
+            let _ = win.set_effects(Some(mica));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = win;
     }
@@ -476,6 +489,7 @@ fn main() {
 
     let show_window_on_start =
         env::var("RD_AGENT_HUB_SHOW_WINDOW").is_ok_and(|v| v == "1" || v == "true");
+    let launched_silently = env::args().any(|a| a == "--silent" || a == "--background");
     let disable_mdns = env::var("RD_AGENT_HUB_NO_MDNS").is_ok_and(|v| v == "1" || v == "true");
     let port_override = env::var("RD_AGENT_HUB_PORT")
         .ok()
@@ -596,9 +610,14 @@ fn main() {
 
     let single_instance_life = Arc::new(Mutex::new(None::<PopoverLifecycle>));
     let single_instance_life_cb = Arc::clone(&single_instance_life);
+    let reopen_life_cb = Arc::clone(&single_instance_life);
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(move |app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+            let silent = args.iter().any(|a| a == "--silent" || a == "--background");
+            if silent {
+                return;
+            }
             if let Ok(guard) = single_instance_life_cb.lock()
                 && let Some(ref life) = *guard
             {
@@ -609,7 +628,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--silent"]),
         ))
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -635,6 +654,7 @@ fn main() {
             commands::set_harness_enabled,
             commands::set_harness_path,
             commands::refresh_engines,
+            commands::refresh_usage_stats,
             commands::add_project_root,
             commands::remove_project_root,
             commands::pick_folder_dialog,
@@ -800,7 +820,9 @@ fn main() {
                     let _ = win.center();
                     let _ = win.show();
                     let _ = win.set_focus();
-                } else if show_window_on_start || is_first_run || has_server_err {
+                } else if show_window_on_start
+                    || (!launched_silently && (is_first_run || has_server_err))
+                {
                     let scale = win.scale_factor().unwrap_or(2.0);
                     let anchor = tray_opt
                         .as_ref()
@@ -808,7 +830,7 @@ fn main() {
                         .and_then(|rect| tray_rect_to_physical_anchor(rect, scale));
                     position_and_show_popover(&win, anchor);
                 } else {
-                    // Not shown at launch: schedule idle WebView teardown so idle RAM stays minimal (P1-21).
+                    // Launched silently at login or already configured: stay quietly in menu bar / tray.
                     schedule_idle_destroy(app.handle(), &final_life);
                 }
 
@@ -945,7 +967,22 @@ fn main() {
         .expect("error building RD Agent Hub app");
 
     let mut log_guard_for_exit = _log_guard;
-    app.run(move |_handle, event| match event {
+    app.run(move |handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                if let Ok(guard) = reopen_life_cb.lock()
+                    && let Some(ref life) = *guard
+                {
+                    show_popover(handle, life, None);
+                } else if let Some(win) = handle.get_webview_window(POPOVER_LABEL) {
+                    reveal_popover(&win);
+                }
+            }
+        }
         tauri::RunEvent::ExitRequested { api, code, .. } => {
             // Keep the menu-bar tray daemon alive when idle WebView teardown destroys the
             // popover window (`code == None`). Allow exit on explicit `app.exit(...)` (tray Quit)

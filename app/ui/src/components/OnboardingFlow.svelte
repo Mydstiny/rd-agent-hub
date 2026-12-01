@@ -5,6 +5,7 @@
   import type { HubSnapshotDto, QrPairDto } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
+  import Toggle from './Toggle.svelte';
 
   let {
     dict,
@@ -17,6 +18,7 @@
     onRemoveRoot,
     onRefreshQr,
     onCopyLink,
+    onToggleAutostart,
     onComplete,
   }: {
     dict: Dict;
@@ -29,6 +31,7 @@
     onRemoveRoot: (path: string) => void;
     onRefreshQr: () => void;
     onCopyLink: () => void;
+    onToggleAutostart?: (enabled: boolean) => void;
     onComplete: () => void;
   } = $props();
 
@@ -205,6 +208,19 @@
               </span>
             {/key}
           </button>
+          {#if onToggleAutostart}
+            <div class="onb-autostart-card">
+              <div class="onb-autostart-text">
+                <div class="onb-autostart-title">{dict.onbAutostartTitle}</div>
+                <div class="onb-autostart-desc">{dict.onbAutostartDesc}</div>
+              </div>
+              <Toggle
+                checked={snapshot.autostartEnabled}
+                ariaLabel={dict.onbAutostartTitle}
+                onchange={(next) => onToggleAutostart(next)}
+              />
+            </div>
+          {/if}
         {/if}
       </div>
     {/key}
@@ -515,6 +531,35 @@
     font-size: var(--fs-caption);
     color: var(--warn);
     text-align: center;
+  }
+
+  .onb-autostart-card {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    background: var(--card);
+    border: 0.5px solid var(--border);
+    box-shadow: var(--card-shadow);
+  }
+  .onb-autostart-text {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+  }
+  .onb-autostart-title {
+    font-size: var(--fs-body);
+    font-weight: 600;
+    color: var(--text-1);
+  }
+  .onb-autostart-desc {
+    font-size: var(--fs-micro);
+    color: var(--text-3);
+    margin-top: 1px;
+    line-height: 1.35;
   }
 
   .flex-1 {

@@ -20,6 +20,7 @@ pub mod server;
 pub mod sessions;
 pub mod spectate;
 pub mod storage;
+pub mod usage_scanner;
 pub mod worktree;
 pub mod ws_session;
 

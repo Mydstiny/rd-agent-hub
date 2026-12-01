@@ -13,6 +13,7 @@
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
   import Toggle from './Toggle.svelte';
+  import UsageAnalyticsCard from './UsageAnalyticsCard.svelte';
 
   let {
     dict,
@@ -20,6 +21,7 @@
     snapshot,
     busyAction,
     onRescanEngines,
+    onRefreshUsage,
     onToggleEngine,
     onSaveEnginePath,
     onGoPair,
@@ -31,6 +33,7 @@
     snapshot: HubSnapshotDto;
     busyAction: string | null;
     onRescanEngines: () => void;
+    onRefreshUsage?: () => void;
     onToggleEngine: (engine: EngineRowDto, enabled: boolean) => void;
     onSaveEnginePath: (engineId: string, path: string) => void;
     onGoPair: () => void;
@@ -265,6 +268,14 @@
     </div>
   </section>
 
+  <!-- CCS-style quota & model distribution analytics -->
+  <UsageAnalyticsCard
+    {dict}
+    engines={snapshot.engines}
+    busyRefresh={busyAction === 'usage'}
+    onRefresh={onRefreshUsage}
+  />
+
   <!-- Local coding AIs -->
   <section class="section">
     <div class="section-head">
@@ -473,6 +484,9 @@
     background: var(--card);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
+    box-shadow: var(--card-shadow);
+    backdrop-filter: blur(22px) saturate(185%);
+    -webkit-backdrop-filter: blur(22px) saturate(185%);
     padding: 12px;
     display: flex;
     flex-direction: column;

@@ -400,6 +400,12 @@ pub trait HarnessAdapter: Send + Sync + 'static {
         None
     }
 
+    /// Latest model / reasoning effort / permission mode recorded in a session's own history
+    /// (for sessions started or modified outside the Hub).
+    async fn read_config(&self, _native_id: &str) -> Option<hub_proto::SessionConfig> {
+        None
+    }
+
     /// Create or resume a managed session.
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>>;
 

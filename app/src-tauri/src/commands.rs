@@ -6,7 +6,7 @@ use hub_core::{
 };
 use hub_proto::{
     DeviceKind, DeviceRole, HarnessId, HarnessState, NormMode, PairAddress, QueueMode, Quota,
-    QuotaState, SessionStatus,
+    SessionStatus,
 };
 use qrcode::{Color, QrCode};
 use serde::Serialize;
@@ -349,10 +349,7 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
                 .iter()
                 .filter(|s| s.harness == rep.id && s.status == SessionStatus::Running)
                 .count();
-            let quota = quotas
-                .iter()
-                .find(|q| q.harness == rep.id && q.state == QuotaState::Ok)
-                .cloned();
+            let quota = quotas.iter().find(|q| q.harness == rep.id).cloned();
             let manual_path = cfg.manual_harness_path(rep.id).unwrap_or("").to_string();
             EngineRowDto {
                 id: engine_id_str(rep.id).to_string(),
@@ -794,8 +791,11 @@ fn probe_os_firewall(port: u16) -> (String, String) {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("netsh")
             .args(["advfirewall", "show", "allprofiles", "state"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         if let Ok(o) = out {
             let txt = String::from_utf8_lossy(&o.stdout);
@@ -868,6 +868,16 @@ pub async fn set_harness_path(
 #[tauri::command]
 pub async fn refresh_engines(app: AppHandle, state: State<'_, AppHubState>) -> Result<(), String> {
     state.runtime.refresh_probes().await;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn refresh_usage_stats(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+) -> Result<(), String> {
+    state.runtime.refresh_local_usage_stats(true).await;
     emit_state_changed(&app);
     Ok(())
 }

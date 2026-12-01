@@ -70,3 +70,8 @@ export function visualFor(id: string): EngineVisual {
     }
   );
 }
+
+export function engineAccent(id: string, dark: boolean): string {
+  const v = visualFor(id);
+  return dark ? v.dark : v.light;
+}

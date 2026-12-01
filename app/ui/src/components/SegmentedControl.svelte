@@ -78,9 +78,13 @@
     position: relative;
     display: grid;
     grid-template-columns: repeat(var(--count), minmax(0, 1fr));
-    padding: 2.5px;
-    border-radius: var(--radius-md);
+    padding: 3px;
+    border-radius: var(--radius-full);
     background: var(--seg-track);
+    border: 0.5px solid var(--border);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
+    backdrop-filter: blur(14px) saturate(160%);
+    -webkit-backdrop-filter: blur(14px) saturate(160%);
     width: 100%;
   }
   .seg:focus {
@@ -88,30 +92,30 @@
   }
 
   .seg.compact {
-    padding: 2px;
-    border-radius: var(--radius-sm);
+    padding: 2.5px;
+    border-radius: var(--radius-md);
   }
 
   .seg-thumb {
     position: absolute;
-    top: 2.5px;
-    bottom: 2.5px;
-    left: 2.5px;
-    width: calc((100% - 5px) / var(--count));
-    border-radius: var(--radius-sm);
+    top: 3px;
+    bottom: 3px;
+    left: 3px;
+    width: calc((100% - 6px) / var(--count));
+    border-radius: var(--radius-full);
     background: var(--seg-thumb);
     box-shadow: var(--seg-shadow);
     transform: translateX(calc(var(--idx) * 100%));
-    transition: transform 200ms var(--ease-out);
+    transition: transform 280ms var(--ease-spring);
     pointer-events: none;
   }
 
   .seg.compact .seg-thumb {
-    top: 2px;
-    bottom: 2px;
-    left: 2px;
-    width: calc((100% - 4px) / var(--count));
-    border-radius: 5.5px;
+    top: 2.5px;
+    bottom: 2.5px;
+    left: 2.5px;
+    width: calc((100% - 5px) / var(--count));
+    border-radius: calc(var(--radius-md) - 2px);
   }
 
   .seg-btn {

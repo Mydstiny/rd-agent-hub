@@ -619,7 +619,7 @@ impl HarnessAdapter for DshAdapter {
         }
         let sessions_root = self.sessions_root();
         let want_cwd = q.cwd.clone();
-        let limit = if q.limit == 0 { 200 } else { q.limit.min(500) };
+        let limit = if q.limit == 0 { 500 } else { q.limit.min(2000) };
         let metas = tokio::task::spawn_blocking(move || {
             let Some(root) = sessions_root else {
                 return Vec::new();
@@ -631,7 +631,7 @@ impl HarnessAdapter for DshAdapter {
                     .collect();
             files.sort_by_key(|(ts, _, _)| std::cmp::Reverse(*ts));
 
-            let max_scan = limit.saturating_mul(2).clamp(64, 400);
+            let max_scan = limit.saturating_mul(2).clamp(200, 3000);
             let mut metas = Vec::new();
             for (_, sid, path) in files.into_iter().take(max_scan) {
                 if let Some(meta) = parse_dsh_session_meta(&sid, &path) {
@@ -667,6 +667,15 @@ impl HarnessAdapter for DshAdapter {
             items = items.split_off(start);
         }
         Ok(HistoryPage { items, more })
+    }
+
+    async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
+        let path = self.find_session_file(native_id)?;
+        let known_modes = self.probed_modes.lock().unwrap().clone();
+        tokio::task::spawn_blocking(move || dsh_session_config(&path, &known_modes))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
@@ -1255,17 +1264,137 @@ fn dsh_event_data(v: &Value) -> &Value {
     v.get("data").filter(|d| d.is_object()).unwrap_or(v)
 }
 
+fn dsh_extract_model_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed)
+            && let Some(m) = arr.get(1).and_then(Value::as_str)
+            && !m.trim().is_empty()
+        {
+            return Some(m.trim().to_string());
+        }
+        return Some(trimmed.to_string());
+    }
+    if let Some(arr) = val.as_array()
+        && let Some(m) = arr.get(1).and_then(Value::as_str)
+        && !m.trim().is_empty()
+    {
+        return Some(m.trim().to_string());
+    }
+    None
+}
+
+fn dsh_extract_config_from_entry(
+    v: &Value,
+    known_modes: &[ModeInfo],
+    model: &mut Option<String>,
+    effort: &mut Option<String>,
+    mode: &mut String,
+    norm: &mut NormMode,
+) {
+    let data = dsh_event_data(v);
+    let kind = v
+        .get("type")
+        .or_else(|| v.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "permission/preset" => {
+            if let Some(preset) = data
+                .get("preset")
+                .or_else(|| data.get("name"))
+                .and_then(Value::as_str)
+            {
+                let (m, n) = map_dsh_preset(preset, known_modes);
+                *mode = m;
+                *norm = n;
+            }
+        }
+        "request/header" => {
+            if let Some(cfg) = data.pointer("/header/config") {
+                if let Some(m) = cfg.get("model").and_then(dsh_extract_model_value) {
+                    *model = Some(m);
+                }
+                if let Some(e) = cfg
+                    .get("reasoningEffort")
+                    .or_else(|| cfg.get("reasoning_effort"))
+                    .or_else(|| cfg.get("thinkingLevel"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *effort = Some(e.to_string());
+                }
+            }
+        }
+        "assistant/message" => {
+            if let Some(m) = data
+                .pointer("/message/source/model")
+                .or_else(|| data.pointer("/source/model"))
+                .and_then(dsh_extract_model_value)
+            {
+                *model = Some(m);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dsh_session_config(path: &Path, known_modes: &[ModeInfo]) -> Option<SessionConfig> {
+    let entries = read_jsonl_or_zstd(path).ok()?;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut mode = "workspace-write".to_string();
+    let mut norm = NormMode::AutoEdit;
+    for v in &entries {
+        dsh_extract_config_from_entry(
+            v,
+            known_modes,
+            &mut model,
+            &mut effort,
+            &mut mode,
+            &mut norm,
+        );
+    }
+    if model.is_none() && effort.is_none() {
+        return None;
+    }
+    Some(SessionConfig {
+        model,
+        effort,
+        mode,
+        norm,
+        fast: None,
+    })
+}
+
 fn parse_dsh_session_meta(native_id: &str, path: &Path) -> Option<NativeSessionMeta> {
     let entries = read_jsonl_or_zstd_head(path, 64).ok()?;
     let mut cwd = None;
     let mut title = None;
     let mut turns = 0u32;
     let mut created_at: Option<i64> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
     let mut mode = "workspace-write".to_string();
     let mut norm = NormMode::AutoEdit;
+    let default_modes = default_dsh_modes();
 
     for v in &entries {
         let data = dsh_event_data(v);
+        dsh_extract_config_from_entry(
+            v,
+            &default_modes,
+            &mut model,
+            &mut effort,
+            &mut mode,
+            &mut norm,
+        );
         if created_at.is_none()
             && let Some(ts) = v
                 .get("createdAt")
@@ -1287,16 +1416,6 @@ fn parse_dsh_session_meta(native_id: &str, path: &Path) -> Option<NativeSessionM
             .or_else(|| v.get("kind"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if kind == "permission/preset"
-            && let Some(preset) = data
-                .get("preset")
-                .or_else(|| data.get("name"))
-                .and_then(Value::as_str)
-        {
-            let (m, n) = map_dsh_preset(preset, &default_dsh_modes());
-            mode = m;
-            norm = n;
-        }
         if kind == "session/title"
             && let Some(t) = data
                 .get("title")
@@ -1326,8 +1445,8 @@ fn parse_dsh_session_meta(native_id: &str, path: &Path) -> Option<NativeSessionM
         updated_at: mtime_ms,
         turn_count: turns,
         config: SessionConfig {
-            model: None,
-            effort: None,
+            model,
+            effort,
             mode,
             norm,
             fast: None,
