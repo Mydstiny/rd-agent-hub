@@ -3,6 +3,7 @@
   "productName": "RD Agent Hub",
   "version": "0.1.0",
   "identifier": "com.remotedesktop.agenthub",
+  "mainBinaryName": "rd-agent-hub-app",
   "build": {
     "beforeDevCommand": "npm --prefix ../ui run dev",
     "devUrl": "http://localhost:1420",

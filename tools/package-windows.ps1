@@ -17,6 +17,12 @@ $ErrorActionPreference = "Stop"
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RootDir
 
+function Invoke-Checked {
+    param([Parameter(Mandatory)][string]$Label, [Parameter(Mandatory)][scriptblock]$Block)
+    & $Block
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed with exit code $LASTEXITCODE" }
+}
+
 function Require-Command($Name, $Hint) {
     if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
         throw "Missing required tool '$Name'. $Hint"
@@ -41,25 +47,25 @@ Write-Host "==> [1/5] Building Svelte 5 Liquid Glass UI..." -ForegroundColor Cya
 Push-Location (Join-Path $RootDir "app\ui")
 try {
     if (-not (Test-Path "node_modules")) {
-        npm ci
+        Invoke-Checked "npm ci" { npm ci }
     }
-    npm run check
-    npm run build
+    Invoke-Checked "npm run check" { npm run check }
+    Invoke-Checked "npm run build" { npm run build }
 } finally {
     Pop-Location
 }
 
 if (-not $SkipTests) {
     Write-Host "==> [2/5] Running Rust workspace tests & schema check..." -ForegroundColor Cyan
-    cargo run -p hub-proto --bin gen_schema -- --check
-    cargo test --workspace
+    Invoke-Checked "schema check" { cargo run -p hub-proto --bin gen_schema -- --check }
+    Invoke-Checked "cargo test" { cargo test --workspace }
 } else {
     Write-Host "==> [2/5] Skipping Rust tests (-SkipTests)" -ForegroundColor Yellow
 }
 
 Write-Host "==> [3/5] Building release binaries (rd-agent-hub-app + hub-cli)..." -ForegroundColor Cyan
-cargo build -p rd-agent-hub-app --release --features custom-protocol
-cargo build -p hub-cli --release
+Invoke-Checked "cargo build app" { cargo build -p rd-agent-hub-app --release --features custom-protocol }
+Invoke-Checked "cargo build cli" { cargo build -p hub-cli --release }
 
 $AppExe = Join-Path $RootDir "target\release\rd-agent-hub-app.exe"
 $CliExe = Join-Path $RootDir "target\release\hub-cli.exe"
@@ -109,13 +115,19 @@ if (-not $SkipNsis) {
 
     if ($HasTauri) {
         Write-Host "==> [5/5] Building NSIS Windows installer via cargo tauri..." -ForegroundColor Cyan
+        $NsisDir = Join-Path $RootDir "target\release\bundle\nsis"
+        # Never ship a stale installer from an earlier run.
+        if (Test-Path $NsisDir) { Remove-Item -Recurse -Force $NsisDir }
+        # Step 1 already built app\ui\dist; skip tauri's beforeBuildCommand, whose relative
+        # `--prefix ../ui` depends on the directory tauri-cli resolves as the frontend root.
+        $ConfOverride = Join-Path $env:TEMP "rdhub-tauri-override.json"
+        '{"build":{"beforeBuildCommand":""}}' | Set-Content -Encoding ASCII $ConfOverride
         Push-Location (Join-Path $RootDir "app\src-tauri")
         try {
-            cargo tauri build --bundles nsis
+            Invoke-Checked "cargo tauri build" { cargo tauri build --bundles nsis --config $ConfOverride }
         } finally {
             Pop-Location
         }
-        $NsisDir = Join-Path $RootDir "target\release\bundle\nsis"
         if (Test-Path $NsisDir) {
             Get-ChildItem -Path $NsisDir -Filter "*.exe" | ForEach-Object {
                 $Dest = Join-Path $OutDir $_.Name

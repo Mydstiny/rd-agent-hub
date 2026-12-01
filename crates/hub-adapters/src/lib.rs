@@ -98,8 +98,20 @@ impl LoginEnv {
         }
     }
 
+    /// Environment names are case-insensitive on Windows (`std::env::vars` yields `Path`, not
+    /// `PATH`), so fall back to a case-insensitive match there.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.vars.get(key).map(String::as_str)
+        if let Some(v) = self.vars.get(key) {
+            return Some(v.as_str());
+        }
+        if cfg!(windows) {
+            return self
+                .vars
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str());
+        }
+        None
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {

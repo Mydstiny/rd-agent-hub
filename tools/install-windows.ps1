@@ -89,8 +89,17 @@ if ($AllowFirewall) {
         Write-Host "  Added Windows Firewall Private-network allow rule for TCP :$Port." -ForegroundColor Green
     } else {
         Write-Host "  Requesting elevation to add Windows Firewall Private-network rule for TCP :$Port..." -ForegroundColor Yellow
-        $Cmd = "netsh advfirewall firewall delete rule name=`"$RuleName`"; netsh advfirewall firewall add rule name=`"$RuleName`" dir=in action=allow protocol=TCP localport=$Port profile=private program=`"$ExeTarget`""
-        Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -ArgumentList "-NoProfile -Command $Cmd"
+        # Pass the script as -EncodedCommand: plain -Command strips the quotes around the rule name
+        # and program path (both contain spaces / parentheses) before netsh ever sees them.
+        $Q = { param($s) "'" + ($s -replace "'", "''") + "'" }
+        $Script = "netsh advfirewall firewall delete rule name=$(& $Q $RuleName) | Out-Null; " +
+            "netsh advfirewall firewall add rule name=$(& $Q $RuleName) dir=in action=allow protocol=TCP localport=$Port profile=private program=$(& $Q $ExeTarget)"
+        $Encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
+        try {
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -ArgumentList "-NoProfile -EncodedCommand $Encoded"
+        } catch {
+            Write-Host "  Elevation was declined; add the firewall rule later with -AllowFirewall from an admin prompt." -ForegroundColor Yellow
+        }
     }
 }
 

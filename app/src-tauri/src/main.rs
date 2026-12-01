@@ -211,10 +211,24 @@ fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64, f64)
         (0, 0, (1440.0 * scale) as i32, (900.0 * scale) as i32)
     };
 
-    let min_x = m_x + margin;
-    let max_x = (m_x + m_w - win_w - margin).max(min_x);
-    let min_y = m_y + margin;
-    let max_y = (m_y + m_h - win_h - margin).max(min_y);
+    // Clamp to the work area (screen minus menu bar / taskbar / Dock, on whichever edge they sit)
+    // so the panel never covers a left, top or right taskbar.
+    let (wa_x, wa_y, wa_w, wa_h) = if let Some(ref m) = monitor_opt {
+        let wa = m.work_area();
+        (
+            wa.position.x,
+            wa.position.y,
+            wa.size.width as i32,
+            wa.size.height as i32,
+        )
+    } else {
+        (m_x, m_y, m_w, m_h)
+    };
+    let edge_gap = (6.0 * scale) as i32;
+    let min_x = wa_x + margin;
+    let max_x = (wa_x + wa_w - win_w - margin).max(min_x);
+    let min_y = wa_y + edge_gap;
+    let max_y = (wa_y + wa_h - win_h - edge_gap).max(min_y);
 
     let (x, y) = if let Some((ax, ay_top, ah)) = anchor.filter(|(ax, ay, _)| {
         *ax >= (m_x as f64)
@@ -234,12 +248,10 @@ fn position_and_show_popover(win: &WebviewWindow, anchor: Option<(f64, f64, f64)
         };
         (clamped_x, raw_y.clamp(min_y, max_y))
     } else if cfg!(target_os = "windows") {
-        // Default bottom-right above Windows taskbar
-        let bottom_y = (m_y + m_h - win_h - (54.0 * scale) as i32).clamp(min_y, max_y);
-        (max_x, bottom_y)
+        // No tray rect: bottom-right corner of the work area, i.e. just above a bottom taskbar.
+        (max_x, max_y)
     } else {
-        let default_y = (m_y + (34.0 * scale) as i32).clamp(min_y, max_y);
-        (max_x, default_y)
+        (max_x, min_y)
     };
 
     let _ = win.set_position(PhysicalPosition::new(x, y));
