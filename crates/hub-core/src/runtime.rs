@@ -321,6 +321,8 @@ impl Drop for HubRuntime {
     }
 }
 
+/// How often the advertised network addresses are re-read to detect interface changes.
+const NETWORK_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 /// Minimum spacing between idle `PRAGMA wal_checkpoint(TRUNCATE)` runs.
 const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -520,6 +522,15 @@ impl HubRuntime {
 
             let mut last_wal_checkpoint = std::time::Instant::now();
 
+            // Watch the advertised address list (Tailscale / EasyTier / Wi-Fi coming and going) and
+            // push hub.updated so connected clients learn new endpoints without re-pairing.
+            let mut net_tick = tokio::time::interval(NETWORK_WATCH_INTERVAL);
+            net_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            net_tick.tick().await;
+            let mut last_addresses = tokio::task::spawn_blocking(discover_local_addresses)
+                .await
+                .unwrap_or_default();
+
             loop {
                 tokio::select! {
                     biased;
@@ -578,6 +589,23 @@ impl HubRuntime {
                                     }
                                 }
                             } => {}
+                        }
+                    }
+                    _ = net_tick.tick() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        let Ok(addrs) = tokio::task::spawn_blocking(discover_local_addresses).await
+                        else {
+                            continue;
+                        };
+                        if addrs != last_addresses {
+                            tracing::info!(
+                                old = ?last_addresses.iter().map(|a| a.h.as_str()).collect::<Vec<_>>(),
+                                new = ?addrs.iter().map(|a| a.h.as_str()).collect::<Vec<_>>(),
+                                "advertised addresses changed; publishing hub.updated"
+                            );
+                            last_addresses = addrs;
+                            let _ = rt.publish_hub_updated();
+                            rt.notify_ui_changed();
                         }
                     }
                     _ = quota_tick.tick() => {
