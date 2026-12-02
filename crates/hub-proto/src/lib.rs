@@ -25,6 +25,10 @@ pub const MAX_FILE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BLOB_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FS_READ_BYTES: usize = 512 * 1024;
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+/// Total inline patch budget for one `git.diff` response with `allPatches: true` (1.5 MiB).
+pub const MAX_ALL_PATCHES_BYTES: usize = 1536 * 1024;
+/// Maximum untracked files listed by `git.state` / `git.diff` before the list is capped.
+pub const MAX_UNTRACKED_LISTED: usize = 2000;
 pub const DEFAULT_MAX_MANAGED_SESSIONS: usize = 12;
 pub const MAX_PER_SESSION_PROCESSES: usize = 6;
 pub const INVITE_TTL_SECS: u64 = 120;

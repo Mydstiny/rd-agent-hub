@@ -853,6 +853,12 @@ pub struct GitDiffParams {
     pub turn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// When `true` and `path` is absent, every text file in `files` carries its unified `-U3`
+    /// patch inline (`GitDiffFile.patch`) so clients need a single round trip. Patches share a
+    /// total budget of [`crate::MAX_ALL_PATCHES_BYTES`]; files beyond it keep their stats, get
+    /// `patchOmitted: true`, and the result reports `truncated: true`. Ignored when `path` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_patches: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -863,6 +869,13 @@ pub struct GitDiffFile {
     pub added: u32,
     pub removed: u32,
     pub binary: bool,
+    /// Inline unified patch text (only with `allPatches: true`; absent for binary files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    /// `true` when the patch was left out because the response patch budget ran out or the
+    /// single file was too large (only with `allPatches: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_omitted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -871,7 +884,13 @@ pub struct GitDiffResult {
     pub files: Vec<GitDiffFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<BlobRef>,
+    /// Single-path mode: the patch blob was cut at 2 MiB. `allPatches` mode: at least one patch
+    /// was omitted for budget, or the untracked file list was capped (see `untrackedTotal`).
     pub truncated: bool,
+    /// Total number of untracked files when the listed untracked files were capped at
+    /// [`crate::MAX_UNTRACKED_LISTED`]; absent when every untracked file is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untracked_total: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

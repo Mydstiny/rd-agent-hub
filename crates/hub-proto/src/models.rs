@@ -1105,6 +1105,12 @@ pub struct GitState {
     pub files: Vec<GitFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<GitPr>,
+    /// `true` when `files` lists only the first [`crate::MAX_UNTRACKED_LISTED`] untracked files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// Total number of untracked files when the untracked listing was capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untracked_total: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

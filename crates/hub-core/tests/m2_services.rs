@@ -421,6 +421,42 @@ async fn m2_git_state_diff_draft_commit_push_and_pr() {
     assert!(patch_text.contains("-    println!(\"v1\");"));
     assert!(patch_text.contains("+    println!(\"v2\");"));
 
+    // allPatches returns every file with its inline patch in one response (wire: camelCase).
+    let batch = ws
+        .rpc(
+            "git.diff",
+            json!({ "sid": sid, "scope": "uncommitted", "allPatches": true }),
+            None,
+        )
+        .await;
+    assert_eq!(batch["ok"], true);
+    assert_eq!(batch["r"]["truncated"], false);
+    let batch_files = batch["r"]["files"].as_array().unwrap();
+    let main_patch = batch_files
+        .iter()
+        .find(|f| f["path"] == "src/main.rs")
+        .unwrap()["patch"]
+        .as_str()
+        .unwrap();
+    assert!(main_patch.contains("+    println!(\"v2\");"));
+    assert!(
+        batch_files
+            .iter()
+            .find(|f| f["path"] == "untracked.txt")
+            .unwrap()["patch"]
+            .as_str()
+            .unwrap()
+            .contains("+hello untracked")
+    );
+    assert!(
+        batch_files
+            .iter()
+            .find(|f| f["path"] == "asset.bin")
+            .unwrap()
+            .get("patch")
+            .is_none()
+    );
+
     // Path traversal on git.diff rejected with PATH_OUTSIDE_ROOT
     let bad_diff = ws
         .rpc(

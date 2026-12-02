@@ -8,15 +8,16 @@ use crate::worktree::StoredWorktree;
 use hub_adapters::LoginEnv;
 use hub_proto::{
     BlobRef, ErrorCode, GitCommitResult, GitDiffFile, GitDiffResult, GitDraftResult, GitFile,
-    GitPr, GitPrResult, GitState, GitStateResult, GitWorktree, MAX_DIFF_BYTES, ProjectGit,
-    SessionChange,
+    GitPr, GitPrResult, GitState, GitStateResult, GitWorktree, MAX_ALL_PATCHES_BYTES,
+    MAX_DIFF_BYTES, MAX_UNTRACKED_LISTED, ProjectGit, SessionChange,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 use ulid::Ulid;
 
@@ -345,7 +346,9 @@ pub async fn collect_git_state(
         managed: true,
     });
 
-    let files = collect_working_files(cwd, env).await?;
+    let working = collect_working_files(cwd, env).await?;
+    let capped = working.untracked_capped();
+    let untracked_total = working.untracked_total as u32;
 
     Ok(GitState {
         branch,
@@ -354,12 +357,77 @@ pub async fn collect_git_state(
         behind,
         remote,
         worktree,
-        files,
+        files: working.files,
         pr: None,
+        truncated: capped.then_some(true),
+        untracked_total: capped.then_some(untracked_total),
     })
 }
 
-async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResult<Vec<GitFile>> {
+/// Working-tree change listing with the untracked part capped at [`MAX_UNTRACKED_LISTED`].
+pub(crate) struct WorkingFiles {
+    pub files: Vec<GitFile>,
+    /// Untracked files actually listed in `files`.
+    pub untracked_listed: usize,
+    /// All untracked (non-ignored) files in the working tree.
+    pub untracked_total: usize,
+}
+
+impl WorkingFiles {
+    pub fn untracked_capped(&self) -> bool {
+        self.untracked_total > self.untracked_listed
+    }
+}
+
+/// Lists untracked, non-ignored files (`git ls-files --others --exclude-standard`).
+async fn list_untracked(cwd: &Path, env: &LoginEnv) -> HubResult<Vec<String>> {
+    let out = run_git(
+        cwd,
+        env,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+        GIT_DEFAULT_TIMEOUT,
+        &[],
+    )
+    .await?;
+    if !out.success {
+        return Ok(Vec::new());
+    }
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect())
+}
+
+/// Total bytes read from disk to count lines of untracked files in one call.
+const MAX_UNTRACKED_COUNT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Counts lines of untracked files on a blocking thread, bounded by a total read budget.
+async fn count_untracked_lines(cwd: &Path, rels: Vec<String>) -> Vec<(String, u32)> {
+    let cwd = cwd.to_path_buf();
+    let fallback = rels.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut budget = MAX_UNTRACKED_COUNT_TOTAL_BYTES;
+        rels.into_iter()
+            .map(|rel| {
+                let full = cwd.join(&rel);
+                let size = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+                let lines = if size <= budget {
+                    budget -= size;
+                    count_text_lines_if_small(&full)
+                } else {
+                    0
+                };
+                (rel, lines)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| fallback.into_iter().map(|r| (r, 0)).collect())
+}
+
+pub(crate) async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResult<WorkingFiles> {
     let mut files = Vec::new();
     let has_head = has_head_commit(cwd, env).await;
 
@@ -427,34 +495,27 @@ async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResult<Vec<GitF
         }
     }
 
-    // 3. Untracked files (respecting .gitignore)
-    let untracked_out = run_git(
-        cwd,
-        env,
-        &["ls-files", "--others", "--exclude-standard"],
-        GIT_DEFAULT_TIMEOUT,
-        &[],
-    )
-    .await?;
-    if untracked_out.success {
-        for rel in String::from_utf8_lossy(&untracked_out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-        {
-            let full = cwd.join(rel);
-            let added = count_text_lines_if_small(&full);
-            files.push(GitFile {
-                path: rel.to_string(),
-                op: "create".to_string(),
-                added,
-                removed: 0,
-                staged: false,
-            });
-        }
+    // 3. Untracked files (respecting .gitignore), capped so huge trees (e.g. 64k generated files)
+    //    never balloon `git.state` / `git.updated` payloads. Line counting runs off the runtime.
+    let mut untracked = list_untracked(cwd, env).await?;
+    let untracked_total = untracked.len();
+    untracked.truncate(MAX_UNTRACKED_LISTED);
+    let untracked_listed = untracked.len();
+    for (rel, added) in count_untracked_lines(cwd, untracked).await {
+        files.push(GitFile {
+            path: rel,
+            op: "create".to_string(),
+            added,
+            removed: 0,
+            staged: false,
+        });
     }
 
-    Ok(files)
+    Ok(WorkingFiles {
+        files,
+        untracked_listed,
+        untracked_total,
+    })
 }
 
 fn count_text_lines_if_small(path: &Path) -> u32 {
@@ -482,8 +543,20 @@ pub fn compute_session_change(git: &GitState) -> Option<SessionChange> {
     let unique: HashSet<&str> = git.files.iter().map(|f| f.path.as_str()).collect();
     let added: u32 = git.files.iter().map(|f| f.added).sum();
     let removed: u32 = git.files.iter().map(|f| f.removed).sum();
+    // When the untracked listing was capped, count the unlisted untracked files too.
+    let unlisted = match git.untracked_total {
+        Some(total) => {
+            let listed_untracked = git
+                .files
+                .iter()
+                .filter(|f| f.op == "create" && !f.staged)
+                .count() as u32;
+            total.saturating_sub(listed_untracked)
+        }
+        None => 0,
+    };
     Some(SessionChange {
-        files: unique.len() as u32,
+        files: unique.len() as u32 + unlisted,
         added,
         removed,
     })
@@ -494,19 +567,25 @@ pub async fn changed_rel_paths(cwd: &Path, env: &LoginEnv) -> HashSet<String> {
         return HashSet::new();
     }
     match collect_working_files(cwd, env).await {
-        Ok(list) => list.into_iter().map(|f| f.path).collect(),
+        Ok(list) => list.files.into_iter().map(|f| f.path).collect(),
         Err(_) => HashSet::new(),
     }
 }
 
 /// Computes diff between `base_ref` and `target_ref` (both can be commit SHAs or tree OIDs).
 /// When `path_opt` is set, stores the `-U3` unified patch (capped at 2 MiB) in `BlobStore`.
+/// When `all_patches` is set (and `path_opt` is not), every file carries its patch inline within
+/// the [`MAX_ALL_PATCHES_BYTES`] budget. `extra_env` is passed to every git invocation (used to
+/// point git at the read-only snapshot object directory).
+#[allow(clippy::too_many_arguments)]
 pub async fn compute_diff_between_refs(
     cwd: &Path,
     env: &LoginEnv,
     base_ref: &str,
     target_ref: &str,
     path_opt: Option<&str>,
+    all_patches: bool,
+    extra_env: &[(&str, &str)],
     blobs: &BlobStore,
     db: &Database,
 ) -> HubResult<GitDiffResult> {
@@ -517,7 +596,7 @@ pub async fn compute_diff_between_refs(
         env,
         &["diff", "--numstat", base_ref, target_ref, "--"],
         GIT_DEFAULT_TIMEOUT,
-        &[],
+        extra_env,
     )
     .await?;
     let name_status = run_git_checked(
@@ -525,10 +604,10 @@ pub async fn compute_diff_between_refs(
         env,
         &["diff", "--name-status", base_ref, target_ref, "--"],
         GIT_DEFAULT_TIMEOUT,
-        &[],
+        extra_env,
     )
     .await?;
-    let files = merge_numstat_and_status(&numstat, &name_status);
+    let mut files = merge_numstat_and_status(&numstat, &name_status);
 
     let mut truncated = false;
     let patch = if let Some(rel_path) = path_opt {
@@ -540,35 +619,42 @@ pub async fn compute_diff_between_refs(
         if is_binary {
             None
         } else {
+            let mut env_with_literal: Vec<(&str, &str)> = extra_env.to_vec();
+            env_with_literal.push(("GIT_LITERAL_PATHSPECS", "1"));
             let out = run_git(
                 cwd,
                 env,
                 &["diff", "-U3", base_ref, target_ref, "--", rel_path],
                 GIT_DEFAULT_TIMEOUT,
-                &[("GIT_LITERAL_PATHSPECS", "1")],
+                &env_with_literal,
             )
             .await?;
             if !out.success {
                 return Err(git_failed_err(&out.stderr));
             }
-            let mut patch_bytes = out.stdout;
-            if patch_bytes.len() > MAX_DIFF_BYTES {
-                truncated = true;
-                let marker = b"\n... [diff truncated at 2 MiB]\n";
-                let keep = MAX_DIFF_BYTES.saturating_sub(marker.len());
-                patch_bytes.truncate(keep);
-                patch_bytes.extend_from_slice(marker);
-            }
-            let blob_ref = store_internal_blob(
-                blobs,
-                db,
-                &patch_bytes,
-                "text/x-diff",
-                Some(format!("{rel_path}.diff")),
-            )?;
+            let (blob_ref, cut) = store_patch_blob(blobs, db, out.stdout, rel_path)?;
+            truncated = cut;
             Some(blob_ref)
         }
     } else {
+        if all_patches && !files.is_empty() {
+            let out = run_git(
+                cwd,
+                env,
+                &["diff", "--no-color", "-U3", base_ref, target_ref, "--"],
+                GIT_DEFAULT_TIMEOUT,
+                extra_env,
+            )
+            .await?;
+            if !out.success {
+                return Err(git_failed_err(&out.stderr));
+            }
+            let sections = assign_patch_sections(&files, split_patch_sections(&out.stdout));
+            let mut budget = MAX_ALL_PATCHES_BYTES;
+            for (file, section) in files.iter_mut().zip(sections) {
+                truncated |= attach_patch(file, section, &mut budget);
+            }
+        }
         None
     };
 
@@ -576,7 +662,673 @@ pub async fn compute_diff_between_refs(
         files,
         patch,
         truncated,
+        untracked_total: None,
     })
+}
+
+/// Stores a single-file patch as an internal blob, cutting it at [`MAX_DIFF_BYTES`].
+fn store_patch_blob(
+    blobs: &BlobStore,
+    db: &Database,
+    mut patch_bytes: Vec<u8>,
+    rel_path: &str,
+) -> HubResult<(BlobRef, bool)> {
+    let mut truncated = false;
+    if patch_bytes.len() > MAX_DIFF_BYTES {
+        truncated = true;
+        let marker = b"\n... [diff truncated at 2 MiB]\n";
+        let keep = MAX_DIFF_BYTES.saturating_sub(marker.len());
+        patch_bytes.truncate(keep);
+        patch_bytes.extend_from_slice(marker);
+    }
+    let blob_ref = store_internal_blob(
+        blobs,
+        db,
+        &patch_bytes,
+        "text/x-diff",
+        Some(format!("{rel_path}.diff")),
+    )?;
+    Ok((blob_ref, truncated))
+}
+
+/// Attaches `section` as the inline patch of `file` if it fits the remaining budget (measured as
+/// the JSON-escaped length, since that is what goes over the wire). Returns `true` when a patch
+/// had to be omitted.
+fn attach_patch(file: &mut GitDiffFile, section: Option<Vec<u8>>, budget: &mut usize) -> bool {
+    if file.binary {
+        return false;
+    }
+    let Some(bytes) = section else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let wire_len = serde_json::to_string(&text)
+        .map(|t| t.len())
+        .unwrap_or(usize::MAX);
+    if wire_len <= *budget {
+        *budget -= wire_len;
+        file.patch = Some(text);
+        false
+    } else {
+        file.patch_omitted = Some(true);
+        true
+    }
+}
+
+/// Splits a multi-file `git diff` output into per-file sections, each starting at `diff --git `.
+/// Returns `(header_line, section_bytes)` pairs.
+fn split_patch_sections(patch: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pos = 0;
+    while pos < patch.len() {
+        let line_end = patch[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(patch.len());
+        let line = &patch[pos..line_end];
+        if line.starts_with(b"diff --git ") {
+            let header = String::from_utf8_lossy(line).trim_end().to_string();
+            out.push((header, line.to_vec()));
+        } else if let Some((_, cur)) = out.last_mut() {
+            cur.extend_from_slice(line);
+        }
+        pos = line_end;
+    }
+    out
+}
+
+/// Unquotes a git C-style quoted path (`"a\tb"`), returning the raw string otherwise.
+fn git_unquote(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b'\\' || i + 1 >= bytes.len() {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let n = bytes[i + 1];
+        match n {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'0'..=b'7'
+                if i + 4 <= bytes.len()
+                    && bytes[i + 1..i + 4]
+                        .iter()
+                        .all(|c| (b'0'..=b'7').contains(c)) =>
+            {
+                let v = bytes[i + 1..i + 4]
+                    .iter()
+                    .fold(0u32, |acc, c| acc * 8 + u32::from(c - b'0'));
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+            other => out.push(other),
+        }
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts the post-image path from a `diff --git a/X b/Y` header. Tries every ` b/` split
+/// (paths may contain spaces) and returns the candidates, longest-prefix first.
+fn header_target_candidates(header: &str) -> Vec<String> {
+    let Some(rest) = header.strip_prefix("diff --git ") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if rest.ends_with('"')
+        && let Some(idx) = rest.rfind(" \"b/")
+    {
+        let quoted = &rest[idx + 1..];
+        let unq = git_unquote(quoted);
+        if let Some(p) = unq.strip_prefix("b/") {
+            out.push(p.to_string());
+        }
+    }
+    let mut search = 0;
+    while let Some(i) = rest[search..].find(" b/") {
+        let at = search + i;
+        out.push(rest[at + 3..].to_string());
+        search = at + 1;
+    }
+    out
+}
+
+/// Maps patch sections to `files` (same order as numstat). Sections are matched by the header's
+/// post-image path; when that fails for any section and the counts line up, falls back to order.
+fn assign_patch_sections(
+    files: &[GitDiffFile],
+    sections: Vec<(String, Vec<u8>)>,
+) -> Vec<Option<Vec<u8>>> {
+    let index: HashMap<&str, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.as_str(), i))
+        .collect();
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; files.len()];
+    let same_len = sections.len() == files.len();
+    let mut unmatched: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (pos, (header, bytes)) in sections.into_iter().enumerate() {
+        let hit = header_target_candidates(&header)
+            .into_iter()
+            .find_map(|c| index.get(c.as_str()).copied());
+        match hit {
+            Some(i) if out[i].is_none() => out[i] = Some(bytes),
+            _ => unmatched.push((pos, bytes)),
+        }
+    }
+    if same_len {
+        for (pos, bytes) in unmatched {
+            if out[pos].is_none() {
+                out[pos] = Some(bytes);
+            }
+        }
+    }
+    out
+}
+
+/// Diffs `base_ref` against the live working tree (tracked changes via `git diff <base>` plus
+/// untracked files rendered as additions) WITHOUT building a snapshot tree: nothing is hashed
+/// into the user's object store and nothing touches `.git/index`. Used for `DiffScope::Uncommitted`.
+pub async fn compute_worktree_diff(
+    cwd: &Path,
+    env: &LoginEnv,
+    base_ref: &str,
+    path_opt: Option<&str>,
+    all_patches: bool,
+    blobs: &BlobStore,
+    db: &Database,
+) -> HubResult<GitDiffResult> {
+    validate_git_ref(base_ref)?;
+    let numstat = run_git_checked(
+        cwd,
+        env,
+        &["diff", "--numstat", base_ref, "--"],
+        GIT_DEFAULT_TIMEOUT,
+        &[],
+    )
+    .await?;
+    let name_status = run_git_checked(
+        cwd,
+        env,
+        &["diff", "--name-status", base_ref, "--"],
+        GIT_DEFAULT_TIMEOUT,
+        &[],
+    )
+    .await?;
+    let tracked = merge_numstat_and_status(&numstat, &name_status);
+    let mut untracked = list_untracked(cwd, env).await?;
+    let untracked_total = untracked.len();
+
+    if let Some(rel_path) = path_opt {
+        validate_relative_repo_path(cwd, rel_path)?;
+        let is_untracked = untracked.iter().any(|u| u == rel_path);
+        untracked.truncate(MAX_UNTRACKED_LISTED);
+        let untracked_listed = untracked.len();
+        let mut files = tracked;
+        let infos = scan_untracked(cwd, untracked, false).await;
+        files.extend(infos.into_iter().map(|u| u.file));
+        sort_diff_files(&mut files);
+
+        let binary = files
+            .iter()
+            .find(|f| f.path == rel_path)
+            .is_some_and(|f| f.binary);
+        let mut too_large = false;
+        let patch_bytes = if binary {
+            None
+        } else if is_untracked {
+            let full = cwd.join(rel_path);
+            let rel = rel_path.to_string();
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_untracked_patch(&full, &rel, MAX_DIFF_BYTES)
+            })
+            .await
+            .ok()
+            .flatten();
+            match rendered {
+                Some(r) if r.cut => {
+                    too_large = true;
+                    None
+                }
+                Some(r) => Some(r.patch),
+                None => None,
+            }
+        } else {
+            let out = run_git(
+                cwd,
+                env,
+                &["diff", "-U3", base_ref, "--", rel_path],
+                GIT_DEFAULT_TIMEOUT,
+                &[("GIT_LITERAL_PATHSPECS", "1")],
+            )
+            .await?;
+            if !out.success {
+                return Err(git_failed_err(&out.stderr));
+            }
+            Some(out.stdout)
+        };
+        let (patch, truncated) = match patch_bytes {
+            Some(bytes) => {
+                let (blob, cut) = store_patch_blob(blobs, db, bytes, rel_path)?;
+                (Some(blob), cut)
+            }
+            None => (None, too_large),
+        };
+        return Ok(GitDiffResult {
+            files,
+            patch,
+            truncated,
+            untracked_total: (untracked_total > untracked_listed).then_some(untracked_total as u32),
+        });
+    }
+
+    untracked.truncate(MAX_UNTRACKED_LISTED);
+    let untracked_listed = untracked.len();
+    let mut truncated = untracked_total > untracked_listed;
+
+    let mut tracked_sections: Vec<Option<Vec<u8>>> = vec![None; tracked.len()];
+    if all_patches && !tracked.is_empty() {
+        let out = run_git(
+            cwd,
+            env,
+            &["diff", "--no-color", "-U3", base_ref, "--"],
+            GIT_DEFAULT_TIMEOUT,
+            &[],
+        )
+        .await?;
+        if !out.success {
+            return Err(git_failed_err(&out.stderr));
+        }
+        tracked_sections = assign_patch_sections(&tracked, split_patch_sections(&out.stdout));
+    }
+
+    let untracked_infos = scan_untracked(cwd, untracked, all_patches).await;
+
+    // Merge tracked + untracked in path order (git's own ordering) and spend the patch budget
+    // in that order so the response is stable.
+    let mut entries: Vec<(GitDiffFile, Option<Vec<u8>>, bool)> = tracked
+        .into_iter()
+        .zip(tracked_sections)
+        .map(|(f, s)| (f, s, false))
+        .collect();
+    entries.extend(
+        untracked_infos
+            .into_iter()
+            .map(|u| (u.file, u.patch, u.too_large)),
+    );
+    entries.sort_by(|a, b| a.0.path.as_bytes().cmp(b.0.path.as_bytes()));
+
+    let mut budget = MAX_ALL_PATCHES_BYTES;
+    let mut files = Vec::with_capacity(entries.len());
+    for (mut file, section, too_large) in entries {
+        if all_patches {
+            if too_large && !file.binary {
+                file.patch_omitted = Some(true);
+                truncated = true;
+            } else {
+                truncated |= attach_patch(&mut file, section, &mut budget);
+            }
+        }
+        files.push(file);
+    }
+
+    Ok(GitDiffResult {
+        files,
+        patch: None,
+        truncated,
+        untracked_total: (untracked_total > untracked_listed).then_some(untracked_total as u32),
+    })
+}
+
+fn sort_diff_files(files: &mut [GitDiffFile]) {
+    files.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+}
+
+struct UntrackedDiffInfo {
+    file: GitDiffFile,
+    patch: Option<Vec<u8>>,
+    /// The file exceeded the per-file inline patch limit, so no patch was rendered.
+    too_large: bool,
+}
+
+/// Reads untracked files on a blocking thread: line counts, binary detection and (optionally)
+/// rendered "new file" patches, all bounded by [`MAX_UNTRACKED_COUNT_TOTAL_BYTES`].
+async fn scan_untracked(
+    cwd: &Path,
+    rels: Vec<String>,
+    with_patches: bool,
+) -> Vec<UntrackedDiffInfo> {
+    let cwd = cwd.to_path_buf();
+    let fallback = rels.clone();
+    let blank = |rel: String| UntrackedDiffInfo {
+        file: GitDiffFile {
+            path: rel,
+            op: "create".to_string(),
+            added: 0,
+            removed: 0,
+            binary: false,
+            patch: None,
+            patch_omitted: None,
+        },
+        patch: None,
+        too_large: false,
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut read_budget = MAX_UNTRACKED_COUNT_TOTAL_BYTES as usize;
+        rels.into_iter()
+            .map(|rel| {
+                let full = cwd.join(&rel);
+                let limit = MAX_ALL_PATCHES_BYTES.min(read_budget);
+                match render_untracked_patch(&full, &rel, limit) {
+                    Some(r) if !r.cut => {
+                        read_budget = read_budget.saturating_sub(r.read_bytes);
+                        UntrackedDiffInfo {
+                            file: GitDiffFile {
+                                path: rel,
+                                op: "create".to_string(),
+                                added: r.lines,
+                                removed: 0,
+                                binary: r.binary,
+                                patch: None,
+                                patch_omitted: None,
+                            },
+                            patch: if with_patches && !r.binary {
+                                Some(r.patch)
+                            } else {
+                                None
+                            },
+                            too_large: false,
+                        }
+                    }
+                    Some(r) => {
+                        let mut info = blank(rel);
+                        info.file.binary = r.binary;
+                        info.too_large = true;
+                        info
+                    }
+                    None => blank(rel),
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| fallback.into_iter().map(blank).collect())
+}
+
+struct RenderedUntracked {
+    patch: Vec<u8>,
+    lines: u32,
+    binary: bool,
+    /// The file was larger than the requested limit; `patch` holds a cut placeholder.
+    cut: bool,
+    read_bytes: usize,
+}
+
+/// Renders an untracked file as a git-style "new file" patch without touching git's object
+/// store. Files larger than `limit` bytes are not read (`cut = true`).
+fn render_untracked_patch(full: &Path, rel: &str, limit: usize) -> Option<RenderedUntracked> {
+    let meta = fs::symlink_metadata(full).ok()?;
+    let (content, mode) = if meta.file_type().is_symlink() {
+        let target = fs::read_link(full).ok()?;
+        (target.to_string_lossy().into_owned().into_bytes(), "120000")
+    } else if meta.is_file() {
+        if meta.len() as usize > limit {
+            let mut head = vec![0u8; 8000.min(meta.len() as usize)];
+            let binary = fs::File::open(full)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+                .map(|_| head.contains(&0))
+                .unwrap_or(false);
+            return Some(RenderedUntracked {
+                patch: Vec::new(),
+                lines: 0,
+                binary,
+                cut: true,
+                read_bytes: 0,
+            });
+        }
+        let bytes = fs::read(full).ok()?;
+        (bytes, untracked_file_mode(&meta))
+    } else {
+        return None;
+    };
+    let read_bytes = content.len();
+    let binary = content.iter().take(8000).any(|&b| b == 0);
+    let mut patch = format!("diff --git a/{rel} b/{rel}\nnew file mode {mode}\n").into_bytes();
+    if binary {
+        patch.extend_from_slice(format!("Binary files /dev/null and b/{rel} differ\n").as_bytes());
+        return Some(RenderedUntracked {
+            patch,
+            lines: 0,
+            binary: true,
+            cut: false,
+            read_bytes,
+        });
+    }
+    let lines = content.iter().filter(|&&b| b == b'\n').count() as u32
+        + u32::from(!content.is_empty() && !content.ends_with(b"\n"));
+    if lines > 0 {
+        patch.extend_from_slice(format!("--- /dev/null\n+++ b/{rel}\n").as_bytes());
+        let range = if lines == 1 {
+            "+1".to_string()
+        } else {
+            format!("+1,{lines}")
+        };
+        patch.extend_from_slice(format!("@@ -0,0 {range} @@\n").as_bytes());
+        for line in content.split_inclusive(|&b| b == b'\n') {
+            patch.push(b'+');
+            patch.extend_from_slice(line);
+        }
+        if !content.ends_with(b"\n") {
+            patch.extend_from_slice(b"\n\\ No newline at end of file\n");
+        }
+    }
+    Some(RenderedUntracked {
+        patch,
+        lines,
+        binary: false,
+        cut: false,
+        read_bytes,
+    })
+}
+
+#[cfg(unix)]
+fn untracked_file_mode(meta: &fs::Metadata) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+#[cfg(not(unix))]
+fn untracked_file_mode(_meta: &fs::Metadata) -> &'static str {
+    "100644"
+}
+
+/// Read-only snapshot of the working tree for `git diff <base> <tree>`: the tree OID plus the
+/// environment (`GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`)
+/// every follow-up git call must use to read its objects.
+pub struct ReadonlySnapshot {
+    pub tree: String,
+    pub env: Vec<(String, String)>,
+}
+
+impl ReadonlySnapshot {
+    pub fn env_refs(&self) -> Vec<(&str, &str)> {
+        self.env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+}
+
+struct SnapshotCacheEntry {
+    head: String,
+    index_mtime: Option<SystemTime>,
+    built: Instant,
+    tree: String,
+}
+
+type SnapshotSlot = Arc<tokio::sync::Mutex<Option<SnapshotCacheEntry>>>;
+
+/// Reuse a built snapshot tree for this long when HEAD and the real index are unchanged.
+const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Recreate the persistent snapshot index/object dir after this age so stray objects never pile up.
+const SNAPSHOT_DIR_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+fn snapshot_slots() -> &'static std::sync::Mutex<HashMap<PathBuf, SnapshotSlot>> {
+    static SLOTS: OnceLock<std::sync::Mutex<HashMap<PathBuf, SnapshotSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+async fn git_path_output(cwd: &Path, env: &LoginEnv, args: &[&str]) -> HubResult<PathBuf> {
+    let out = run_git_checked(cwd, env, args, GIT_DEFAULT_TIMEOUT, &[]).await?;
+    let p = PathBuf::from(out.trim());
+    Ok(if p.is_absolute() { p } else { cwd.join(p) })
+}
+
+/// Builds a snapshot tree of the working directory (tracked + untracked, honouring `.gitignore`)
+/// for read-only diffs. Unlike [`build_temp_snapshot_tree_in`] it:
+/// - keeps a persistent per-worktree temp index, so git's stat cache lets `add -A` rehash only
+///   changed files instead of the whole tree;
+/// - writes new blobs into a private object directory under `temp_dir` (the repo's objects are
+///   reachable as an alternate), so read-only diffs never add loose objects to the user's repo;
+/// - caches the resulting tree for [`SNAPSHOT_CACHE_TTL`] keyed by HEAD + real index mtime.
+pub async fn build_readonly_snapshot_tree(
+    cwd: &Path,
+    env: &LoginEnv,
+    temp_dir: &Path,
+) -> HubResult<ReadonlySnapshot> {
+    ensure_git_repo(cwd, env).await?;
+    let git_dir = git_path_output(cwd, env, &["rev-parse", "--git-dir"]).await?;
+    let common_dir = git_path_output(cwd, env, &["rev-parse", "--git-common-dir"]).await?;
+    let repo_objects =
+        fs::canonicalize(common_dir.join("objects")).unwrap_or_else(|_| common_dir.join("objects"));
+    let head = run_git(
+        cwd,
+        env,
+        &["rev-parse", "--verify", "-q", "HEAD"],
+        GIT_DEFAULT_TIMEOUT,
+        &[],
+    )
+    .await
+    .ok()
+    .filter(|o| o.success)
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .unwrap_or_default();
+    let index_mtime = fs::metadata(git_dir.join("index"))
+        .and_then(|m| m.modified())
+        .ok();
+
+    let key = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let slot = {
+        let mut slots = snapshot_slots().lock().unwrap();
+        Arc::clone(slots.entry(key.clone()).or_default())
+    };
+    let mut cached = slot.lock().await;
+    if let Some(entry) = cached.as_ref()
+        && entry.head == head
+        && entry.index_mtime == index_mtime
+        && entry.built.elapsed() < SNAPSHOT_CACHE_TTL
+    {
+        let tree = entry.tree.clone();
+        drop(cached);
+        return Ok(readonly_snapshot(
+            tree,
+            &snapshot_dir(temp_dir, &key),
+            &repo_objects,
+        ));
+    }
+
+    let dir = snapshot_dir(temp_dir, &key);
+    let stamp = dir.join("created");
+    let expired = fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age > SNAPSHOT_DIR_MAX_AGE);
+    if expired {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    let _ = crate::paths::create_private_dir(temp_dir);
+    crate::paths::create_private_dir(&dir.join("objects"))?;
+    if expired {
+        write_private_file(&stamp, b"")?;
+    }
+
+    let snap = readonly_snapshot(String::new(), &dir, &repo_objects);
+    let extra = snap.env_refs();
+    let head_file = dir.join("head");
+    let index_file = dir.join("index");
+    let last_head = fs::read_to_string(&head_file).unwrap_or_default();
+    if last_head != head || !index_file.exists() {
+        // HEAD moved (or first use): start from HEAD's tree so tracked-but-ignored files stay.
+        let _ = fs::remove_file(&index_file);
+        if !head.is_empty() {
+            run_git_checked(
+                cwd,
+                env,
+                &["read-tree", "HEAD"],
+                GIT_DEFAULT_TIMEOUT,
+                &extra,
+            )
+            .await?;
+        }
+        write_private_file(&head_file, head.as_bytes())?;
+    }
+    run_git_checked(cwd, env, &["add", "-A"], GIT_DEFAULT_TIMEOUT, &extra).await?;
+    let tree = run_git_checked(cwd, env, &["write-tree"], GIT_DEFAULT_TIMEOUT, &extra)
+        .await?
+        .trim()
+        .to_string();
+    *cached = Some(SnapshotCacheEntry {
+        head,
+        index_mtime,
+        built: Instant::now(),
+        tree: tree.clone(),
+    });
+    drop(cached);
+    Ok(readonly_snapshot(tree, &dir, &repo_objects))
+}
+
+fn snapshot_dir(temp_dir: &Path, key: &Path) -> PathBuf {
+    let digest = sha256_hex(key.to_string_lossy().as_bytes());
+    temp_dir.join(format!("rdhub-snap-{}", &digest[..16]))
+}
+
+fn readonly_snapshot(tree: String, dir: &Path, repo_objects: &Path) -> ReadonlySnapshot {
+    ReadonlySnapshot {
+        tree,
+        env: vec![
+            (
+                "GIT_INDEX_FILE".to_string(),
+                dir.join("index").to_string_lossy().into_owned(),
+            ),
+            (
+                "GIT_OBJECT_DIRECTORY".to_string(),
+                dir.join("objects").to_string_lossy().into_owned(),
+            ),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_string(),
+                repo_objects.to_string_lossy().into_owned(),
+            ),
+        ],
+    }
 }
 
 /// Computes `DiffScope::Branch` merge-base ref against explicit base or common default branch.
@@ -646,7 +1398,9 @@ pub async fn build_git_draft_prompt_in(
     temp_dir: &Path,
 ) -> HubResult<Option<String>> {
     ensure_git_repo(cwd, env).await?;
-    let tree = build_temp_snapshot_tree_in(cwd, env, temp_dir).await?;
+    let snap = build_readonly_snapshot_tree(cwd, env, temp_dir).await?;
+    let tree = snap.tree.clone();
+    let snap_env = snap.env_refs();
     let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     let has_head = has_head_commit(cwd, env).await;
     let base = if has_head { "HEAD" } else { empty_tree };
@@ -656,7 +1410,7 @@ pub async fn build_git_draft_prompt_in(
         env,
         &["diff", "--no-color", "-U3", base, &tree, "--"],
         GIT_DEFAULT_TIMEOUT,
-        &[],
+        &snap_env,
     )
     .await?;
     if !diff_out.success {
@@ -749,7 +1503,9 @@ pub async fn draft_commit_message_in(
     temp_dir: &Path,
 ) -> HubResult<GitDraftResult> {
     ensure_git_repo(cwd, env).await?;
-    let tree = build_temp_snapshot_tree_in(cwd, env, temp_dir).await?;
+    let snap = build_readonly_snapshot_tree(cwd, env, temp_dir).await?;
+    let tree = snap.tree.clone();
+    let snap_env = snap.env_refs();
     let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     let base = if has_head_commit(cwd, env).await {
         "HEAD"
@@ -761,7 +1517,7 @@ pub async fn draft_commit_message_in(
         env,
         &["diff", "--numstat", base, &tree, "--"],
         GIT_DEFAULT_TIMEOUT,
-        &[],
+        &snap_env,
     )
     .await?;
     let status = run_git_checked(
@@ -769,7 +1525,7 @@ pub async fn draft_commit_message_in(
         env,
         &["diff", "--name-status", base, &tree, "--"],
         GIT_DEFAULT_TIMEOUT,
-        &[],
+        &snap_env,
     )
     .await?;
     let files = merge_numstat_and_status(&numstat, &status);
@@ -1364,6 +2120,8 @@ pub fn merge_numstat_and_status(numstat: &str, name_status: &str) -> Vec<GitDiff
             added,
             removed,
             binary,
+            patch: None,
+            patch_omitted: None,
         });
     }
     out

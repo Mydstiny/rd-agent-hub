@@ -1648,6 +1648,20 @@
         "op": {
           "type": "string"
         },
+        "patch": {
+          "description": "Inline unified patch text (only with `allPatches: true`; absent for binary files).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "patchOmitted": {
+          "description": "`true` when the patch was left out because the response patch budget ran out or the single file was too large (only with `allPatches: true`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         },
@@ -1665,6 +1679,13 @@
         "sid"
       ],
       "properties": {
+        "allPatches": {
+          "description": "When `true` and `path` is absent, every text file in `files` carries its unified `-U3` patch inline (`GitDiffFile.patch`) so clients need a single round trip. Patches share a total budget of [`crate::MAX_ALL_PATCHES_BYTES`]; files beyond it keep their stats, get `patchOmitted: true`, and the result reports `truncated: true`. Ignored when `path` is set.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "path": {
           "type": [
             "string",
@@ -1709,7 +1730,17 @@
           ]
         },
         "truncated": {
+          "description": "Single-path mode: the patch blob was cut at 2 MiB. `allPatches` mode: at least one patch was omitted for budget, or the untracked file list was capped (see `untrackedTotal`).",
           "type": "boolean"
+        },
+        "untrackedTotal": {
+          "description": "Total number of untracked files when the listed untracked files were capped at [`crate::MAX_UNTRACKED_LISTED`]; absent when every untracked file is listed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
         }
       }
     },
@@ -1889,6 +1920,22 @@
             "string",
             "null"
           ]
+        },
+        "truncated": {
+          "description": "`true` when `files` lists only the first [`crate::MAX_UNTRACKED_LISTED`] untracked files.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "untrackedTotal": {
+          "description": "Total number of untracked files when the untracked listing was capped.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
         },
         "worktree": {
           "anyOf": [

@@ -5,10 +5,10 @@ use crate::checkpoints::{
 use crate::error::{HubError, HubResult};
 use crate::fs_service::{fs_list, fs_read, fs_search};
 use crate::git::{
-    build_git_draft_prompt_in, build_temp_snapshot_tree_in, changed_rel_paths, collect_git_state,
-    compute_diff_between_refs, compute_session_change, draft_commit_message_in, ensure_git_repo,
-    git_commit, git_pr, git_push, has_head_commit, is_git_repo, resolve_branch_merge_base,
-    sanitize_oneshot_commit_message,
+    build_git_draft_prompt_in, build_readonly_snapshot_tree, changed_rel_paths, collect_git_state,
+    compute_diff_between_refs, compute_session_change, compute_worktree_diff,
+    draft_commit_message_in, ensure_git_repo, git_commit, git_pr, git_push, has_head_commit,
+    is_git_repo, resolve_branch_merge_base, sanitize_oneshot_commit_message,
 };
 use crate::paths::resolve_within_roots;
 use crate::runtime::{HubRuntime, RequestContext};
@@ -117,15 +117,25 @@ impl HubRuntime {
         ensure_git_repo(&cwd, &env).await?;
 
         let temp_dir = self.paths.temp_dir();
+        let all_patches = params.all_patches.unwrap_or(false) && params.path.is_none();
         let (base_ref, target_ref) = match params.scope {
             DiffScope::Uncommitted => {
+                // Live working-tree diff: no snapshot tree, no objects written to the repo.
                 let base = if has_head_commit(&cwd, &env).await {
                     "HEAD".to_string()
                 } else {
                     EMPTY_TREE_OID.to_string()
                 };
-                let target = build_temp_snapshot_tree_in(&cwd, &env, &temp_dir).await?;
-                (base, target)
+                return compute_worktree_diff(
+                    &cwd,
+                    &env,
+                    &base,
+                    params.path.as_deref(),
+                    all_patches,
+                    &self.blobs,
+                    &self.db,
+                )
+                .await;
             }
             DiffScope::Turn => {
                 let turn_id = match params.turn {
@@ -145,8 +155,11 @@ impl HubRuntime {
                     )
                 })?;
                 let target = match end_cp {
-                    Some(c) => c.commit_sha,
-                    None => build_temp_snapshot_tree_in(&cwd, &env, &temp_dir).await?,
+                    Some(c) => (c.commit_sha, None),
+                    None => {
+                        let snap = build_readonly_snapshot_tree(&cwd, &env, &temp_dir).await?;
+                        (snap.tree.clone(), Some(snap))
+                    }
                 };
                 (start_sha, target)
             }
@@ -154,10 +167,12 @@ impl HubRuntime {
                 let base =
                     resolve_branch_merge_base(&cwd, &env, wt.as_ref().map(|w| w.base.as_str()))
                         .await?;
-                let target = build_temp_snapshot_tree_in(&cwd, &env, &temp_dir).await?;
-                (base, target)
+                let snap = build_readonly_snapshot_tree(&cwd, &env, &temp_dir).await?;
+                (base, (snap.tree.clone(), Some(snap)))
             }
         };
+        let (target_ref, snapshot) = target_ref;
+        let extra_env = snapshot.as_ref().map(|s| s.env_refs()).unwrap_or_default();
 
         compute_diff_between_refs(
             &cwd,
@@ -165,6 +180,8 @@ impl HubRuntime {
             &base_ref,
             &target_ref,
             params.path.as_deref(),
+            all_patches,
+            &extra_env,
             &self.blobs,
             &self.db,
         )

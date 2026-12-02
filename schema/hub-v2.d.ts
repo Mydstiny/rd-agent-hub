@@ -301,11 +301,14 @@ export interface GitDiffFile {
   added: number;
   binary: boolean;
   op: string;
+  patch?: string;
+  patchOmitted?: boolean;
   path: string;
   removed: number;
 }
 
 export interface GitDiffParams {
+  allPatches?: boolean;
   path?: string;
   scope: DiffScope;
   sid: string;
@@ -316,6 +319,7 @@ export interface GitDiffResult {
   files: GitDiffFile[];
   patch?: BlobRef;
   truncated: boolean;
+  untrackedTotal?: number;
 }
 
 export interface GitDraftResult {
@@ -359,6 +363,8 @@ export interface GitState {
   files: GitFile[];
   pr?: GitPr;
   remote?: string;
+  truncated?: boolean;
+  untrackedTotal?: number;
   worktree?: GitWorktree;
 }
 
