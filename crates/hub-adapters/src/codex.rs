@@ -2866,35 +2866,12 @@ fn codex_turn_context_config(payload: &Value, defaults: &CodexUserDefaults) -> S
 
 /// Latest `turn_context` config from the last 512 KB of a rollout file (with head fallback).
 fn codex_rollout_tail_config(path: &Path, defaults: &CodexUserDefaults) -> Option<SessionConfig> {
-    use std::io::{Read, Seek, SeekFrom};
     let is_zst = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"));
-    if !is_zst
-        && let Ok(mut f) = std::fs::File::open(path)
-        && let Ok(meta) = f.metadata()
-    {
-        const TAIL: u64 = 512 * 1024;
-        let len = meta.len();
-        let start = len.saturating_sub(TAIL);
-        if f.seek(SeekFrom::Start(start)).is_ok() {
-            let mut buf = Vec::with_capacity((len - start) as usize);
-            if f.read_to_end(&mut buf).is_ok() {
-                let text = String::from_utf8_lossy(&buf);
-                for line in text.lines().rev() {
-                    if !line.contains("\"turn_context\"") {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(line)
-                        && v.get("type").and_then(Value::as_str) == Some("turn_context")
-                        && let Some(p) = v.get("payload")
-                    {
-                        return Some(codex_turn_context_config(p, defaults));
-                    }
-                }
-            }
-        }
+    if !is_zst && let Some(cfg) = codex_rollout_latest_config(path, defaults) {
+        return Some(cfg);
     }
     let lines = read_jsonl_or_zstd_head(path, 64).ok()?;
     for v in lines.iter().rev() {
@@ -2905,6 +2882,95 @@ fn codex_rollout_tail_config(path: &Path, defaults: &CodexUserDefaults) -> Optio
         }
     }
     None
+}
+
+/// The session's current settings, read backwards from the end of the rollout. A single running turn can write
+/// hundreds of MB of tool output after its `turn_context`, so the scan walks back chunk by chunk until it finds one
+/// (a fixed tail window fell back to the first turn's model). `thread_settings_applied` events written after that
+/// `turn_context` (a model or effort switch mid-turn) override its model, effort and service tier.
+fn codex_rollout_latest_config(path: &Path, defaults: &CodexUserDefaults) -> Option<SessionConfig> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: u64 = 4 * 1024 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut end = len;
+    // Bytes of a line cut at the chunk boundary, carried into the next (earlier) chunk.
+    let mut carry: Vec<u8> = Vec::new();
+    let mut settings: Option<Value> = None;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; (end - start) as usize];
+        f.read_exact(&mut buf).ok()?;
+        buf.extend_from_slice(&carry);
+        // Everything before the first newline may be the tail of a line that starts in the previous chunk.
+        let cut = if start > 0 {
+            buf.iter()
+                .position(|&c| c == b'\n')
+                .map_or(buf.len(), |i| i + 1)
+        } else {
+            0
+        };
+        carry = buf[..cut].to_vec();
+        for line in buf[cut..].split(|&c| c == b'\n').rev() {
+            // Settings lines are small; tool output lines can be many MB and are skipped unread.
+            if line.len() > 512 * 1024 {
+                continue;
+            }
+            let is_ctx = contains_bytes(line, b"\"turn_context\"");
+            let is_settings = !is_ctx && contains_bytes(line, b"thread_settings_applied");
+            if !is_ctx && !is_settings {
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if is_ctx
+                && v.get("type").and_then(Value::as_str) == Some("turn_context")
+                && let Some(p) = v.get("payload")
+            {
+                let mut cfg = codex_turn_context_config(p, defaults);
+                if let Some(ts) = settings.as_ref() {
+                    apply_codex_thread_settings(&mut cfg, ts);
+                }
+                return Some(cfg);
+            }
+            if is_settings
+                && settings.is_none()
+                && v.pointer("/payload/type").and_then(Value::as_str)
+                    == Some("thread_settings_applied")
+                && let Some(ts) = v.pointer("/payload/thread_settings")
+            {
+                settings = Some(ts.clone());
+            }
+        }
+        end = start;
+    }
+    // No turn_context at all: settings alone still name the model.
+    settings.map(|ts| codex_turn_context_config(&ts, defaults))
+}
+
+fn apply_codex_thread_settings(cfg: &mut SessionConfig, ts: &Value) {
+    let text = |k: &str| {
+        ts.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    if let Some(m) = text("model") {
+        cfg.model = Some(m);
+    }
+    if let Some(e) = text("reasoning_effort").or_else(|| text("effort")) {
+        cfg.effort = Some(e);
+    }
+    if let Some(t) = text("service_tier") {
+        cfg.fast = Some(t.eq_ignore_ascii_case("fast"));
+    }
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 fn parse_codex_thread_meta(
@@ -3614,6 +3680,39 @@ fn parse_codex_thread_read_items(res: &Value, _native_id: &str) -> Vec<Item> {
         }
     }
     items
+}
+
+#[cfg(test)]
+mod rollout_config_tests {
+    #[test]
+    fn latest_settings_win_even_after_many_mb_of_output() {
+        let dir = std::env::temp_dir().join(format!("rd-hub-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-x.jsonl");
+        let mut text = String::new();
+        let line = |v: serde_json::Value| format!("{v}\n");
+        text += &line(serde_json::json!({"type":"turn_context","payload":{
+            "model":"gpt-6.1-terra","effort":"high","approval_policy":"on-request"}}));
+        // A turn's worth of tool output well past any fixed tail window.
+        let filler = "x".repeat(300 * 1024);
+        for _ in 0..40 {
+            text += &line(serde_json::json!({"type":"response_item","payload":{
+                "type":"custom_tool_call_output","output": filler}}));
+        }
+        text += &line(
+            serde_json::json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+            "thread_settings":{"model":"gpt-6.2-astra","reasoning_effort":"ultra","service_tier":"default"}}}),
+        );
+        text += &line(serde_json::json!({"type":"response_item","payload":{
+            "type":"custom_tool_call_output","output": filler}}));
+        std::fs::write(&path, text).unwrap();
+        let cfg =
+            super::codex_rollout_tail_config(&path, &super::CodexUserDefaults::default()).unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(cfg.effort.as_deref(), Some("ultra"));
+        assert_eq!(cfg.fast, Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
