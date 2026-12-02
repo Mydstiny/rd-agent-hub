@@ -46,7 +46,11 @@ export async function listenEvent<T>(
 }
 
 export const ipc = {
-  hubSnapshot: () => call<HubSnapshotDto>('hub_snapshot'),
+  /** `preferCached`: return the Hub's last snapshot instantly; a fresh one follows as `hub-snapshot`. */
+  hubSnapshot: (preferCached = false) =>
+    call<HubSnapshotDto>('hub_snapshot', preferCached ? { preferCached: true } : undefined),
+  /** Tells the Hub the page is listening and painted, so it can reveal the popover window. */
+  popoverUiReady: () => call<void>('popover_ui_ready'),
   hubStorageStats: () => call<StorageStatsDto>('hub_storage_stats'),
   clearHubCache: () => call<ClearCacheDto>('clear_hub_cache'),
   startQrPair: () => call<QrPairDto>('start_qr_pair'),

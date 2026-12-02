@@ -17,6 +17,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State};
 use tauri_plugin_autostart::ManagerExt;
 
+#[derive(Clone)]
 pub struct AppHubState {
     pub runtime: Arc<HubRuntime>,
     pub started_at: Instant,
@@ -24,6 +25,10 @@ pub struct AppHubState {
     pub in_modal_dialog: Arc<AtomicBool>,
     pub update_info: Arc<RwLock<Option<UpdateInfoDto>>>,
     pub autostart_enabled: Arc<AtomicBool>,
+    /// Last snapshot built for the popover, returned instantly when the panel opens.
+    pub snapshot_cache: Arc<Mutex<Option<HubSnapshotDto>>>,
+    /// A background snapshot refresh is in flight (coalesces open storms).
+    pub snapshot_refreshing: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -467,17 +472,52 @@ fn emit_state_changed(app: &AppHandle) {
     let _ = app.emit("hub-state-changed", ());
 }
 
+/// Builds a fresh snapshot and stores it as the cached copy.
+pub async fn build_and_cache_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, String> {
+    let snap = build_snapshot(state).await?;
+    *state.snapshot_cache.lock().unwrap() = Some(snap.clone());
+    Ok(snap)
+}
+
+/// `preferCached: true` (panel open / first paint) returns the last built snapshot immediately
+/// and refreshes it in the background, delivering the fresh copy through the `hub-snapshot`
+/// event. Without it (after user actions) the snapshot is always built fresh.
 #[tauri::command]
 pub async fn hub_snapshot(
     app: AppHandle,
     state: State<'_, AppHubState>,
+    prefer_cached: Option<bool>,
 ) -> Result<HubSnapshotDto, String> {
     // Re-read the login item every time the panel asks: the user may have removed it in System
     // Settings → General → Login Items (or Task Manager → Startup apps) behind our back.
     if let Ok(enabled) = app.autolaunch().is_enabled() {
         state.autostart_enabled.store(enabled, Ordering::Relaxed);
     }
-    build_snapshot(&state).await
+    if prefer_cached.unwrap_or(false) {
+        let cached = state.snapshot_cache.lock().unwrap().clone();
+        if let Some(mut snap) = cached {
+            snap.autostart_enabled = state.autostart_enabled.load(Ordering::Relaxed);
+            if !state.snapshot_refreshing.swap(true, Ordering::SeqCst) {
+                let st: AppHubState = (*state).clone();
+                let app_bg = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let fresh = build_and_cache_snapshot(&st).await;
+                    st.snapshot_refreshing.store(false, Ordering::SeqCst);
+                    if let Ok(fresh) = fresh {
+                        let _ = app_bg.emit("hub-snapshot", fresh);
+                    }
+                });
+            }
+            return Ok(snap);
+        }
+    }
+    build_and_cache_snapshot(&state).await
+}
+
+/// The popover page registered its listeners and rendered its first snapshot: reveal it now.
+#[tauri::command]
+pub fn popover_ui_ready(app: AppHandle) {
+    crate::popover_ui_became_ready(&app);
 }
 
 /// On-demand asynchronous storage stats command (avoids recursive disk scans during regular snapshots; P1-21).

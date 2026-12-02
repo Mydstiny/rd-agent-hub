@@ -85,6 +85,7 @@
   let unlistenNav: (() => void) | null = null;
   let unlistenShown: (() => void) | null = null;
   let unlistenHiding: (() => void) | null = null;
+  let unlistenSnapshot: (() => void) | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -156,22 +157,35 @@
     }, delay * 1000);
   }
 
-  async function refreshSnapshot() {
-    if (!isTauriEnv()) return;
-    try {
-      const snap = await ipc.hubSnapshot();
-      snapshot = snap;
-      loadError = null;
-      retryAttempt = 0;
-      if (retryTimer) clearTimeout(retryTimer);
-      applyConfigLocale(snap.language);
-      if (!onboardingInitialized) {
-        onboardingInitialized = true;
-        // Align first-run condition with Rust: devices.length === 0 || roots.length === 0 (P1-20).
-        if (!onboardingDismissed && (snap.devices.length === 0 || snap.roots.length === 0)) {
-          onboardingActive = true;
-        }
+  function applySnapshot(snap: HubSnapshotDto) {
+    snapshot = snap;
+    loadError = null;
+    retryAttempt = 0;
+    if (retryTimer) clearTimeout(retryTimer);
+    applyConfigLocale(snap.language);
+    if (!onboardingInitialized) {
+      onboardingInitialized = true;
+      // Align first-run condition with Rust: devices.length === 0 || roots.length === 0 (P1-20).
+      if (!onboardingDismissed && (snap.devices.length === 0 || snap.roots.length === 0)) {
+        onboardingActive = true;
       }
+    }
+  }
+
+  /**
+   * True between a `preferCached` read and its background `hub-snapshot` delivery. Any fresh read
+   * clears it, so a background copy that was built before a user action never overwrites it.
+   */
+  let acceptBackgroundSnapshot = false;
+
+  async function refreshSnapshot(preferCached = false) {
+    if (!isTauriEnv()) return;
+    acceptBackgroundSnapshot = preferCached;
+    try {
+      const snap = await ipc.hubSnapshot(preferCached);
+      // A cached copy loses to anything newer that already arrived (background or fresh read).
+      if (preferCached && !acceptBackgroundSnapshot && snapshot) return;
+      applySnapshot(snap);
     } catch (e) {
       if (!snapshot) {
         // Nothing to show yet: leave "Connecting…" for an error state with retry + backoff.
@@ -333,14 +347,38 @@
     }
   }
 
+  function startTick() {
+    if (tickTimer) return;
+    nowMs = Date.now();
+    tickTimer = setInterval(() => {
+      nowMs = Date.now();
+    }, 1000);
+  }
+
+  function stopTick() {
+    if (tickTimer) clearInterval(tickTimer);
+    tickTimer = null;
+  }
+
   onMount(async () => {
     void detectMaterial();
-    playEnter();
-    unlistenShown = await listenEvent('hub-popover-shown', () => playEnter());
-    unlistenHiding = await listenEvent('hub-popover-hiding', () => playExit());
-    await refreshSnapshot();
+    // Register every listener before the first snapshot so no Hub event is missed, then tell the
+    // Hub we are ready: it keeps a freshly created window hidden until then (400 ms fallback).
+    unlistenShown = await listenEvent('hub-popover-shown', () => {
+      startTick();
+      playEnter();
+    });
+    unlistenHiding = await listenEvent('hub-popover-hiding', () => {
+      stopTick();
+      playExit();
+    });
     unlistenState = await listenEvent('hub-state-changed', () => {
       void refreshSnapshot();
+    });
+    unlistenSnapshot = await listenEvent<HubSnapshotDto>('hub-snapshot', (snap) => {
+      if (!acceptBackgroundSnapshot) return;
+      acceptBackgroundSnapshot = false;
+      applySnapshot(snap);
     });
     unlistenNav = await listenEvent<string>('hub-navigate-tab', (tab) => {
       if (tab === 'overview' || tab === 'pair' || tab === 'devices' || tab === 'settings') {
@@ -348,9 +386,11 @@
         switchTab(tab);
       }
     });
-    tickTimer = setInterval(() => {
-      nowMs = Date.now();
-    }, 1000);
+    await refreshSnapshot(true);
+    await tick();
+    if (isTauriEnv()) void ipc.popoverUiReady().catch(() => {});
+    playEnter();
+    startTick();
   });
 
   onDestroy(() => {
@@ -358,7 +398,8 @@
     unlistenNav?.();
     unlistenShown?.();
     unlistenHiding?.();
-    if (tickTimer) clearInterval(tickTimer);
+    unlistenSnapshot?.();
+    stopTick();
     if (toastTimer) clearTimeout(toastTimer);
     if (copiedTimer) clearTimeout(copiedTimer);
     if (retryTimer) clearTimeout(retryTimer);

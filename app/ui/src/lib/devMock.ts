@@ -264,6 +264,9 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case 'set_texthelper_enabled':
       snapshot.texthelper.enabled = Boolean(args.enabled);
       return null;
+    case 'set_global_cap':
+      snapshot.globalCap = String(args.cap) as typeof snapshot.globalCap;
+      return null;
     case 'set_discovery_pairing':
       snapshot.discoveryPairing = Boolean(args.enabled);
       return null;

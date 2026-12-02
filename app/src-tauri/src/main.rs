@@ -29,7 +29,12 @@ const POPOVER_LABEL: &str = "popover";
 const POPOVER_WIDTH_LOGICAL: f64 = 388.0;
 const POPOVER_HEIGHT_LOGICAL: f64 = 600.0;
 const POPOVER_CORNER_RADIUS: f64 = 18.0;
-const IDLE_WEBVIEW_DESTROY_SECS: u64 = 60;
+/// After the popover WebView is created, wait at most this long for the page's `popover_ui_ready`
+/// before showing the window anyway, so a slow first paint never leaves the panel hidden.
+const POPOVER_READY_FALLBACK_MS: u64 = 400;
+/// Delay before pre-creating the hidden popover WebView after launch (normal / silent login).
+const POPOVER_PREWARM_DELAY_SECS: u64 = 3;
+const POPOVER_PREWARM_DELAY_SILENT_SECS: u64 = 20;
 /// Popover open fade (spec 03-hub §16.2: 160 ms ease-out in, 120 ms ease-in out).
 const POPOVER_FADE_IN_MS: u64 = 160;
 const POPOVER_FADE_OUT_MS: u64 = 120;
@@ -41,6 +46,10 @@ static POPOVER_FADE_GEN: AtomicU64 = AtomicU64::new(0);
 static POPOVER_HIDING: AtomicBool = AtomicBool::new(false);
 /// Last alpha written to the native window, as `f64` bits, so a reversed fade starts where it is.
 static POPOVER_ALPHA_BITS: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
+/// The current popover WebView has signalled `popover_ui_ready` (listeners + first snapshot).
+static POPOVER_UI_READY: AtomicBool = AtomicBool::new(false);
+/// A reveal was requested before the page was ready; whoever clears it first shows the window.
+static POPOVER_REVEAL_PENDING: AtomicBool = AtomicBool::new(false);
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 
 #[derive(Clone)]
@@ -49,7 +58,6 @@ struct PopoverLifecycle {
     show_window_on_start: bool,
     in_modal_dialog: Arc<AtomicBool>,
     hide_gen: Arc<AtomicU64>,
-    tokio_rt: Arc<tokio::runtime::Runtime>,
 }
 
 #[cfg(target_os = "linux")]
@@ -330,8 +338,45 @@ fn animate_popover_alpha(
     });
 }
 
-/// Shows and focuses the popover with the open fade, reversing a fade-out that is still running.
+/// Shows the popover once its page is ready. A freshly created WebView is kept hidden until the
+/// page calls `popover_ui_ready` (or [`POPOVER_READY_FALLBACK_MS`] passes), so the user never sees
+/// a blank or "Connecting…" panel fade in.
 fn reveal_popover(win: &WebviewWindow) {
+    if POPOVER_UI_READY.load(Ordering::SeqCst) {
+        reveal_popover_now(win);
+        return;
+    }
+    if POPOVER_REVEAL_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let win = win.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(POPOVER_READY_FALLBACK_MS));
+        let w = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if POPOVER_REVEAL_PENDING.swap(false, Ordering::SeqCst) {
+                tracing::debug!("popover ui-ready timed out; revealing anyway");
+                reveal_popover_now(&w);
+            }
+        });
+    });
+}
+
+/// Called by the `popover_ui_ready` command: marks the page ready and performs a pending reveal.
+pub(crate) fn popover_ui_became_ready(app: &AppHandle) {
+    POPOVER_UI_READY.store(true, Ordering::SeqCst);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if POPOVER_REVEAL_PENDING.swap(false, Ordering::SeqCst)
+            && let Some(win) = handle.get_webview_window(POPOVER_LABEL)
+        {
+            reveal_popover_now(&win);
+        }
+    });
+}
+
+/// Shows and focuses the popover with the open fade, reversing a fade-out that is still running.
+fn reveal_popover_now(win: &WebviewWindow) {
     POPOVER_HIDING.store(false, Ordering::SeqCst);
     if !win.is_visible().unwrap_or(false) {
         set_popover_alpha(win, 0.0);
@@ -361,30 +406,8 @@ fn popover_is_open(win: &WebviewWindow) -> bool {
     win.is_visible().unwrap_or(false) && !POPOVER_HIDING.load(Ordering::SeqCst)
 }
 
-fn schedule_idle_destroy(app: &AppHandle, life: &PopoverLifecycle) {
-    if life.window_fallback_mode || life.show_window_on_start {
-        return;
-    }
-    let epoch = life.hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let app_clone = app.clone();
-    let hide_gen = Arc::clone(&life.hide_gen);
-    let in_modal = Arc::clone(&life.in_modal_dialog);
-    life.tokio_rt.spawn(async move {
-        tokio::time::sleep(Duration::from_secs(IDLE_WEBVIEW_DESTROY_SECS)).await;
-        if hide_gen.load(Ordering::SeqCst) != epoch || in_modal.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(win) = app_clone.get_webview_window(POPOVER_LABEL)
-            && !win.is_visible().unwrap_or(false)
-        {
-            let _ = win.destroy();
-        }
-    });
-}
-
-fn attach_popover_handlers(win: &WebviewWindow, app: &AppHandle, life: &PopoverLifecycle) {
+fn attach_popover_handlers(win: &WebviewWindow, life: &PopoverLifecycle) {
     let win_clone = win.clone();
-    let app_clone = app.clone();
     let life_clone = life.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::Focused(false) => {
@@ -393,13 +416,11 @@ fn attach_popover_handlers(win: &WebviewWindow, app: &AppHandle, life: &PopoverL
                 && !life_clone.in_modal_dialog.load(Ordering::SeqCst)
             {
                 begin_hide_popover(&win_clone);
-                schedule_idle_destroy(&app_clone, &life_clone);
             }
         }
         WindowEvent::CloseRequested { api, .. } if !life_clone.window_fallback_mode => {
             api.prevent_close();
             begin_hide_popover(&win_clone);
-            schedule_idle_destroy(&app_clone, &life_clone);
         }
         _ => {}
     });
@@ -601,10 +622,12 @@ fn ensure_popover_window(app: &AppHandle, life: &PopoverLifecycle) -> Option<Web
         builder = builder.transparent(false);
     }
 
+    // A new page must signal `popover_ui_ready` before the window is revealed.
+    POPOVER_UI_READY.store(false, Ordering::SeqCst);
     match builder.build() {
         Ok(win) => {
             apply_popover_vibrancy(&win, life.window_fallback_mode);
-            attach_popover_handlers(&win, app, life);
+            attach_popover_handlers(&win, life);
             Some(win)
         }
         Err(e) => {
@@ -619,10 +642,10 @@ fn toggle_popover(app: &AppHandle, life: &PopoverLifecycle, anchor: Option<(f64,
         && popover_is_open(&win)
     {
         begin_hide_popover(&win);
-        schedule_idle_destroy(app, life);
         return;
     }
-    // Cancel any pending idle destroy and show (recreating WebView on demand if destroyed).
+    // The WebView stays alive once created (see `ensure_popover_window`); recreate on demand only
+    // if it is missing (never created yet, or closed by the system).
     life.hide_gen.fetch_add(1, Ordering::SeqCst);
     if let Some(win) = ensure_popover_window(app, life) {
         if life.window_fallback_mode {
@@ -760,6 +783,8 @@ fn main() {
         in_modal_dialog: Arc::clone(&in_modal_dialog),
         update_info: Arc::clone(&update_info_shared),
         autostart_enabled: Arc::clone(&autostart_shared),
+        snapshot_cache: Arc::new(Mutex::new(None)),
+        snapshot_refreshing: Arc::new(AtomicBool::new(false)),
     };
 
     let monitor_rt = Arc::clone(&hub_runtime);
@@ -833,6 +858,7 @@ fn main() {
             commands::hide_popover,
             commands::resize_popover,
             commands::popover_material,
+            commands::popover_ui_ready,
             commands::quit_app,
         ])
         .setup(move |app| {
@@ -896,7 +922,6 @@ fn main() {
                 show_window_on_start,
                 in_modal_dialog: Arc::clone(&in_modal_for_setup),
                 hide_gen: Arc::clone(&hide_gen_for_setup),
-                tokio_rt: Arc::clone(&monitor_tokio_bg),
             };
             *single_instance_life.lock().unwrap() = Some(life.clone());
 
@@ -1014,6 +1039,28 @@ fn main() {
                 tracing::info!(
                     "starting in the menu bar only (silent={launched_silently}, first_run={is_first_run})"
                 );
+                if !final_life.window_fallback_mode {
+                    // Pre-create the hidden popover WebView (and a cached snapshot) shortly after
+                    // launch so the first tray click does not cold-start WKWebView on the main thread.
+                    let delay = if launched_silently {
+                        POPOVER_PREWARM_DELAY_SILENT_SECS
+                    } else {
+                        POPOVER_PREWARM_DELAY_SECS
+                    };
+                    let handle_warm = app.handle().clone();
+                    let life_warm = final_life.clone();
+                    let state_warm: AppHubState = (*app.state::<AppHubState>()).clone();
+                    monitor_tokio_bg.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        let _ = commands::build_and_cache_snapshot(&state_warm).await;
+                        let handle_main = handle_warm.clone();
+                        let _ = handle_warm.run_on_main_thread(move || {
+                            if handle_main.get_webview_window(POPOVER_LABEL).is_none() {
+                                let _ = ensure_popover_window(&handle_main, &life_warm);
+                            }
+                        });
+                    });
+                }
             }
 
             // Event-driven background monitor: zero 900ms polling! Driven by `HubRuntime::subscribe_ui_updates()`,
