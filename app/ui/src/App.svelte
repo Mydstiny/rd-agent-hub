@@ -721,24 +721,24 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 14px 8px;
-    gap: 10px;
+    padding: 14px 16px 10px;
+    gap: 12px;
     flex-shrink: 0;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     min-width: 0;
   }
 
   .brand-mark {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: var(--primary-bg);
-    color: var(--primary-fg);
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: var(--ink);
+    color: var(--on-ink);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -753,17 +753,17 @@
   }
 
   .brand-title {
-    font-size: 13.5px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    font-size: var(--fs-title);
+    font-weight: var(--fw-semibold);
+    letter-spacing: -0.012em;
     line-height: 1.2;
     color: var(--text-1);
   }
 
   .brand-sub {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
-    line-height: 1.25;
+    line-height: 1.3;
   }
 
   .top-actions {
@@ -773,13 +773,16 @@
   }
 
   .paused-btn {
-    background: var(--warn-soft);
-    color: var(--warn);
+    background: var(--ink);
+    color: var(--on-ink);
+  }
+  .paused-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 86%, transparent);
+    color: var(--on-ink);
   }
 
   .nav-wrap {
-    padding: 2px 14px 8px;
-    border-bottom: 0.5px solid var(--divider);
+    padding: 2px 16px 4px;
     flex-shrink: 0;
   }
 
@@ -787,7 +790,7 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    padding: 9px 11px;
+    padding: 10px 12px;
     border-radius: var(--radius-md);
     font-size: var(--fs-footnote);
   }
@@ -797,9 +800,9 @@
     border: 0.5px solid color-mix(in srgb, var(--err) 30%, transparent);
   }
   .banner.info {
-    background: var(--accent-soft);
-    color: var(--accent);
-    border: 0.5px solid var(--accent-border);
+    background: var(--card);
+    color: var(--text-1);
+    border: 0.5px solid var(--border);
   }
   .banner-body {
     flex: 1;
@@ -810,8 +813,8 @@
     line-height: 1.3;
   }
   .banner-sub {
-    font-size: var(--fs-micro);
-    opacity: 0.9;
+    font-size: var(--fs-caption);
+    opacity: 0.85;
     margin-top: 2px;
   }
 
@@ -820,12 +823,12 @@
     flex: 1;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 2px 14px 16px;
+    gap: 12px;
+    padding: 2px 16px 16px;
   }
   .sk-nav {
-    height: 30px;
-    border-radius: var(--radius-md);
+    height: 32px;
+    border-radius: var(--radius-full);
     margin-bottom: 4px;
   }
   .sk-hero {
@@ -881,31 +884,32 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 0 28px 24px;
+    padding: 0 32px 32px;
     text-align: center;
     animation: rise var(--dur-std) var(--ease-out) both;
   }
   .load-error-icon {
-    width: 40px;
-    height: 40px;
-    border-radius: 11px;
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: var(--err-soft);
-    color: var(--err);
-    margin-bottom: 2px;
+    background: var(--surface);
+    color: var(--text-2);
+    margin-bottom: 4px;
   }
   .load-error-title {
-    font-size: var(--fs-title);
-    font-weight: 600;
+    font-size: var(--fs-display);
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
   }
   .load-error-sub {
     font-size: var(--fs-footnote);
     color: var(--text-2);
-    line-height: 1.4;
-    margin-bottom: 4px;
+    line-height: 1.45;
+    margin-bottom: 8px;
+    max-width: 280px;
   }
   .load-error-hint {
     font-size: var(--fs-caption);
@@ -919,16 +923,16 @@
 
   .floating-toast {
     position: absolute;
-    left: 14px;
-    right: 14px;
-    bottom: 12px;
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
     display: flex;
     align-items: center;
-    gap: 7px;
-    padding: 8px 11px;
-    border-radius: 10px;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
     font-size: var(--fs-footnote);
-    font-weight: 500;
+    font-weight: var(--fw-medium);
     line-height: 1.35;
     box-shadow: var(--shadow-float);
     z-index: 20;
@@ -942,7 +946,7 @@
     color: var(--on-err);
   }
   .floating-toast.ok {
-    background: var(--primary-bg);
-    color: var(--primary-fg);
+    background: var(--ink);
+    color: var(--on-ink);
   }
 </style>

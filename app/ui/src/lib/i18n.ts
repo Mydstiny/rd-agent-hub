@@ -329,7 +329,7 @@ const en: typeof zh = {
   roleOperator: 'Operator',
   roleViewer: 'Viewer',
   capLabel: 'Permission cap',
-  capFollowGlobal: 'Follow global',
+  capFollowGlobal: 'Global',
   capReadOnly: 'Read-only',
   capAsk: 'Ask',
   capAutoEdit: 'Auto edit',

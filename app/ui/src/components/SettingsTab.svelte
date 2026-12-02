@@ -198,7 +198,9 @@
             </button>
             <button
               type="button"
-              class="btn danger-solid sm"
+              class="btn sm"
+              class:danger-solid={target === 'full'}
+              class:primary={target !== 'full'}
               onclick={() => {
                 // Read the value before clearing: `target` is derived from `pendingCap`.
                 const cap = pendingCap;
@@ -397,18 +399,14 @@
       <div class="group-divider"></div>
 
       <div class="setting-col">
-        <div class="setting-row-inline">
-          <div class="setting-label">{dict.queueModeTitle}</div>
-          <div class="queue-seg">
-            <SegmentedControl
-              options={queueOptions}
-              value={snapshot.queueMode}
-              compact={true}
-              ariaLabel={dict.queueModeTitle}
-              onchange={(m) => onSetQueueMode(m as QueueMode)}
-            />
-          </div>
-        </div>
+        <div class="setting-label">{dict.queueModeTitle}</div>
+        <SegmentedControl
+          options={queueOptions}
+          value={snapshot.queueMode}
+          compact={true}
+          ariaLabel={dict.queueModeTitle}
+          onchange={(m) => onSetQueueMode(m as QueueMode)}
+        />
         <div class="setting-desc">
           {snapshot.queueMode === 'native' ? dict.queueNativeDesc : dict.queueHubDesc}
         </div>
@@ -504,15 +502,15 @@
         <div class="stat-grid">
           <div class="stat-cell">
             <span class="stat-label">{dict.storageDb}</span>
-            <span class="stat-val mono">{formatBytes(storage.dbBytes)}</span>
+            <span class="stat-val tnum">{formatBytes(storage.dbBytes)}</span>
           </div>
           <div class="stat-cell">
             <span class="stat-label">{dict.storageBlobs}</span>
-            <span class="stat-val mono">{formatBytes(storage.blobsBytes)}</span>
+            <span class="stat-val tnum">{formatBytes(storage.blobsBytes)}</span>
           </div>
           <div class="stat-cell">
             <span class="stat-label">{dict.storageWorktrees}</span>
-            <span class="stat-val mono">{formatBytes(storage.worktreesBytes)}</span>
+            <span class="stat-val tnum">{formatBytes(storage.worktreesBytes)}</span>
           </div>
         </div>
       {:else}
@@ -588,60 +586,68 @@
   .stack-sm {
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 12px;
   }
 
   .cap-desc {
-    font-size: 11px;
-    color: var(--text-3);
-    line-height: 1.4;
+    font-size: var(--fs-footnote);
+    color: var(--text-2);
+    line-height: 1.5;
     padding: 0 2px;
   }
 
+  /* Confirmation drawers are neutral; only the confirm button carries meaning (accent / red). */
   .warn-box {
-    background: var(--warn-soft);
-    border: 0.5px solid color-mix(in srgb, var(--warn) 36%, transparent);
+    background: var(--surface);
     border-radius: var(--radius-md);
-    padding: 9px 10px;
+    padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 12px;
   }
-  /* Controls inside tinted drawers use the solid card colour, not another translucent layer. */
   .warn-box :global(.btn.ghost),
   .root-confirm-bar :global(.btn.ghost) {
     background: var(--card-solid);
+    box-shadow: 0 0 0 0.5px var(--border);
   }
 
   .warn-line {
     display: flex;
     align-items: flex-start;
-    gap: 6px;
-    font-size: 11.5px;
-    color: var(--warn);
+    gap: 8px;
+    font-size: var(--fs-footnote);
+    line-height: 1.5;
+    color: var(--text-1);
+  }
+  .warn-line :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--text-2);
   }
 
   .warn-actions {
     display: flex;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 8px;
   }
 
   .root-confirm-bar {
-    padding: 8px 11px 10px;
-    background: var(--err-soft);
+    margin: 0 12px 12px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 10px;
   }
   .root-confirm-text {
-    font-size: var(--fs-caption);
-    color: var(--err);
-    line-height: 1.4;
+    font-size: var(--fs-footnote);
+    color: var(--text-1);
+    line-height: 1.5;
   }
 
   .version-tag {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
   }
 
   .btn-label {
@@ -657,12 +663,12 @@
   }
   .sk-line.tall {
     height: 12px;
-    margin-top: 2px;
+    margin-top: 4px;
   }
 
   .empty-row {
-    padding: 14px 12px;
-    font-size: var(--fs-body);
+    padding: 20px 16px;
+    font-size: var(--fs-footnote);
     color: var(--text-3);
     text-align: center;
   }
@@ -670,13 +676,13 @@
   .folder-row {
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 8px 11px;
+    gap: 12px;
+    padding: 10px 12px;
   }
 
   .folder-icon {
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text-2);
@@ -692,20 +698,20 @@
   }
 
   .folder-name {
-    font-size: 12px;
-    font-weight: 500;
+    font-size: var(--fs-body);
+    font-weight: var(--fw-medium);
     color: var(--text-1);
   }
 
   .folder-path {
-    font-size: 10.5px;
+    font-size: var(--fs-caption);
     color: var(--text-3);
   }
 
   .del-btn {
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-full);
     color: var(--text-3);
     display: inline-flex;
     align-items: center;
@@ -713,29 +719,34 @@
     flex-shrink: 0;
   }
   .del-btn:hover {
-    background: var(--err-soft);
-    color: var(--err);
+    background: var(--hover-overlay);
+    color: var(--text-1);
+  }
+  .del-btn[aria-expanded='true'] {
+    background: var(--select-soft);
+    color: var(--text-1);
   }
 
   .manual-footer {
-    padding: 7px 11px;
+    padding: 8px 12px;
   }
 
   .manual-toggle {
     width: 100%;
-    min-height: 24px;
+    min-height: 28px;
     text-align: left;
     font-size: var(--fs-footnote);
     color: var(--text-2);
     padding: 0;
+    border-radius: var(--radius-xs);
   }
   .manual-toggle:hover {
-    color: var(--accent);
+    color: var(--text-1);
   }
 
   .manual-row {
     display: flex;
-    gap: 6px;
+    gap: 8px;
     align-items: center;
   }
 
@@ -743,22 +754,15 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 10px 12px;
+    gap: 12px;
+    padding: 12px;
   }
 
   .setting-col {
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    padding: 10px 12px;
-  }
-
-  .setting-row-inline {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
+    padding: 12px;
   }
 
   .setting-text {
@@ -767,16 +771,19 @@
   }
 
   .setting-label {
-    font-size: 12.5px;
-    font-weight: 500;
+    font-size: var(--fs-body);
+    font-weight: var(--fw-medium);
     color: var(--text-1);
   }
 
   .setting-desc {
-    font-size: 11px;
+    font-size: var(--fs-footnote);
     color: var(--text-3);
     margin-top: 2px;
-    line-height: 1.38;
+    line-height: 1.45;
+  }
+  .setting-col .setting-desc {
+    margin-top: 0;
   }
 
   .perm-row {
@@ -784,111 +791,106 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8px 12px;
+    padding: 10px 12px;
   }
 
   .perm-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 11px;
-    font-weight: 500;
-    padding: 3px 8px;
-    border-radius: 99px;
-    background: var(--surface);
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
   .perm-pill.ok {
-    background: var(--ok-soft);
-    color: var(--ok);
+    color: var(--text-1);
   }
   .perm-pill.warn {
-    background: var(--warn-soft);
-    color: var(--warn);
-  }
-
-  .queue-seg {
-    width: 158px;
-    flex-shrink: 0;
+    color: var(--text-2);
   }
 
   .field-row {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
   }
   .field-label {
-    font-size: 11px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
-    font-weight: 500;
   }
   .field-inline {
     display: flex;
-    gap: 6px;
+    gap: 8px;
     align-items: center;
   }
   .field-hint {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     color: var(--text-3);
   }
   .fw-note {
-    font-size: 10.5px;
+    font-size: var(--fs-caption);
     color: var(--text-2);
     background: var(--surface);
-    padding: 6px 8px;
+    padding: 8px 10px;
     border-radius: var(--radius-sm);
-    line-height: 1.4;
+    line-height: 1.45;
   }
 
   .stat-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+    gap: 8px;
   }
 
   .stat-cell {
     background: var(--surface);
     border-radius: var(--radius-sm);
-    padding: 7px 8px;
+    padding: 8px 10px;
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-width: 0;
   }
 
   .stat-label {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     color: var(--text-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .stat-val {
-    font-size: 12px;
-    font-weight: 600;
+    font-size: var(--fs-body);
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
+    white-space: nowrap;
   }
 
   .btn-row-2 {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 6px;
+    gap: 8px;
   }
 
   .diag-toast {
-    font-size: 10.5px;
-    color: var(--ok);
-    background: var(--ok-soft);
-    padding: 5px 8px;
-    border-radius: 6px;
+    font-size: var(--fs-caption);
+    color: var(--text-2);
+    background: var(--surface);
+    padding: 6px 10px;
+    border-radius: var(--radius-xs);
   }
 
   .sys-footer {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding-top: 2px;
+    gap: 8px;
+    padding-top: 4px;
   }
 
   .sys-right {
     display: flex;
-    gap: 6px;
+    gap: 8px;
   }
 </style>

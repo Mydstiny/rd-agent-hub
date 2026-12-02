@@ -221,7 +221,7 @@
               {dict.statusOnline} · {dict.statusNoDevices}
             {/if}
           </div>
-          <div class="hero-sub mono">
+          <div class="hero-sub tnum">
             {dict.statusListening} :{snapshot.port} · <AnimatedNumber value={readyEnginesCount} />/{snapshot.engines.length} {dict.enginesReadyCount}
           </div>
         </div>
@@ -312,10 +312,7 @@
 
             <div class="engine-info">
               <div class="engine-name-row">
-                <span class="engine-name">{eng.displayName}</span>
-                {#if eng.version}
-                  <span class="ver-pill mono">{eng.version}</span>
-                {/if}
+                <span class="engine-name truncate">{eng.displayName}</span>
                 {#if eng.quota?.plan}
                   <span class="ver-pill" title={dict.quotaPlan}>{eng.quota.plan}</span>
                 {/if}
@@ -338,6 +335,9 @@
                   </span>
                 {:else}
                   <span class="meta-ok">{dict.engineReady}</span>
+                {/if}
+                {#if eng.version}
+                  <span class="meta-ver tnum truncate">· {eng.version}</span>
                 {/if}
               </div>
             </div>
@@ -469,7 +469,7 @@
             <div class="session-info">
               <div class="session-title truncate">{sessionTitle(sess)}</div>
               <div class="session-sub truncate">
-                {sess.projectName} · {sess.engineName}{#if sess.lastDeviceName} · {sess.lastDeviceName}{/if}
+                {[sess.projectName, sess.engineName, sess.lastDeviceName].filter(Boolean).join(' · ')}
               </div>
             </div>
             <span class={`status-badge ${meta.tone}`}>{meta.label}</span>
@@ -486,12 +486,10 @@
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
     box-shadow: var(--card-shadow);
-    backdrop-filter: blur(22px) saturate(185%);
-    -webkit-backdrop-filter: blur(22px) saturate(185%);
-    padding: 12px;
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
 
   .hero-top {
@@ -504,13 +502,13 @@
   .hero-status {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     min-width: 0;
   }
 
   .pulse-dot {
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     flex-shrink: 0;
     transition:
@@ -522,8 +520,8 @@
     box-shadow: 0 0 0 3px var(--ok-soft);
   }
   .pulse-dot.paused {
-    background: var(--warn);
-    box-shadow: 0 0 0 3px var(--warn-soft);
+    background: var(--dot-idle);
+    box-shadow: 0 0 0 3px var(--surface);
   }
   .pulse-dot.err {
     background: var(--err);
@@ -536,22 +534,22 @@
 
   .hero-headline {
     font-size: var(--fs-title);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
-    line-height: 1.25;
+    line-height: 1.3;
   }
 
   .hero-sub {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
-    margin-top: 1px;
+    margin-top: 2px;
   }
 
   .endpoints-wrap {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    padding-top: 8px;
+    padding-top: 12px;
     border-top: 0.5px solid var(--divider);
   }
 
@@ -563,46 +561,46 @@
   .endpoint-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
+    gap: 6px;
+    max-width: 100%;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-full);
     background: var(--surface);
-    border: 0.5px solid var(--border);
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
   .endpoint-pill:hover {
     background: var(--surface-hover);
     color: var(--text-1);
   }
-  .endpoint-pill.mesh {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
   .endpoint-pill.copied {
-    background: var(--ok-soft);
-    border-color: color-mix(in srgb, var(--ok) 35%, transparent);
-    color: var(--ok);
+    background: var(--ink);
+    color: var(--on-ink);
   }
 
   .ep-kind {
-    font-weight: 600;
-    font-size: var(--fs-micro);
+    font-weight: var(--fw-medium);
+    color: var(--text-1);
+    white-space: nowrap;
+  }
+  .endpoint-pill.copied .ep-kind {
+    color: inherit;
   }
   .ep-ip {
-    font-size: var(--fs-caption);
-    opacity: 0.92;
+    font-size: var(--fs-footnote);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .endpoint-more {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-full);
     background: transparent;
-    border: 0.5px dashed var(--border-strong);
-    font-size: var(--fs-micro);
+    border: 0.5px solid var(--border-strong);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
   }
   .endpoint-more:hover {
@@ -629,8 +627,8 @@
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 9px 11px;
+    gap: 12px;
+    padding: 10px 12px;
     text-align: left;
   }
   .engine-row:hover {
@@ -654,32 +652,38 @@
   }
 
   .engine-name {
-    font-size: var(--fs-callout);
-    font-weight: 600;
+    min-width: 0;
+    font-size: var(--fs-body);
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
   }
 
   .ver-pill {
-    font-size: var(--fs-micro);
-    color: var(--text-3);
+    font-size: var(--fs-caption);
+    color: var(--text-2);
     background: var(--surface);
-    padding: 1px 5px;
-    border-radius: var(--radius-xs);
+    padding: 0 6px;
+    line-height: 18px;
+    border-radius: var(--radius-full);
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .state-chip.warn {
-    font-size: var(--fs-micro);
-    font-weight: 500;
-    color: var(--warn);
-    background: var(--warn-soft);
-    padding: 1px 5px;
-    border-radius: var(--radius-xs);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
+    color: var(--text-2);
+    background: var(--surface);
+    padding: 0 6px;
+    line-height: 18px;
+    border-radius: var(--radius-full);
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .engine-meta {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
+    color: var(--text-3);
     margin-top: 1px;
     display: flex;
     align-items: center;
@@ -688,67 +692,72 @@
   }
 
   .meta-ok {
-    color: var(--ok);
-    font-weight: 500;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .meta-ver {
+    min-width: 0;
   }
 
   .meta-err {
     color: var(--err);
-    font-weight: 500;
+    font-weight: var(--fw-medium);
   }
 
   .meta-live {
-    color: var(--accent);
-    font-weight: 600;
+    color: var(--text-1);
+    font-weight: var(--fw-medium);
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
+    white-space: nowrap;
   }
 
   .mini-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--accent);
+    background: var(--ink);
   }
 
   .quota-mini-stack {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    width: 116px;
+    width: 112px;
     flex-shrink: 0;
   }
 
   .quota-mini-row {
     display: grid;
-    grid-template-columns: 34px 1fr 28px;
+    grid-template-columns: auto 1fr 30px;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
   }
 
   .quota-kind {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     color: var(--text-3);
     white-space: nowrap;
   }
 
   .quota-pct {
-    font-size: var(--fs-micro);
-    font-weight: 600;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
     color: var(--text-2);
     text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .quota-note {
     max-width: 120px;
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     color: var(--text-3);
     flex-shrink: 1;
   }
   .quota-note.warn {
-    color: var(--warn);
-    font-weight: 500;
+    color: var(--text-1);
+    font-weight: var(--fw-medium);
   }
 
   .quota-bar {
@@ -767,22 +776,21 @@
     transition: transform var(--dur-value) var(--ease-std);
     animation: growX var(--dur-grow) var(--ease-out);
   }
-  .quota-fill.ok {
-    background: var(--ok);
-  }
+  .quota-fill.ok,
   .quota-fill.warn {
-    background: var(--warn);
+    background: var(--ink);
   }
   .quota-fill.err {
     background: var(--err);
   }
 
   .usage-chip {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     color: var(--text-2);
     background: var(--surface);
-    padding: 2px 6px;
-    border-radius: 6px;
+    padding: 0 8px;
+    line-height: 20px;
+    border-radius: var(--radius-full);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
@@ -804,10 +812,10 @@
     background: var(--surface);
   }
   .drawer-inner {
-    padding: 9px 12px 11px;
+    padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 12px;
   }
 
   .drawer-row {
@@ -820,7 +828,6 @@
   .drawer-label {
     font-size: var(--fs-body);
     color: var(--text-1);
-    font-weight: 500;
   }
 
   .drawer-path {
@@ -830,7 +837,7 @@
   }
 
   .path-label {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
 
@@ -847,14 +854,14 @@
   .pi-hint {
     display: flex;
     align-items: flex-start;
-    gap: 6px;
-    font-size: var(--fs-caption);
+    gap: 8px;
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     background: var(--card-solid);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-sm);
-    padding: 7px 8px;
-    line-height: 1.4;
+    padding: 8px 10px;
+    line-height: 1.45;
   }
 
   .filter-pills {
@@ -868,9 +875,9 @@
     align-items: center;
     gap: 4px;
     min-height: 24px;
-    font-size: var(--fs-micro);
-    font-weight: 500;
-    padding: 0 8px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--fw-medium);
+    padding: 0 10px;
     border-radius: var(--radius-full);
     color: var(--text-3);
     background: transparent;
@@ -882,24 +889,23 @@
   .filter-pill.active {
     background: var(--select-soft);
     color: var(--text-1);
-    font-weight: 600;
   }
 
   .empty-inline {
     background: var(--card);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
-    padding: 14px;
+    padding: 20px 16px;
     text-align: center;
-    font-size: var(--fs-body);
+    font-size: var(--fs-footnote);
   }
 
   .session-row {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 8px 11px;
+    gap: 12px;
+    padding: 10px 12px;
   }
 
   .session-info {
@@ -909,32 +915,35 @@
 
   .session-title {
     font-size: var(--fs-body);
-    font-weight: 500;
+    font-weight: var(--fw-medium);
     color: var(--text-1);
   }
 
   .session-sub {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
   }
 
   .status-badge {
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    padding: 2px 7px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
+    line-height: 20px;
+    padding: 0 8px;
+    white-space: nowrap;
     border-radius: var(--radius-full);
     flex-shrink: 0;
     transition:
       background-color var(--dur-std) var(--ease-std),
       color var(--dur-std) var(--ease-std);
   }
+  /* Neutral states; "needs you" is the only inverted (ink) badge. */
   .status-badge.accent {
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--select-soft);
+    color: var(--text-1);
   }
   .status-badge.warn {
-    background: var(--warn-soft);
-    color: var(--warn);
+    background: var(--ink);
+    color: var(--on-ink);
   }
   .status-badge.err {
     background: var(--err-soft);

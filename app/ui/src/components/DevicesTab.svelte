@@ -238,7 +238,8 @@
     background: var(--card);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
-    padding: 28px 18px;
+    box-shadow: var(--card-shadow);
+    padding: 32px 20px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -247,48 +248,51 @@
   }
 
   .empty-icon {
-    width: 44px;
-    height: 44px;
+    width: 48px;
+    height: 48px;
     border-radius: var(--radius-card);
     background: var(--surface);
-    color: var(--text-3);
+    color: var(--text-2);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    margin-bottom: 2px;
+    margin-bottom: 4px;
   }
 
   .empty-title {
     font-size: var(--fs-title);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
   }
 
   .empty-hint {
     font-size: var(--fs-footnote);
-    color: var(--text-3);
-    margin-bottom: 4px;
+    color: var(--text-2);
+    line-height: 1.5;
+    max-width: 280px;
+    margin-bottom: 8px;
   }
 
   .device-card {
     background: var(--card);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
-    padding: 12px;
+    box-shadow: var(--card-shadow);
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
 
   .dev-head {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
   }
 
   .dev-icon-wrap {
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
     border-radius: var(--radius-md);
     background: var(--surface);
     color: var(--text-2);
@@ -301,8 +305,7 @@
       color var(--dur-std) var(--ease-std);
   }
   .dev-icon-wrap.online {
-    background: var(--ok-soft);
-    color: var(--ok);
+    color: var(--text-1);
   }
 
   .dev-meta {
@@ -314,27 +317,29 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 8px;
   }
 
   .dev-name {
     font-size: var(--fs-title);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
   }
 
   .dev-id {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     margin-top: 1px;
   }
 
   .status-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: var(--fs-micro);
-    font-weight: 500;
-    padding: 2px 7px;
+    gap: 6px;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
+    line-height: 20px;
+    padding: 0 8px;
+    white-space: nowrap;
     border-radius: var(--radius-full);
     background: var(--surface);
     color: var(--text-3);
@@ -347,7 +352,7 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--text-3);
+    background: var(--dot-idle);
     transition: background-color var(--dur-std) var(--ease-std);
   }
   .status-pill.online {
@@ -362,105 +367,112 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding-top: 8px;
+    gap: 12px;
+    padding-top: 12px;
     border-top: 0.5px solid var(--divider);
   }
 
   .ctrl-label {
     font-size: var(--fs-footnote);
     color: var(--text-2);
-    font-weight: 500;
     flex-shrink: 0;
   }
 
   .ctrl-seg {
-    width: 158px;
+    width: 176px;
   }
 
   .cap-block {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
 
+  /* Same language as the segmented control: white knob on a grey track, wrapping if needed. */
   .cap-pills {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--seg-track);
   }
 
-  /* Neutral selection: text-colour fill, background-colour label (spec 06 §2.1). */
   .cap-pill {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    border: 0.5px solid transparent;
-    font-size: var(--fs-caption);
-    font-weight: 500;
+    flex: 1 1 auto;
+    height: 26px;
+    padding: 0 6px;
+    border-radius: calc(var(--radius-sm) - 2px);
+    background: transparent;
+    font-size: var(--fs-footnote);
+    font-weight: var(--fw-medium);
     color: var(--text-2);
+    white-space: nowrap;
+    transition:
+      background-color var(--dur-quick) var(--ease-out),
+      box-shadow var(--dur-quick) var(--ease-out),
+      color var(--dur-quick) var(--ease-out),
+      transform var(--dur-quick) var(--ease-spring);
   }
   .cap-pill:hover {
-    background: var(--surface-hover);
     color: var(--text-1);
   }
-  .cap-pill.active {
-    background: var(--text-1);
-    color: var(--bg-solid);
-    font-weight: 600;
-  }
+  .cap-pill.active,
   .cap-pill.active:hover {
-    background: var(--text-1);
-    color: var(--bg-solid);
+    background: var(--seg-thumb);
+    box-shadow: var(--seg-shadow);
+    color: var(--text-1);
   }
   .cap-pill.warn,
   .cap-pill.warn:hover {
-    background: var(--warn-soft);
-    border-color: color-mix(in srgb, var(--warn) 38%, transparent);
-    color: var(--warn);
+    color: var(--err);
   }
 
   .warn-drawer {
-    background: var(--warn-soft);
-    border: 0.5px solid color-mix(in srgb, var(--warn) 35%, transparent);
+    background: var(--surface);
     border-radius: var(--radius-md);
-    padding: 9px 10px;
+    padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 12px;
   }
 
   .warn-text {
     display: flex;
     align-items: flex-start;
-    gap: 6px;
+    gap: 8px;
     font-size: var(--fs-footnote);
-    color: var(--warn);
-    line-height: 1.4;
+    color: var(--text-1);
+    line-height: 1.5;
+  }
+  .warn-text :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--err);
   }
 
   .warn-btns {
     display: flex;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 8px;
   }
   .warn-btns :global(.btn.ghost) {
     background: var(--card-solid);
+    box-shadow: 0 0 0 0.5px var(--border);
   }
 
   .bindings-section {
     background: var(--surface);
     border-radius: var(--radius-sm);
-    padding: 6px 9px;
+    padding: 8px 10px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
   }
 
   .bindings-head {
-    font-size: var(--fs-micro);
-    font-weight: 600;
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-medium);
     color: var(--text-3);
     padding-top: 2px;
   }
@@ -482,9 +494,8 @@
     padding: 0 6px;
     margin-right: -6px;
     border-radius: 6px;
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--err);
-    font-weight: 500;
     flex-shrink: 0;
   }
   .revoke-link:hover:not(:disabled) {
@@ -494,8 +505,8 @@
   .dev-foot {
     display: flex;
     justify-content: flex-end;
-    gap: 6px;
-    padding-top: 8px;
+    gap: 8px;
+    padding-top: 12px;
     border-top: 0.5px solid var(--divider);
   }
 

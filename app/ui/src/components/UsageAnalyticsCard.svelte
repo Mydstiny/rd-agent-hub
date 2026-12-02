@@ -1,7 +1,6 @@
 <script lang="ts">
   import AnimatedNumber from './AnimatedNumber.svelte';
   import { fmt, type Dict } from '../lib/i18n';
-  import { engineAccent } from '../lib/engineGlyphs';
   import type { EngineRowDto, QuotaModelUsage, QuotaWindow } from '../lib/types';
   import Icon from './Icons.svelte';
 
@@ -30,14 +29,12 @@
     color: string;
   }
 
-  const FALLBACK_COLORS = ['#0B8F78', '#C25E3A', '#3157F0', '#CF3D8E', '#7A45E0', '#6366F1'];
+  /** Monochrome ramp by rank (no per-harness brand colours): ink, then lighter greys. */
+  const RANK_MIX = [88, 52, 30, 16];
 
-  function colorForEngine(engineId: string, idx: number): string {
-    const dark =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-    const acc = engineAccent(engineId, Boolean(dark));
-    return acc || FALLBACK_COLORS[idx % FALLBACK_COLORS.length];
+  function colorForRank(idx: number): string {
+    const pct = RANK_MIX[Math.min(idx, RANK_MIX.length - 1)];
+    return `color-mix(in srgb, var(--text-1) ${pct}%, transparent)`;
   }
 
   function formatTokens(n: number): string {
@@ -166,7 +163,7 @@
         requests: m.requests,
         costUsd: m.costUsd,
         share,
-        color: colorForEngine(m.engineId, idx),
+        color: colorForRank(idx),
       };
     });
 
@@ -238,7 +235,6 @@
           class:active={scope === eng.id}
           onclick={() => (scope = eng.id)}
         >
-          <span class="scope-dot" style={`background: ${colorForEngine(eng.id, 0)}`}></span>
           {eng.displayName}
         </button>
       {/each}
@@ -247,106 +243,98 @@
     {#if !summary.hasAny}
       <div class="empty-analytics">{dict.usageNoData}</div>
     {:else}
-      <div class="split-grid">
-        <!-- Left column: Quota windows + token KPIs + 7d sparkline -->
-        <div class="left-col">
-          {#if summary.windows.length > 0}
-            <div class="win-list">
-              {#each summary.windows as item (item.engineId + item.w.kind + (item.w.label ?? ''))}
-                <div class="win-row">
-                  <div class="win-meta">
-                    <span class="win-label truncate">
-                      {#if scope === 'all'}{item.engineName} · {/if}{windowLabel(item.w)}
-                    </span>
-                    <span class="win-pct mono"><AnimatedNumber value={item.w.usedPercent} format={(n) => `${Math.round(n)}%`} /></span>
-                  </div>
-                  <div class="win-track">
-                    <div
-                      class="win-fill"
-                      style={`transform: scaleX(${Math.min(100, Math.max(0, item.w.usedPercent)) / 100}); background: ${colorForEngine(item.engineId, 0)}`}
-                    ></div>
-                  </div>
-                </div>
-              {/each}
-            </div>
+      <div class="kpi-row">
+        <div class="kpi-box" title={dict.usageApiCostHint}>
+          <span class="kpi-label">{dict.tokensToday}</span>
+          <span class="kpi-val tnum"><AnimatedNumber value={summary.tokensToday} format={formatTokens} /></span>
+          {#if summary.hasCost && summary.costToday > 0}
+            <span class="kpi-cost tnum">≈{formatUsd(summary.costToday)}</span>
           {/if}
-
-          <div class="kpi-pair">
-            <div class="kpi-box" title={dict.usageApiCostHint}>
-              <span class="kpi-label">{dict.tokensToday}</span>
-              <span class="kpi-val mono"><AnimatedNumber value={summary.tokensToday} format={formatTokens} /></span>
-              {#if summary.hasCost && summary.costToday > 0}
-                <span class="kpi-cost mono">≈{formatUsd(summary.costToday)}</span>
-              {/if}
-            </div>
-            <div class="kpi-box" title={dict.usageApiCostHint}>
-              <span class="kpi-label">{dict.usage7d}</span>
-              <span class="kpi-val mono"><AnimatedNumber value={summary.tokens7d} format={formatTokens} /></span>
-              {#if summary.hasCost && summary.cost7d > 0}
-                <span class="kpi-cost mono">≈{formatUsd(summary.cost7d)}</span>
-              {/if}
-            </div>
+        </div>
+        <div class="kpi-box" title={dict.usageApiCostHint}>
+          <span class="kpi-label">{dict.usage7d}</span>
+          <span class="kpi-val tnum"><AnimatedNumber value={summary.tokens7d} format={formatTokens} /></span>
+          {#if summary.hasCost && summary.cost7d > 0}
+            <span class="kpi-cost tnum">≈{formatUsd(summary.cost7d)}</span>
+          {/if}
+        </div>
+        {#if summary.cacheHit !== null}
+          <div class="kpi-box">
+            <span class="kpi-label">{dict.usageCacheHit}</span>
+            <span class="kpi-val tnum"><AnimatedNumber value={summary.cacheHit} format={(n) => `${Math.round(n)}%`} /></span>
           </div>
+        {/if}
+        <div class="spark-wrap" aria-hidden="true">
+          {#each summary.daily as val, i (i)}
+            <div
+              class="spark-bar"
+              class:today={i === summary.daily.length - 1}
+              style={`height: ${Math.max(14, Math.round((val / summary.maxDaily) * 100))}%`}
+              title={`${formatTokens(val)} tokens`}
+            ></div>
+          {/each}
+        </div>
+      </div>
 
-          <div class="spark-wrap" aria-hidden="true">
-            {#each summary.daily as val, i (i)}
+      {#if summary.windows.length > 0}
+        <div class="win-list">
+          {#each summary.windows as item (item.engineId + item.w.kind + (item.w.label ?? ''))}
+            <div class="win-row">
+              <span class="win-label truncate">
+                {scope === 'all' ? `${item.engineName} · ${windowLabel(item.w)}` : windowLabel(item.w)}
+              </span>
+              <div class="win-track">
+                <div
+                  class="win-fill"
+                  class:high={item.w.usedPercent >= 92}
+                  style={`transform: scaleX(${Math.min(100, Math.max(0, item.w.usedPercent)) / 100})`}
+                ></div>
+              </div>
+              <span class="win-pct tnum"><AnimatedNumber value={item.w.usedPercent} format={(n) => `${Math.round(n)}%`} /></span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="models">
+        <div class="right-head">
+          <span class="models-title">{dict.usageModelsTitle}</span>
+          {#if summary.tokens30d > 0 || (summary.hasCost && summary.cost30d > 0)}
+            <span class="models-total tnum" title={dict.usageApiCostHint}>
+              {`${dict.usage30d} ${formatTokens(summary.tokens30d)}${summary.hasCost && summary.cost30d > 0 ? ` · ≈${formatUsd(summary.cost30d)}` : ''}`}
+            </span>
+          {/if}
+        </div>
+
+        {#if summary.models.length > 0}
+          <div class="seg-bar" aria-hidden="true">
+            {#each summary.models as m (m.key)}
               <div
-                class="spark-bar"
-                style={`height: ${Math.max(14, Math.round((val / summary.maxDaily) * 100))}%`}
-                title={`${formatTokens(val)} tokens`}
+                class="seg-part"
+                style={`width: ${Math.max(6, m.share)}%; background: ${m.color}`}
+                title={`${m.model}: ${m.share}%`}
               ></div>
             {/each}
           </div>
 
-          {#if summary.cacheHit !== null}
-            <div class="cache-badge mono">
-              <span>{dict.usageCacheHit}</span>
-              <strong><AnimatedNumber value={summary.cacheHit} format={(n) => `${Math.round(n)}%`} /></strong>
-            </div>
-          {/if}
-        </div>
-
-        <!-- Right column: CCS-style models distribution -->
-        <div class="right-col">
-          <div class="right-head">
-            <span class="models-title">{dict.usageModelsTitle}</span>
-            {#if summary.tokens30d > 0 || (summary.hasCost && summary.cost30d > 0)}
-              <span class="subtle mono" title={dict.usageApiCostHint}>
-                {dict.usage30d} {formatTokens(summary.tokens30d)}{#if summary.hasCost && summary.cost30d > 0} · ≈{formatUsd(summary.cost30d)}{/if}
-              </span>
-            {/if}
+          <div class="model-list">
+            {#each summary.models as m (m.key)}
+              <div class="model-row" title={m.model}>
+                <span class="model-dot" style={`background: ${m.color}`}></span>
+                <span class="model-name truncate">{shortModelName(m.model)}</span>
+                <span class="model-stat tnum">
+                  {m.tokens > 0 ? formatTokens(m.tokens) : fmt(dict.usageRequests, { n: m.requests })}
+                </span>
+                {#if m.costUsd > 0}
+                  <span class="model-cost tnum" title={dict.usageApiCostHint}>{formatUsd(m.costUsd)}</span>
+                {/if}
+                <span class="model-share tnum"><AnimatedNumber value={m.share} format={(n) => `${Math.round(n)}%`} /></span>
+              </div>
+            {/each}
           </div>
-
-          {#if summary.models.length > 0}
-            <div class="seg-bar" aria-hidden="true">
-              {#each summary.models as m (m.key)}
-                <div
-                  class="seg-part"
-                  style={`width: ${Math.max(6, m.share)}%; background: ${m.color}`}
-                  title={`${m.model}: ${m.share}%`}
-                ></div>
-              {/each}
-            </div>
-
-            <div class="model-list">
-              {#each summary.models as m (m.key)}
-                <div class="model-row" title={m.model}>
-                  <span class="model-dot" style={`background: ${m.color}`}></span>
-                  <span class="model-name truncate">{shortModelName(m.model)}</span>
-                  <span class="model-stat mono">
-                    {m.tokens > 0 ? formatTokens(m.tokens) : fmt(dict.usageRequests, { n: m.requests })}
-                  </span>
-                  {#if m.costUsd > 0}
-                    <span class="model-cost mono" title={dict.usageApiCostHint}>{formatUsd(m.costUsd)}</span>
-                  {/if}
-                  <span class="model-share mono"><AnimatedNumber value={m.share} format={(n) => `${Math.round(n)}%`} /></span>
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <div class="models-empty">{dict.usageNoData}</div>
-          {/if}
-        </div>
+        {:else}
+          <div class="models-empty">{dict.usageNoData}</div>
+        {/if}
       </div>
     {/if}
   </div>
@@ -356,105 +344,122 @@
   .analytics-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 11px 12px;
+    gap: 14px;
+    padding: 12px;
   }
 
   .scope-strip {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     overflow-x: auto;
-    scrollbar-width: none;
-    padding-bottom: 2px;
-  }
-  .scope-strip::-webkit-scrollbar {
-    display: none;
+    margin: -2px 0 0;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
   }
 
   .scope-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 9px;
+    height: 26px;
+    padding: 0 10px;
     border-radius: var(--radius-full);
-    background: var(--surface);
-    border: 0.5px solid transparent;
-    font-size: var(--fs-caption);
-    font-weight: 500;
+    background: transparent;
+    font-size: var(--fs-footnote);
+    font-weight: var(--fw-medium);
     color: var(--text-2);
     white-space: nowrap;
     flex-shrink: 0;
     transition:
       background-color var(--dur-quick) var(--ease-out),
       color var(--dur-quick) var(--ease-out),
-      border-color var(--dur-quick) var(--ease-out),
       transform var(--dur-quick) var(--ease-spring);
   }
   .scope-pill:hover:not(.active) {
-    background: var(--surface-hover);
+    background: var(--hover-overlay);
     color: var(--text-1);
   }
   .scope-pill.active {
-    background: var(--primary-bg);
-    color: var(--primary-fg);
-    border-color: transparent;
-    font-weight: 600;
-  }
-
-  .scope-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
+    background: var(--select-soft);
+    color: var(--text-1);
   }
 
   .empty-analytics {
-    padding: 10px 4px;
+    padding: 16px 4px;
     text-align: center;
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
   }
 
-  .split-grid {
-    display: grid;
-    grid-template-columns: 128px 1fr;
-    gap: 12px;
-    align-items: stretch;
+  .kpi-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 16px;
   }
-
-  .left-col {
+  .kpi-box {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding-right: 11px;
-    border-right: 0.5px solid var(--divider);
+    gap: 2px;
+    min-width: 0;
+  }
+  .kpi-label {
+    font-size: var(--fs-caption);
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+  .kpi-val {
+    font-size: var(--fs-display);
+    font-weight: var(--fw-semibold);
+    letter-spacing: -0.01em;
+    color: var(--text-1);
+    line-height: 1.2;
+  }
+  .kpi-cost {
+    font-size: var(--fs-caption);
+    color: var(--text-2);
+    line-height: 1.2;
+  }
+
+  .spark-wrap {
+    flex: 1;
+    min-width: 56px;
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 28px;
+    margin-bottom: 3px;
+  }
+  .spark-bar {
+    flex: 1;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--text-1) 16%, transparent);
+    transition: height var(--dur-std) var(--ease-spring);
+  }
+  .spark-bar.today {
+    background: color-mix(in srgb, var(--text-1) 72%, transparent);
   }
 
   .win-list {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 0.5px solid var(--divider);
   }
   .win-row {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-  .win-meta {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 96px 36px;
     align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-    font-size: var(--fs-micro);
+    gap: 10px;
+    font-size: var(--fs-footnote);
   }
   .win-label {
     color: var(--text-2);
   }
   .win-pct {
     color: var(--text-1);
-    font-weight: 600;
+    font-weight: var(--fw-medium);
+    text-align: right;
   }
   .win-track {
     height: 4px;
@@ -465,80 +470,37 @@
   .win-fill {
     width: 100%;
     height: 100%;
+    background: var(--ink);
     transform-origin: left center;
     transition: transform var(--dur-value) var(--ease-spring);
     animation: growX var(--dur-grow) var(--ease-out);
   }
-
-  .kpi-pair {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
+  .win-fill.high {
+    background: var(--err);
   }
-  .kpi-box {
+
+  .models {
     display: flex;
     flex-direction: column;
-    gap: 1px;
-  }
-  .kpi-label {
-    font-size: 10px;
-    color: var(--text-3);
-  }
-  .kpi-val {
-    font-size: var(--fs-title);
-    font-weight: 700;
-    color: var(--text-1);
-    line-height: 1.2;
-  }
-  .kpi-cost {
-    font-size: 10px;
-    font-weight: 600;
-    color: var(--accent);
-    line-height: 1.2;
-  }
-
-  .spark-wrap {
-    display: flex;
-    align-items: flex-end;
-    gap: 3px;
-    height: 22px;
-    padding-top: 2px;
-  }
-  .spark-bar {
-    flex: 1;
-    border-radius: 3px;
-    background: color-mix(in srgb, var(--accent) 68%, transparent);
-    transition: height var(--dur-std) var(--ease-spring);
-  }
-
-  .cache-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-    padding: 2px 7px;
-    border-radius: var(--radius-full);
-    background: var(--ok-soft);
-    color: var(--ok);
-    font-size: 10px;
-  }
-
-  .right-col {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 0.5px solid var(--divider);
     min-width: 0;
   }
   .right-head {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 6px;
-    font-size: var(--fs-micro);
+    gap: 8px;
+    font-size: var(--fs-footnote);
   }
   .models-title {
-    font-weight: 600;
-    color: var(--text-2);
+    font-weight: var(--fw-medium);
+    color: var(--text-1);
+  }
+  .models-total {
+    color: var(--text-3);
+    white-space: nowrap;
   }
 
   .seg-bar {
@@ -558,13 +520,13 @@
   .model-list {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
   .model-row {
     display: flex;
     align-items: center;
-    gap: 5px;
-    font-size: var(--fs-caption);
+    gap: 8px;
+    font-size: var(--fs-footnote);
     min-width: 0;
   }
   .model-dot {
@@ -577,30 +539,25 @@
     flex: 1;
     min-width: 0;
     color: var(--text-1);
-    font-weight: 500;
   }
   .model-stat {
-    font-size: var(--fs-micro);
     color: var(--text-3);
     flex-shrink: 0;
   }
   .model-cost {
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    color: var(--accent);
+    color: var(--text-2);
     flex-shrink: 0;
   }
   .model-share {
-    width: 28px;
+    width: 34px;
     text-align: right;
-    font-size: var(--fs-micro);
-    font-weight: 600;
+    font-weight: var(--fw-medium);
     color: var(--text-2);
     flex-shrink: 0;
   }
 
   .models-empty {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
     padding: 8px 0;
   }

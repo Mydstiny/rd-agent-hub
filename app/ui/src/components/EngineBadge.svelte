@@ -20,7 +20,7 @@
   class="engine-badge"
   class:running
   class:dimmed
-  style={`--size: ${size}px; --accent-light: ${vis.light}; --accent-dark: ${vis.dark};`}
+  style={`--size: ${size}px;`}
 >
   {#if vis.kind === 'text'}
     <span class="badge-text mono">{vis.text}</span>
@@ -47,10 +47,11 @@
   .engine-badge {
     width: var(--size);
     height: var(--size);
-    border-radius: 8px;
+    border-radius: calc(var(--size) * 0.3);
     background: var(--surface);
     border: 0.5px solid var(--border);
-    color: var(--accent-light);
+    /* Monochrome marks: no per-harness brand colours. */
+    color: var(--text-1);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -61,21 +62,16 @@
       box-shadow var(--dur-std) var(--ease-std),
       opacity var(--dur-std) var(--ease-std);
   }
-  @media (prefers-color-scheme: dark) {
-    .engine-badge {
-      color: var(--accent-dark);
-    }
-  }
   .engine-badge.running {
-    border-color: color-mix(in srgb, currentColor 38%, transparent);
-    box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 14%, transparent);
+    border-color: var(--border-strong);
+    background: var(--card-solid);
   }
   .engine-badge.dimmed {
     opacity: 0.45;
   }
   .badge-text {
     font-size: calc(var(--size) * 0.43);
-    font-weight: 700;
+    font-weight: var(--fw-semibold);
     letter-spacing: -0.04em;
     line-height: 1;
   }

@@ -115,10 +115,6 @@
     padding: 3px;
     border-radius: var(--radius-full);
     background: var(--seg-track);
-    border: 0.5px solid var(--border);
-    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
-    backdrop-filter: blur(14px) saturate(160%);
-    -webkit-backdrop-filter: blur(14px) saturate(160%);
     width: 100%;
   }
   .seg:focus {
@@ -126,8 +122,8 @@
   }
 
   .seg.compact {
-    padding: 2.5px;
-    border-radius: var(--radius-md);
+    padding: 2px;
+    border-radius: var(--radius-sm);
   }
 
   .seg-thumb {
@@ -148,7 +144,7 @@
   }
   @keyframes thumbStretch {
     35% {
-      scale: 1.07 0.92;
+      scale: 1.04 0.96;
     }
     to {
       scale: 1 1;
@@ -164,26 +160,26 @@
   }
 
   .seg.compact .seg-thumb {
-    top: 2.5px;
-    bottom: 2.5px;
-    left: 2.5px;
-    width: calc((100% - 5px) / var(--count));
-    border-radius: calc(var(--radius-md) - 2px);
+    top: 2px;
+    bottom: 2px;
+    left: 2px;
+    width: calc((100% - 4px) / var(--count));
+    border-radius: calc(var(--radius-sm) - 2px);
   }
 
   .seg-btn {
     position: relative;
     z-index: 1;
     min-width: 0;
-    height: 26px;
+    height: 28px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 5px;
     padding: 0 6px;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-full);
     font-size: var(--fs-body);
-    font-weight: 500;
+    font-weight: var(--fw-medium);
     color: var(--text-2);
     white-space: nowrap;
   }
@@ -195,18 +191,18 @@
   }
 
   .seg.compact .seg-btn {
-    height: 24px;
-    font-size: var(--fs-caption);
+    height: 26px;
+    font-size: var(--fs-footnote);
     padding: 0 4px;
-    border-radius: 5.5px;
+    border-radius: calc(var(--radius-sm) - 2px);
   }
 
   .seg-btn {
     transition: color var(--dur-quick) var(--ease-out);
   }
+  /* Weight stays constant so labels never shift width when selected. */
   .seg-btn.active {
     color: var(--text-1);
-    font-weight: 600;
   }
   .seg-btn:active:not(.active) .seg-label {
     opacity: 0.7;
@@ -220,9 +216,9 @@
 
   /* Neutral count badge: no accent in the navigation. */
   .seg-badge {
-    min-width: 16px;
-    height: 16px;
-    padding: 0 4px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
     border-radius: var(--radius-full);
     background: var(--select-soft);
     color: var(--text-2);

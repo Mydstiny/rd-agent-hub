@@ -173,21 +173,14 @@
 
 <style>
   .alert-card {
-    background: color-mix(in srgb, var(--card-solid) 78%, transparent);
-    backdrop-filter: blur(22px) saturate(165%);
-    -webkit-backdrop-filter: blur(22px) saturate(165%);
-    border: 0.75px solid color-mix(in srgb, var(--border) 130%, var(--accent-border) 35%);
-    border-radius: 18px;
-    padding: 14px;
+    background: var(--card-solid);
+    border: 0.5px solid var(--border-strong);
+    border-radius: var(--radius-card);
+    padding: 16px;
     display: flex;
     flex-direction: column;
-    gap: 11px;
-    box-shadow: 0 10px 28px color-mix(in srgb, #000 12%, transparent),
-      inset 0 0.5px 0 color-mix(in srgb, #fff 36%, transparent);
-  }
-
-  .alert-card.warn {
-    border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
+    gap: 12px;
+    box-shadow: 0 8px 24px -12px rgba(0, 0, 0, 0.18);
   }
 
   .alert-top {
@@ -214,16 +207,10 @@
     flex-shrink: 0;
   }
 
-  .alert-icon.accent {
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
-    color: var(--accent);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
-  }
-
+  .alert-icon.accent,
   .alert-icon.warn {
-    background: color-mix(in srgb, var(--warn) 16%, transparent);
-    color: var(--warn);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 28%, transparent);
+    background: var(--surface);
+    color: var(--text-1);
   }
 
   .alert-head-text {
@@ -231,67 +218,65 @@
   }
 
   .alert-title {
-    font-size: var(--fs-callout);
-    font-weight: 650;
+    font-size: var(--fs-title);
+    font-weight: var(--fw-semibold);
     letter-spacing: -0.01em;
     color: var(--text-1);
   }
 
   .alert-sub {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
 
   .countdown-pill {
-    font-size: var(--fs-caption);
-    font-weight: 600;
+    font-size: var(--fs-footnote);
+    font-weight: var(--fw-medium);
     color: var(--text-2);
-    background: color-mix(in srgb, var(--surface) 88%, transparent);
-    border: 0.5px solid var(--border);
-    padding: 3px 9px;
+    background: var(--surface);
+    padding: 2px 10px;
     border-radius: var(--radius-full);
     flex-shrink: 0;
   }
 
   .sas-box {
-    background: color-mix(in srgb, var(--surface) 72%, transparent);
-    border: 0.5px solid var(--border);
-    border-radius: 14px;
-    padding: 14px 12px 12px;
+    background: var(--surface);
+    border-radius: var(--radius-md);
+    padding: 16px 12px 12px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
   }
 
   .sas-digits {
-    font-size: 24px;
-    font-weight: 700;
+    font-size: var(--fs-sas);
+    font-weight: var(--fw-semibold);
     letter-spacing: 0.16em;
     color: var(--text-1);
     line-height: 1.1;
   }
 
   .sas-desc {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     text-align: center;
   }
 
   .sas-track {
     width: 100%;
-    height: 3.5px;
+    height: 3px;
     border-radius: var(--radius-full);
-    background: color-mix(in srgb, var(--border) 120%, transparent);
+    background: var(--surface-hover);
     overflow: hidden;
-    margin-top: 2px;
+    margin-top: 4px;
   }
 
   /* Countdown: linear and exactly one tick long, so the bar moves continuously. */
   .sas-fill {
     width: 100%;
     height: 100%;
-    background: linear-gradient(90deg, #0ea5e9, #3b82f6, #6366f1);
+    background: var(--ink);
     transform-origin: left center;
     transition: transform var(--dur-tick) linear;
   }
@@ -316,13 +301,16 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 7px 11px;
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--surface) 78%, transparent);
-    border: 1.25px solid transparent;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid transparent;
     font-size: var(--fs-footnote);
     text-align: left;
-    transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+    transition:
+      background-color var(--dur-quick) var(--ease-out),
+      border-color var(--dur-quick) var(--ease-out),
+      transform var(--dur-quick) var(--ease-spring);
   }
   .candidate-pill:hover {
     background: var(--surface-hover);
@@ -333,7 +321,7 @@
   .candidate-pill.selected {
     border-color: var(--text-1);
     color: var(--text-1);
-    font-weight: 550;
+    font-weight: var(--fw-medium);
   }
 
   .alert-actions {
@@ -342,9 +330,8 @@
   }
 
   .alert-actions :global(.btn) {
-    border-radius: 999px;
-    min-height: 34px;
-    font-weight: 550;
+    border-radius: var(--radius-full);
+    min-height: 36px;
   }
 
   .btn-label {

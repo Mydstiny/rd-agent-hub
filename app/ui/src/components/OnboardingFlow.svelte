@@ -197,7 +197,7 @@
                 <EngineBadge engineId={eng.id} size={28} dimmed={!eng.installed} />
                 <div class="onb-row-text">
                   <div class="onb-row-name">{eng.displayName}</div>
-                  <div class="onb-row-sub mono">
+                  <div class="onb-row-sub tnum">
                     {eng.installed ? (eng.version ?? dict.engineReady) : dict.engineMissing}
                   </div>
                 </div>
@@ -277,7 +277,7 @@
             </div>
             <div class="perm-status-row">
               <span class="status-dot" class:ok={snapshot.listening} class:err={!snapshot.listening}></span>
-              <span class="perm-status mono">
+              <span class="perm-status tnum">
                 {fmt(snapshot.listening ? dict.onbNetListening : dict.onbNetNotListening, {
                   port: snapshot.port,
                 })}
@@ -413,8 +413,8 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    padding: 16px;
-    gap: 14px;
+    padding: 8px 16px 16px;
+    gap: 16px;
     overflow: hidden;
   }
 
@@ -449,11 +449,12 @@
   }
 
   .skip-btn {
-    min-height: 24px;
+    min-height: 28px;
     font-size: var(--fs-footnote);
-    color: var(--text-3);
-    padding: 0 8px;
-    border-radius: 6px;
+    color: var(--text-2);
+    padding: 0 10px;
+    margin-right: -6px;
+    border-radius: var(--radius-full);
   }
   .skip-btn:hover {
     color: var(--text-1);
@@ -475,6 +476,13 @@
     align-items: center;
     gap: 12px;
     overflow-y: auto;
+    padding: 8px 0;
+    /* Soft fade where a long step scrolls under the header and above the footer. */
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 14px), transparent 100%);
+  }
+  .onb-body > :global(*) {
+    flex-shrink: 0;
   }
   /* Centred when it fits, top-aligned and scrollable when it does not. */
   .onb-body > :global(:first-child) {
@@ -485,11 +493,11 @@
   }
 
   .hero-emblem {
-    width: 64px;
-    height: 64px;
+    width: 60px;
+    height: 60px;
     border-radius: 18px;
-    background: var(--primary-bg);
-    color: var(--primary-fg);
+    background: var(--ink);
+    color: var(--on-ink);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -497,17 +505,19 @@
   }
 
   .emblem-glyph {
-    font-size: 26px;
-    font-weight: 700;
+    font-size: 24px;
+    font-weight: var(--fw-semibold);
     letter-spacing: -0.05em;
   }
 
   .onb-title {
     font-size: var(--fs-display);
-    font-weight: 700;
+    font-weight: var(--fw-semibold);
+    letter-spacing: -0.015em;
     color: var(--text-1);
     text-align: center;
     line-height: 1.3;
+    text-wrap: balance;
   }
 
   .onb-desc {
@@ -516,20 +526,21 @@
     text-align: center;
     line-height: 1.5;
     max-width: 320px;
+    margin-bottom: 4px;
+    text-wrap: pretty;
   }
 
   .trust-card {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    background: var(--card);
-    border: 0.5px solid var(--border);
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-card);
+    background: var(--surface);
     font-size: var(--fs-footnote);
+    line-height: 1.45;
     color: var(--text-2);
     width: 100%;
-    margin-top: 6px;
   }
 
   .onb-list {
@@ -541,15 +552,15 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 8px 11px;
+    gap: 12px;
+    padding: 10px 12px;
   }
   .onb-row.divided::before {
     content: '';
     position: absolute;
     top: 0;
     left: 12px;
-    right: 0;
+    right: 12px;
     height: 0.5px;
     background: var(--divider);
   }
@@ -560,12 +571,12 @@
   }
 
   .onb-row-name {
-    font-size: var(--fs-callout);
-    font-weight: 600;
+    font-size: var(--fs-body);
+    font-weight: var(--fw-semibold);
   }
 
   .onb-row-sub {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
   }
 
@@ -574,41 +585,44 @@
   }
 
   .onb-pill {
-    font-size: var(--fs-micro);
-    padding: 2px 7px;
+    font-size: var(--fs-caption);
+    line-height: 20px;
+    padding: 0 8px;
     border-radius: var(--radius-full);
-    background: var(--surface);
+    background: transparent;
     color: var(--text-3);
+    white-space: nowrap;
   }
   .onb-pill.ok {
-    background: var(--ok-soft);
-    color: var(--ok);
-    font-weight: 600;
+    background: var(--surface);
+    color: var(--text-1);
+    font-weight: var(--fw-medium);
   }
 
   .onb-empty {
-    padding: 18px 16px;
+    padding: 20px 16px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     text-align: center;
-    font-size: var(--fs-body);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
   }
 
   .rm-btn {
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-full);
     color: var(--text-3);
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
   .rm-btn:hover {
-    background: var(--err-soft);
-    color: var(--err);
+    background: var(--hover-overlay);
+    color: var(--text-1);
   }
 
   .onb-qr-wrap {
@@ -623,8 +637,6 @@
     border-radius: var(--radius-shell);
     background: #ffffff;
     box-shadow: var(--shadow-qr);
-  }
-  .onb-qr-frame {
     overflow: hidden;
   }
 
@@ -664,29 +676,28 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 8px;
   }
   .suggested-label {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
-    font-weight: 500;
   }
   .suggested-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 6px;
   }
   .suggested-chip {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
+    height: 28px;
     max-width: 100%;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    background: var(--surface);
+    padding: 0 10px;
+    border-radius: var(--radius-full);
+    background: var(--card);
     border: 0.5px solid var(--border);
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
   .suggested-chip:hover {
@@ -694,8 +705,8 @@
     color: var(--text-1);
   }
   .need-root-hint {
-    font-size: var(--fs-caption);
-    color: var(--warn);
+    font-size: var(--fs-footnote);
+    color: var(--text-3);
     text-align: center;
   }
 
@@ -704,9 +715,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 9px 11px;
-    border-radius: var(--radius-md);
+    gap: 12px;
+    padding: 12px;
+    border-radius: var(--radius-card);
     background: var(--card);
     border: 0.5px solid var(--border);
     box-shadow: var(--card-shadow);
@@ -718,14 +729,14 @@
   }
   .onb-autostart-title {
     font-size: var(--fs-body);
-    font-weight: 600;
+    font-weight: var(--fw-medium);
     color: var(--text-1);
   }
   .onb-autostart-desc {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
-    margin-top: 1px;
-    line-height: 1.35;
+    margin-top: 2px;
+    line-height: 1.4;
   }
 
 
@@ -734,8 +745,8 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 11px 12px;
+    gap: 8px;
+    padding: 12px;
     border-radius: var(--radius-card);
     background: var(--card);
     border: 0.5px solid var(--border);
@@ -746,7 +757,7 @@
   .perm-head {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
   }
   .info-icon {
     width: 20px;
@@ -760,23 +771,23 @@
     flex-shrink: 0;
   }
   .info-icon.ok {
-    background: var(--ok-soft);
-    color: var(--ok);
+    background: var(--ink);
+    color: var(--on-ink);
   }
   .info-title,
   .perm-title {
     font-size: var(--fs-body);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
   }
   .info-desc,
   .perm-desc {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
     line-height: 1.45;
   }
   .cmd-label {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-caption);
     color: var(--text-3);
   }
   .cmd-row {
@@ -790,20 +801,22 @@
     padding: 6px 8px;
     border-radius: var(--radius-sm);
     background: var(--surface);
-    font-size: 10.5px;
+    font-size: var(--fs-caption);
     color: var(--text-1);
     white-space: nowrap;
     overflow-x: auto;
     user-select: text;
     -webkit-user-select: text;
     scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
   }
   .cmd::-webkit-scrollbar {
     display: none;
   }
   .cmd-copy {
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     flex-shrink: 0;
   }
   .cmd-icon {
@@ -813,13 +826,14 @@
   .perm-icon {
     width: 28px;
     height: 28px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     background: var(--surface);
     color: var(--text-1);
     flex-shrink: 0;
+    align-self: flex-start;
   }
   .perm-text {
     flex: 1;
@@ -828,20 +842,20 @@
   .perm-status-row {
     display: flex;
     align-items: center;
-    gap: 7px;
-    padding-left: 37px;
+    gap: 8px;
+    padding-left: 38px;
   }
   .perm-status {
     flex: 1;
     min-width: 0;
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
   .status-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--text-3);
+    background: var(--dot-idle);
     flex-shrink: 0;
     transition: background-color var(--dur-std) var(--ease-std);
   }
@@ -849,19 +863,19 @@
     background: var(--ok);
   }
   .status-dot.warn {
-    background: var(--warn);
+    background: var(--dot-idle);
   }
   .status-dot.err {
     background: var(--err);
   }
   .fw-line {
-    padding-left: 37px;
-    font-size: var(--fs-caption);
+    padding-left: 38px;
+    font-size: var(--fs-footnote);
     color: var(--text-3);
-    line-height: 1.4;
+    line-height: 1.45;
   }
   .fw-line.warn {
-    color: var(--warn);
+    color: var(--text-1);
   }
 
   .login-emblem {
@@ -880,11 +894,11 @@
       transform var(--dur-slow) var(--ease-spring);
   }
   .login-emblem.on {
-    color: var(--ok);
+    color: var(--text-1);
     transform: scale(1.04);
   }
   .login-where {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
     color: var(--text-3);
     text-align: center;
   }

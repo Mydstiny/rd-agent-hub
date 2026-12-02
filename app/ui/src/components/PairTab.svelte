@@ -188,15 +188,16 @@
     background: var(--card);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
-    padding: 14px;
+    box-shadow: var(--card-shadow);
+    padding: 16px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
   }
 
   .qr-title {
-    font-size: var(--fs-headline);
-    font-weight: 600;
+    font-size: var(--fs-display);
+    font-weight: var(--fw-semibold);
     color: var(--text-1);
     text-align: center;
   }
@@ -205,8 +206,10 @@
     font-size: var(--fs-footnote);
     color: var(--text-2);
     text-align: center;
-    margin-top: 3px;
-    line-height: 1.45;
+    margin: 4px auto 0;
+    max-width: 300px;
+    line-height: 1.5;
+    text-wrap: balance;
   }
 
   .qr-stage {
@@ -283,7 +286,7 @@
     background: var(--scrim);
     color: var(--scrim-text);
     font-size: var(--fs-body);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
   }
 
   .qr-skeleton {
@@ -332,7 +335,7 @@
   /* Linear and exactly as long as the 1s tick, so the ring never stalls between updates. */
   .ring-fg {
     fill: none;
-    stroke: var(--accent);
+    stroke: var(--ink);
     stroke-width: 2.2;
     stroke-linecap: round;
     transition:
@@ -340,13 +343,12 @@
       stroke var(--dur-std) var(--ease-std);
   }
   .ring-fg.warn {
-    stroke: var(--warn);
+    stroke: var(--text-3);
   }
 
   .ring-text {
     font-size: var(--fs-footnote);
     color: var(--text-2);
-    font-weight: 500;
   }
   .ring-text.expired {
     color: var(--err);
@@ -359,7 +361,7 @@
   }
 
   .port-tag {
-    font-size: var(--fs-micro);
+    font-size: var(--fs-footnote);
   }
 
   .addr-grid {
@@ -371,24 +373,26 @@
   .addr-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 5px 9px;
-    border-radius: var(--radius-sm);
+    gap: 6px;
+    max-width: 100%;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-full);
     background: var(--card);
     border: 0.5px solid var(--border);
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
     color: var(--text-2);
   }
-  .addr-chip.mesh {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
   .addr-tag {
-    font-weight: 600;
+    font-weight: var(--fw-medium);
+    color: var(--text-1);
+    white-space: nowrap;
   }
   .addr-val {
-    font-size: var(--fs-caption);
+    font-size: var(--fs-footnote);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .security-foot {
@@ -396,8 +400,9 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    padding: 4px 8px;
-    font-size: var(--fs-caption);
+    padding: 0 16px;
+    font-size: var(--fs-footnote);
+    line-height: 1.45;
     color: var(--text-3);
     text-align: center;
   }

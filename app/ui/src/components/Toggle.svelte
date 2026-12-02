@@ -54,11 +54,11 @@
 <style>
   .mac-switch {
     position: relative;
-    width: 34px;
-    height: 20px;
+    width: 36px;
+    height: 22px;
     border-radius: var(--radius-full);
-    background: var(--seg-track);
-    border: 0.5px solid var(--border-strong);
+    background: var(--surface-hover);
+    border: 0.5px solid var(--border);
     padding: 0;
     flex-shrink: 0;
     transition:
@@ -74,28 +74,32 @@
   .mac-switch:hover:not(:disabled) {
     background: var(--surface-hover);
   }
+  /* Neutral switch: ink track when on (black in light, near-white in dark). */
   .mac-switch.on {
-    background: var(--accent);
+    background: var(--ink);
     border-color: transparent;
   }
   .mac-switch.on:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--accent) 90%, var(--text-1));
+    background: color-mix(in srgb, var(--ink) 86%, transparent);
   }
 
   .thumb {
     position: absolute;
-    top: 1.5px;
-    left: 1.5px;
-    width: 16px;
-    height: 16px;
+    top: 2px;
+    left: 2px;
+    width: 17px;
+    height: 17px;
     border-radius: 50%;
     background: #ffffff;
-    box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.22);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
     transform: translateX(0);
-    transition: transform var(--dur-std) var(--ease-std);
+    transition:
+      transform var(--dur-std) var(--ease-spring),
+      background-color var(--dur-std) var(--ease-std);
   }
   .mac-switch.on .thumb {
     transform: translateX(14px);
+    background: var(--on-ink);
   }
 
   /* Thumb stretches ~10% mid-travel and settles, no bounce (spec 06 §9.1). */
