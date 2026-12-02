@@ -374,6 +374,11 @@ impl HubRuntime {
                         continue;
                     }
                     let mut changed = false;
+                    // Capability upgrades (e.g. Antigravity transcripts became spectatable).
+                    if existing.summary.spectatable != h_info.caps.spectate {
+                        existing.summary.spectatable = h_info.caps.spectate;
+                        changed = true;
+                    }
                     if let Some(ref t) = meta.title
                         && !t.trim().is_empty()
                         && existing.summary.title != *t
@@ -720,7 +725,7 @@ impl HubRuntime {
         harness: hub_proto::HarnessId,
         native_id: &str,
     ) -> bool {
-        const ITEM_PARSER_REV: &str = "6";
+        const ITEM_PARSER_REV: &str = "7";
         let key = format!("item_parser_rev:{sid}");
         if self.db.get_meta(&key).ok().flatten().as_deref() == Some(ITEM_PARSER_REV) {
             return false;
@@ -1621,11 +1626,28 @@ impl HubRuntime {
         params: SidParams,
     ) -> HubResult<SessionAgentsResult> {
         let _ = self.resolve_session_paths(&params.sid)?;
-        let items = self.db.list_all_items(&params.sid)?;
-        let agents = items
+        let row = self
+            .db
+            .get_session(&params.sid)?
+            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        let mut agents: Vec<Item> = self
+            .db
+            .list_all_items(&params.sid)?
             .into_iter()
             .filter(|i| matches!(i.payload, ItemPayload::Subagent { .. }))
             .collect();
+        // Cached items only hold the pages a client has opened (and Codex rollouts never carry
+        // subagent items): also ask the harness's own records, which list every subagent.
+        let managed = self.sessions.contains(&params.sid).await;
+        if let Ok(adapter) = self.get_adapter(row.harness)
+            && let Ok(Ok(native)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                adapter.list_subagents(&row.native_id),
+            )
+            .await
+        {
+            merge_subagent_items(&mut agents, native, !managed);
+        }
         Ok(SessionAgentsResult { agents })
     }
 
@@ -1663,6 +1685,28 @@ impl HubRuntime {
             .filter(|i| i.agent.as_deref() == Some(params.agent_id.as_str()))
             .filter(|i| params.before.is_none_or(|b| i.seq < b))
             .collect();
+        if matching.is_empty()
+            && let Some(row) = self.db.get_session(&params.sid)?
+            && let Ok(adapter) = self.get_adapter(row.harness)
+            && let Ok(Ok(page)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                adapter.read_subagent_items(
+                    &row.native_id,
+                    &params.agent_id,
+                    PageReq {
+                        before: params.before,
+                        limit,
+                    },
+                ),
+            )
+            .await
+            && !page.items.is_empty()
+        {
+            return Ok(SessionAgentItemsResult {
+                items: page.items,
+                more: page.more,
+            });
+        }
         let more = matching.len() > limit;
         let start = matching.len().saturating_sub(limit);
         Ok(SessionAgentItemsResult {
@@ -4197,6 +4241,37 @@ fn validate_send_input(input: &SendInput) -> HubResult<()> {
     Ok(())
 }
 
+/// Merges subagent items read from the harness into the cached ones, keyed by `agent_id`.
+/// `prefer_native` (sessions the Hub does not run) lets the harness's newer state win; for a
+/// session the Hub runs, the live cached item stays and only missing subagents are added.
+fn merge_subagent_items(cached: &mut Vec<Item>, native: Vec<Item>, prefer_native: bool) {
+    fn agent_key(it: &Item) -> Option<&str> {
+        match &it.payload {
+            ItemPayload::Subagent { agent_id, .. } => Some(agent_id.as_str()),
+            _ => None,
+        }
+    }
+    for item in native {
+        let Some(key) = agent_key(&item).map(ToString::to_string) else {
+            continue;
+        };
+        match cached
+            .iter_mut()
+            .find(|c| agent_key(c) == Some(key.as_str()))
+        {
+            Some(existing) if prefer_native => {
+                let (id, seq, turn) = (existing.id.clone(), existing.seq, existing.turn.clone());
+                *existing = item;
+                existing.id = id;
+                existing.seq = seq;
+                existing.turn = turn;
+            }
+            Some(_) => {}
+            None => cached.push(item),
+        }
+    }
+}
+
 fn map_adapter_error(err: AdapterError) -> HubError {
     match err {
         AdapterError::Unsupported(cap) => HubError::protocol_with_data(
@@ -4340,15 +4415,29 @@ fn scan_agy_cli_summary_db() -> Vec<hub_adapters::NativeSessionMeta> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let db_path = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("conversation_summaries.db");
+    // The CLI's index and the Antigravity desktop app's own index: conversations started in the
+    // desktop app are listed (read-only: `agy acp` cannot resume them) and their run status shows.
+    let mut out: Vec<hub_adapters::NativeSessionMeta> = Vec::new();
+    for app_dir in ["antigravity-cli", "antigravity"] {
+        let db_path = home
+            .join(".gemini")
+            .join(app_dir)
+            .join("conversation_summaries.db");
+        for meta in scan_agy_summary_db_at(&db_path) {
+            if !out.iter().any(|m| m.native_id == meta.native_id) {
+                out.push(meta);
+            }
+        }
+    }
+    out
+}
+
+fn scan_agy_summary_db_at(db_path: &Path) -> Vec<hub_adapters::NativeSessionMeta> {
     if !db_path.is_file() {
         return Vec::new();
     }
     let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &db_path,
+        db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
         return Vec::new();
@@ -4456,5 +4545,63 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod subagent_merge_tests {
+    use super::merge_subagent_items;
+    use hub_proto::{Item, ItemPayload, ItemStatus, SubagentState};
+
+    fn sub(id: &str, agent: &str, state: SubagentState, seq: u64) -> Item {
+        Item {
+            id: id.to_string(),
+            turn: "turn_1".to_string(),
+            seq,
+            ts: 0,
+            status: ItemStatus::Done,
+            agent: None,
+            payload: ItemPayload::Subagent {
+                agent_id: agent.to_string(),
+                name: agent.to_string(),
+                parent: None,
+                state,
+                summary: None,
+                tools: 0,
+                started_at: 0,
+                ended_at: None,
+            },
+        }
+    }
+
+    #[test]
+    fn harness_records_fill_in_and_refresh_cached_subagents() {
+        let mut cached = vec![sub("cached-a", "a", SubagentState::Running, 40)];
+        let native = vec![
+            sub("n-a", "a", SubagentState::Done, 1),
+            sub("n-b", "b", SubagentState::Running, 2),
+        ];
+        merge_subagent_items(&mut cached, native.clone(), true);
+        assert_eq!(cached.len(), 2);
+        assert_eq!(cached[0].id, "cached-a");
+        assert_eq!(cached[0].seq, 40);
+        assert!(matches!(
+            cached[0].payload,
+            ItemPayload::Subagent {
+                state: SubagentState::Done,
+                ..
+            }
+        ));
+        // A session the Hub runs keeps its live item and only gains missing subagents.
+        let mut live = vec![sub("live-a", "a", SubagentState::Running, 7)];
+        merge_subagent_items(&mut live, native, false);
+        assert_eq!(live.len(), 2);
+        assert!(matches!(
+            live[0].payload,
+            ItemPayload::Subagent {
+                state: SubagentState::Running,
+                ..
+            }
+        ));
     }
 }

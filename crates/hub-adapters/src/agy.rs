@@ -1,8 +1,10 @@
+use crate::agy_local;
 use crate::classify::classify_tool;
 use crate::common::{
-    IncomingJsonRpc, JsonRpcClient, ProcessSpawner, RealProcessSpawner, SpawnRequest,
-    VERSION_PROBE_TIMEOUT, classify_harness_error, global_downgrade_cache, locate_binary, make_id,
-    now_ms, probe_binary_version, run_cli_oneshot,
+    IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
+    SPECTATE_FALLBACK_POLL, SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error,
+    global_downgrade_cache, locate_binary, make_id, now_ms, probe_binary_version, run_cli_oneshot,
+    watch_path_changes,
 };
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
@@ -32,7 +34,10 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 pub fn agy_capabilities() -> Capabilities {
     let mut reasons = BTreeMap::new();
-    reasons.insert("spectate".to_string(), "cap.agy.no_public_log".to_string());
+    reasons.insert(
+        "subagents".to_string(),
+        "cap.agy.subagents_read_only".to_string(),
+    );
     reasons.insert(
         "quotaWindows".to_string(),
         "cap.agy.private_quota".to_string(),
@@ -77,7 +82,7 @@ pub fn agy_capabilities() -> Capabilities {
         compact: false,
         rename: false,
         native_queue: NativeQueueCap::Bool(false),
-        subagents: ReadCap::Bool(false),
+        subagents: ReadCap::Read,
         computer: ComputerCap::Bool(false),
         plan: true,
         todo: true,
@@ -91,7 +96,7 @@ pub fn agy_capabilities() -> Capabilities {
         rewind_conversation: RewindCap::Bool(false),
         quota_windows: false,
         usage: UsageCap::Bool(true),
-        spectate: false,
+        spectate: true,
         images: ImageCap::Bool(true),
         files: true,
         reasons,
@@ -1106,12 +1111,9 @@ impl AgyAdapter {
         if let Some(ref custom) = self.presence_dir_override {
             return Some(custom.clone());
         }
-        dirs::home_dir().map(|h| {
-            h.join(".gemini")
-                .join("antigravity-cli")
-                .join("conversations")
-                .join("presence")
-        })
+        // `agy` 1.5 keeps presence locks in `~/.gemini/antigravity-cli/presence` (the old
+        // `conversations/presence` path no longer exists, so nothing was ever detected).
+        dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("presence"))
     }
 
     /// 会话的创建与更新时间。ACP 的 `session/list` 条目里有 `updatedAt` 就用它；没有时用对话文件
@@ -1130,6 +1132,7 @@ impl AgyAdapter {
         if let Some(presence) = self.presence_dir()
             && let Some(cli_dir) = presence.parent()
         {
+            dirs_to_try.push(cli_dir.join("conversations"));
             dirs_to_try.push(cli_dir.to_path_buf());
         }
         if self.presence_dir_override.is_none()
@@ -1265,23 +1268,50 @@ impl AgyAdapter {
         let Some(dir) = self.presence_dir() else {
             return false;
         };
-        dir.join(format!("{native_id}.lock")).exists()
+        agy_local::presence_lock_held(&dir.join(format!("{native_id}.lock")))
     }
+
+    /// Real `~/.gemini` records are only consulted when the adapter is not pointed at a test dir.
+    fn uses_real_home(&self) -> bool {
+        self.presence_dir_override.is_none()
+    }
+}
+
+/// `CAPABILITY_UNAVAILABLE` `data.cap` for a conversation owned by the Antigravity desktop app:
+/// `agy acp` refuses to load or resume it, so it can only be watched, not continued, from the Hub.
+pub const AGY_DESKTOP_RESUME_CAP: &str = "resume_antigravity_app_session";
+
+/// Items replayed when spectating starts; later changes are all sent.
+const SPECTATE_INITIAL_REPLAY: usize = 200;
+
+fn map_other_app_error(err: AdapterError) -> AdapterError {
+    match err {
+        AdapterError::Protocol(ref msg) if msg.contains("belongs to another app") => {
+            AdapterError::Unsupported(AGY_DESKTOP_RESUME_CAP.to_string())
+        }
+        other => other,
+    }
+}
+
+/// Applies `before` / `limit` paging to a full item list (newest page last).
+fn page_tail(mut items: Vec<Item>, page: &PageReq) -> HistoryPage {
+    if let Some(before) = page.before {
+        items.retain(|it| it.seq < before);
+    }
+    let limit = if page.limit == 0 { 200 } else { page.limit };
+    let more = items.len() > limit;
+    if more {
+        let start = items.len() - limit;
+        items = items.split_off(start);
+    }
+    HistoryPage { items, more }
 }
 
 /// Reads the latest `PLANNER_RESPONSE` model from `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`
 /// and splits any trailing effort suffix (`-xhigh`, `-high`, `-medium`, `-low`, `-max`).
 fn agy_brain_transcript_config(native_id: &str) -> Option<SessionConfig> {
     use std::io::{Read, Seek, SeekFrom};
-    let home = dirs::home_dir()?;
-    let path = home
-        .join(".gemini")
-        .join("antigravity")
-        .join("brain")
-        .join(native_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
+    let path = agy_local::brain_transcript_path(native_id)?;
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     const TAIL: u64 = 256 * 1024;
@@ -1446,6 +1476,22 @@ impl HarnessAdapter for AgyAdapter {
     }
 
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
+        if self.uses_real_home() {
+            let owned = native_id.to_string();
+            let desktop_items = tokio::task::spawn_blocking(move || {
+                if agy_local::is_desktop_app_conversation(&owned) {
+                    agy_local::read_transcript_items(&owned, None)
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(items) = desktop_items {
+                return Ok(page_tail(items, &page));
+            }
+        }
         // Replay history via ACP `session/load` on an on-demand daemon (P1-17)
         let daemon = self.ensure_daemon(Path::new(".")).await?;
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1486,7 +1532,20 @@ impl HarnessAdapter for AgyAdapter {
                 routes.remove(native_id);
             }
         }
-        load_res?;
+        if let Err(err) = load_res {
+            // Desktop-app conversations cannot be loaded by the CLI: read the transcript instead.
+            if self.uses_real_home() {
+                let owned = native_id.to_string();
+                if let Ok(Some(items)) = tokio::task::spawn_blocking(move || {
+                    agy_local::read_transcript_items(&owned, None)
+                })
+                .await
+                {
+                    return Ok(page_tail(items, &page));
+                }
+            }
+            return Err(err);
+        }
 
         let mut items = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -1526,6 +1585,20 @@ impl HarnessAdapter for AgyAdapter {
         {
             return Err(AdapterError::SessionBusyElsewhere);
         }
+        if let Some(ref id) = spec.native_id
+            && self.uses_real_home()
+        {
+            let owned = id.clone();
+            let desktop =
+                tokio::task::spawn_blocking(move || agy_local::is_desktop_app_conversation(&owned))
+                    .await
+                    .unwrap_or(false);
+            if desktop {
+                return Err(AdapterError::Unsupported(
+                    AGY_DESKTOP_RESUME_CAP.to_string(),
+                ));
+            }
+        }
 
         let daemon = self.ensure_daemon(&spec.cwd).await?;
         let requested_native = matches!(spec.config.mode.as_deref(), None | Some("native"));
@@ -1544,7 +1617,11 @@ impl HarnessAdapter for AgyAdapter {
             });
             match daemon.rpc.request("session/resume", params.clone()).await {
                 Ok(v) => v,
-                Err(_) => daemon.rpc.request("session/load", params).await?,
+                Err(_) => daemon
+                    .rpc
+                    .request("session/load", params)
+                    .await
+                    .map_err(map_other_app_error)?,
             }
         } else {
             daemon
@@ -1682,30 +1759,134 @@ impl HarnessAdapter for AgyAdapter {
     }
 
     async fn external_activity(&self) -> AdapterResult<Vec<ExternalActivity>> {
-        let Some(dir) = self.presence_dir() else {
-            return Ok(Vec::new());
-        };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Ok(Vec::new());
-        };
-        let mut active = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("lock")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        let dir = self.presence_dir();
+        let real_home = self.uses_real_home();
+        let active = tokio::task::spawn_blocking(move || {
+            let mut active: Vec<ExternalActivity> = Vec::new();
+            // CLI sessions: a presence lock that is actually held (stale lock files stay behind).
+            if let Some(dir) = dir
+                && let Ok(entries) = std::fs::read_dir(&dir)
             {
-                active.push(ExternalActivity {
-                    native_id: stem.to_string(),
-                    pid: None,
-                    busy: true,
-                });
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("lock")
+                        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        && agy_local::presence_lock_held(&p)
+                    {
+                        active.push(ExternalActivity {
+                            native_id: stem.to_string(),
+                            pid: None,
+                            busy: true,
+                        });
+                    }
+                }
             }
-        }
+            // Desktop app conversations: run status from the summary database.
+            if real_home {
+                for id in agy_local::busy_top_level_ids() {
+                    if !active.iter().any(|a| a.native_id == id) {
+                        active.push(ExternalActivity {
+                            native_id: id,
+                            pid: None,
+                            busy: true,
+                        });
+                    }
+                }
+            }
+            active
+        })
+        .await
+        .unwrap_or_default();
         Ok(active)
     }
 
-    async fn spectate(&self, _native_id: &str, _sink: EventSink) -> AdapterResult<SpectateHandle> {
-        Err(AdapterError::Unsupported("spectate".to_string()))
+    async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle> {
+        let path = self
+            .uses_real_home()
+            .then(|| agy_local::brain_transcript_path(native_id))
+            .flatten()
+            .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
+        let owned_id = native_id.to_string();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (_watcher, mut fs_rx) = watch_path_changes(&path);
+            let mut cursor = IncrementalJsonlCursor::new(path.clone());
+            let mut lines: Vec<Value> = Vec::new();
+            let mut sent: HashMap<String, Item> = HashMap::new();
+            loop {
+                if let Ok((new_vals, was_reset)) = cursor.poll_new_values() {
+                    if was_reset {
+                        lines.clear();
+                        sent.clear();
+                    }
+                    if !new_vals.is_empty() || was_reset {
+                        lines.extend(new_vals);
+                        let items = agy_local::transcript_items(&lines, &owned_id, None);
+                        // First pass: replay only the tail (a long desktop conversation has
+                        // thousands of steps; older ones are read through session.read paging).
+                        let replay_from = if sent.is_empty() {
+                            items.len().saturating_sub(SPECTATE_INITIAL_REPLAY)
+                        } else {
+                            0
+                        };
+                        for (i, item) in items.into_iter().enumerate() {
+                            // Re-send an item whose status or tool output changed.
+                            if sent.get(&item.id) != Some(&item) {
+                                sent.insert(item.id.clone(), item.clone());
+                                if i >= replay_from {
+                                    let _ = sink.send(AdapterEvent::ItemCompleted { item });
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = &mut rx => break,
+                    maybe_ev = fs_rx.recv() => {
+                        if maybe_ev.is_none() {
+                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
+                }
+            }
+        });
+        Ok(SpectateHandle::new(tx))
+    }
+
+    async fn list_subagents(&self, native_id: &str) -> AdapterResult<Vec<Item>> {
+        if !self.uses_real_home() {
+            return Ok(Vec::new());
+        }
+        let owned = native_id.to_string();
+        Ok(
+            tokio::task::spawn_blocking(move || agy_local::subagent_items(&owned))
+                .await
+                .unwrap_or_default(),
+        )
+    }
+
+    async fn read_subagent_items(
+        &self,
+        _native_id: &str,
+        agent_id: &str,
+        page: PageReq,
+    ) -> AdapterResult<HistoryPage> {
+        if !self.uses_real_home() {
+            return Ok(HistoryPage {
+                items: Vec::new(),
+                more: false,
+            });
+        }
+        let owned = agent_id.to_string();
+        let items = tokio::task::spawn_blocking(move || {
+            agy_local::read_transcript_items(&owned, Some(&owned))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        Ok(page_tail(items, &page))
     }
 
     async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {

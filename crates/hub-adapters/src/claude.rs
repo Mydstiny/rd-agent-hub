@@ -776,6 +776,64 @@ impl HarnessAdapter for ClaudeAdapter {
         Ok(by_id.into_values().collect())
     }
 
+    async fn list_subagents(&self, native_id: &str) -> AdapterResult<Vec<Item>> {
+        let Some(path) = self.find_session_file(native_id) else {
+            return Ok(Vec::new());
+        };
+        let owned = native_id.to_string();
+        Ok(tokio::task::spawn_blocking(move || {
+            parse_claude_subagent_items(&path, &owned)
+                .into_iter()
+                .filter(|it| matches!(it.payload, ItemPayload::Subagent { .. }))
+                .collect()
+        })
+        .await
+        .unwrap_or_default())
+    }
+
+    async fn read_subagent_items(
+        &self,
+        native_id: &str,
+        agent_id: &str,
+        page: PageReq,
+    ) -> AdapterResult<HistoryPage> {
+        if agent_id.is_empty() || agent_id.contains('/') || agent_id.contains("..") {
+            return Err(AdapterError::NotFound(agent_id.to_string()));
+        }
+        let session = self
+            .find_session_file(native_id)
+            .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
+        let file = session
+            .parent()
+            .map(|p| {
+                p.join(native_id)
+                    .join("subagents")
+                    .join(format!("{agent_id}.jsonl"))
+            })
+            .filter(|f| f.is_file())
+            .ok_or_else(|| AdapterError::NotFound(agent_id.to_string()))?;
+        let (nid, aid) = (native_id.to_string(), agent_id.to_string());
+        let mut items = tokio::task::spawn_blocking(move || -> AdapterResult<Vec<Item>> {
+            let entries = read_jsonl_or_zstd(&file)?;
+            Ok(parse_claude_entries_to_items(
+                &entries,
+                &format!("{nid}:{aid}"),
+                Some(&aid),
+            ))
+        })
+        .await
+        .map_err(|e| AdapterError::Internal(e.to_string()))??;
+        if let Some(before) = page.before {
+            items.retain(|it| it.seq < before);
+        }
+        let limit = if page.limit == 0 { 200 } else { page.limit };
+        let more = items.len() > limit;
+        if more {
+            items = items.split_off(items.len() - limit);
+        }
+        Ok(HistoryPage { items, more })
+    }
+
     async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle> {
         let path = self
             .find_session_file(native_id)
@@ -875,7 +933,7 @@ impl HarnessAdapter for ClaudeAdapter {
                     ClaudeUsageProbe::Quota(q) => {
                         let merged = {
                             let mut guard = self.last_quota.lock().unwrap();
-                            let merged = merge_probe_with_live(q, guard.as_ref());
+                            let merged = merge_probe_with_live(*q, guard.as_ref());
                             *guard = Some(merged.clone());
                             merged
                         };
@@ -2304,7 +2362,7 @@ fn parse_claude_rate_limit(info: &Value) -> Quota {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ClaudeUsageProbe {
     /// Plan and/or windows reported by the CLI.
-    Quota(Quota),
+    Quota(Box<Quota>),
     /// The CLI answered but has no plan windows; the reason code goes to `Quota.reason`.
     NoWindows(&'static str),
     /// The CLI could not be asked (spawn failure, timeout, unknown control request).
@@ -2452,7 +2510,7 @@ pub(crate) fn parse_claude_get_usage(
         .max()
         .map(|resets_at| QuotaLimited { resets_at });
     let reason = windows.is_empty().then(|| "no_plan_limits".to_string());
-    ClaudeUsageProbe::Quota(Quota {
+    ClaudeUsageProbe::Quota(Box::new(Quota {
         harness: HarnessId::Claude,
         plan,
         updated_at: now,
@@ -2461,7 +2519,7 @@ pub(crate) fn parse_claude_get_usage(
         state: QuotaState::Ok,
         limited,
         reason,
-    })
+    }))
 }
 
 fn usage_window(w: &Value, kind: QuotaWindowKind, label: Option<&str>) -> Option<QuotaWindow> {
@@ -3023,6 +3081,14 @@ fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Ite
             .filter(|it| matches!(it.payload, ItemPayload::Tool { .. }))
             .count() as u32;
         let ts = file_mtime_ms(&file);
+        let started_at = sub_items.first().map(|it| it.ts).unwrap_or(ts);
+        let (name, agent_type) = claude_subagent_meta(&file.with_extension("meta.json"));
+        let prompt = sub_items.iter().find_map(|it| match &it.payload {
+            ItemPayload::User { text, .. } if !text.trim().is_empty() => {
+                Some(text.trim().chars().take(400).collect::<String>())
+            }
+            _ => None,
+        });
         out.push(Item {
             id: stable_id("cld_sub", &format!("{native_id}:{agent_id}")),
             turn: "turn_1".to_string(),
@@ -3032,18 +3098,41 @@ fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Ite
             agent: None,
             payload: ItemPayload::Subagent {
                 agent_id: agent_id.clone(),
-                name: agent_id,
+                name: match (name, agent_type) {
+                    (Some(n), Some(t)) => format!("{n} ({t})"),
+                    (Some(n), None) => n,
+                    (None, Some(t)) => format!("{t} {agent_id}"),
+                    (None, None) => agent_id,
+                },
                 parent: None,
                 state: SubagentState::Done,
-                summary: None,
+                summary: prompt,
                 tools: tool_count,
-                started_at: ts,
+                started_at,
                 ended_at: Some(ts),
             },
         });
         out.extend(sub_items);
     }
     out
+}
+
+/// `(description, agentType)` from a subagent's `agent-<id>.meta.json`, when present.
+fn claude_subagent_meta(path: &Path) -> (Option<String>, Option<String>) {
+    let Some(v) = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return (None, None);
+    };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    (get("description"), get("agentType"))
 }
 
 fn parse_claude_entries_to_items(
@@ -3344,7 +3433,7 @@ mod usage_probe_tests {
             parse_claude_get_usage(&body, Some(&signed_out), 1),
             ClaudeUsageProbe::NoWindows("not_logged_in")
         );
-        let api_key = json!({ "tokenSource": "none", "apiKeySource": "ANTHROPIC_API_KEY" });
+        let api_key = json!({ "tokenSource": "none", "apiKeySource": "user_settings" });
         assert_eq!(
             parse_claude_get_usage(&body, Some(&api_key), 1),
             ClaudeUsageProbe::NoWindows("no_plan_limits")

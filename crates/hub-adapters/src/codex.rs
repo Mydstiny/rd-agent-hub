@@ -92,7 +92,8 @@ pub fn codex_capabilities() -> Capabilities {
         rename: true,
         native_queue: NativeQueueCap::Bool(true),
         subagents: ReadCap::Bool(true),
-        computer: ComputerCap::Bool(false),
+        // Computer use (the `cua` agent) shows up as Computer tool items; the Hub only reads them.
+        computer: ComputerCap::Actions,
         plan: true,
         todo: true,
         background: ReadCap::Bool(true),
@@ -714,6 +715,47 @@ impl HarnessAdapter for CodexAdapter {
         }
 
         Err(AdapterError::NotFound(native_id.to_string()))
+    }
+
+    async fn list_subagents(&self, native_id: &str) -> AdapterResult<Vec<Item>> {
+        let Some(home) = self.codex_home() else {
+            return Ok(Vec::new());
+        };
+        let parent = native_id.to_string();
+        Ok(
+            tokio::task::spawn_blocking(move || codex_subagent_items(&home, &parent, now_ms()))
+                .await
+                .unwrap_or_default(),
+        )
+    }
+
+    async fn read_subagent_items(
+        &self,
+        native_id: &str,
+        agent_id: &str,
+        page: PageReq,
+    ) -> AdapterResult<HistoryPage> {
+        // Codex subagents are threads of their own: read the child's rollout, but only for a
+        // child recorded under this parent.
+        let Some(home) = self.codex_home() else {
+            return Err(AdapterError::NotFound(agent_id.to_string()));
+        };
+        let (parent, child) = (native_id.to_string(), agent_id.to_string());
+        let known = tokio::task::spawn_blocking(move || {
+            codex_subagent_items(&home, &parent, 0)
+                .iter()
+                .any(|it| matches!(&it.payload, ItemPayload::Subagent { agent_id, .. } if *agent_id == child))
+        })
+        .await
+        .unwrap_or(false);
+        if !known {
+            return Err(AdapterError::NotFound(agent_id.to_string()));
+        }
+        let mut hist = self.read_history(agent_id, page).await?;
+        for it in &mut hist.items {
+            it.agent = Some(agent_id.to_string());
+        }
+        Ok(hist)
     }
 
     async fn read_usage(&self, native_id: &str) -> Option<SessionUsage> {
@@ -3130,11 +3172,18 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                 }
             }
             "function_call" | "custom_tool_call" => {
-                let name = p
-                    .get("name")
+                let base_name = p.get("name").and_then(Value::as_str).unwrap_or("tool");
+                // Namespaced tools (`mcp__cua_repl` / `js`, `collaboration` / `spawn_agent`): keep
+                // the MCP server in the name and let the namespace steer the category, so the
+                // computer-use agent lands under Computer instead of Other.
+                let namespace = p
+                    .get("namespace")
                     .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
+                    .filter(|s| !s.is_empty());
+                let name = match namespace {
+                    Some(ns) if ns.starts_with("mcp__") => format!("{ns}__{base_name}"),
+                    _ => base_name.to_string(),
+                };
                 // code 模式下 `exec` 里只调用了 `tools.view_image(...)` 时，按查看图片归类，而不是「执行命令」。
                 let input = p.get("input").and_then(Value::as_str).unwrap_or("");
                 let class = if name == "exec"
@@ -3143,7 +3192,7 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                 {
                     classify_tool("view_image", None)
                 } else {
-                    classify_tool(&name, None)
+                    classify_tool(base_name, namespace)
                 };
                 let target = codex_call_target(p);
                 if let Some(call_id) = p.get("call_id").and_then(Value::as_str) {
@@ -3190,6 +3239,106 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
     }
 
     items
+}
+
+/// Newest `state_<n>.sqlite` in the Codex home (the thread index Codex Desktop and the CLI share).
+fn codex_state_db(home: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(home)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u32>()
+                .ok()?;
+            Some((n, e.path()))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, p)| p)
+}
+
+/// Subagent threads spawned by `parent` (`thread_spawn_edges` joined with `threads`). An `open`
+/// edge whose child thread was updated in the last two minutes counts as running.
+pub(crate) fn codex_subagent_items(home: &Path, parent: &str, now: i64) -> Vec<Item> {
+    const RUNNING_WINDOW_MS: i64 = 120_000;
+    let Some(db) = codex_state_db(home) else {
+        return Vec::new();
+    };
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT e.child_thread_id, e.status, t.agent_nickname, t.agent_role, t.agent_path,          t.title, t.first_user_message, t.created_at_ms, t.updated_at_ms          FROM thread_spawn_edges e LEFT JOIN threads t ON t.id = e.child_thread_id          WHERE e.parent_thread_id = ?1 ORDER BY COALESCE(t.created_at_ms, 0) LIMIT 500",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([parent], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+            r.get::<_, Option<i64>>(8)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    rows.flatten()
+        .enumerate()
+        .map(
+            |(i, (child, status, nick, role, path, title, first_msg, created, updated))| {
+                let created = created.unwrap_or(0);
+                let updated = updated.unwrap_or(created);
+                let running = status == "open" && now > 0 && now - updated < RUNNING_WINDOW_MS;
+                let label = non_empty(nick)
+                    .or_else(|| non_empty(path.clone()))
+                    .or_else(|| non_empty(role.clone()))
+                    .unwrap_or_else(|| format!("agent {}", &child[..child.len().min(8)]));
+                let name = match non_empty(path) {
+                    Some(p) if !label.contains(&p) => format!("{label} ({p})"),
+                    _ => label,
+                };
+                Item {
+                    id: stable_id("codex_sub", &format!("{parent}:{child}")),
+                    turn: "turn_1".to_string(),
+                    seq: i as u64 + 1,
+                    ts: created,
+                    status: if running {
+                        ItemStatus::Running
+                    } else {
+                        ItemStatus::Done
+                    },
+                    agent: None,
+                    payload: ItemPayload::Subagent {
+                        agent_id: child,
+                        name,
+                        parent: Some(parent.to_string()),
+                        state: if running {
+                            SubagentState::Running
+                        } else {
+                            SubagentState::Done
+                        },
+                        summary: non_empty(title)
+                            .or_else(|| non_empty(first_msg))
+                            .map(|s| s.chars().take(400).collect()),
+                        tools: 0,
+                        started_at: created,
+                        ended_at: (!running).then_some(updated),
+                    },
+                }
+            },
+        )
+        .collect()
 }
 
 /// Context usage from the newest `token_count` event in the last 512 KB of a plain rollout file.
@@ -3574,5 +3723,65 @@ mod window_kind_tests {
     fn missing_duration_falls_back_to_position() {
         let q = parse_codex_rate_limits(&json!({"primary": {"usedPercent": 1.0}})).unwrap();
         assert_eq!(q.windows[0].kind, QuotaWindowKind::FiveHours);
+    }
+}
+
+#[cfg(test)]
+mod subagent_index_tests {
+    use super::codex_subagent_items;
+    use hub_proto::{ItemPayload, SubagentState};
+
+    #[test]
+    fn spawn_edges_become_subagent_items() {
+        let home = std::env::temp_dir().join(format!("rdhub-codex-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // An older index next to the current one must be ignored.
+        std::fs::write(home.join("state_4.sqlite"), b"").unwrap();
+        let conn = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);
+             CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', first_user_message TEXT NOT NULL DEFAULT '',
+               agent_nickname TEXT, agent_role TEXT, agent_path TEXT, created_at_ms INTEGER, updated_at_ms INTEGER);
+             INSERT INTO thread_spawn_edges VALUES ('p', 'c1', 'closed'), ('p', 'c2', 'open'), ('other', 'c3', 'open');
+             INSERT INTO threads VALUES ('c1', '', 'Clean the cache', 'Darwin', NULL, '/root/cleanup', 1000, 2000);
+             INSERT INTO threads VALUES ('c2', 'Review', '', 'Euclid', NULL, NULL, 3000, 9000);",
+        )
+        .unwrap();
+        drop(conn);
+        let items = codex_subagent_items(&home, "p", 10_000);
+        assert_eq!(items.len(), 2);
+        match &items[0].payload {
+            ItemPayload::Subagent {
+                agent_id,
+                name,
+                state,
+                summary,
+                ..
+            } => {
+                assert_eq!(agent_id, "c1");
+                assert_eq!(name, "Darwin (/root/cleanup)");
+                assert_eq!(*state, SubagentState::Done);
+                assert_eq!(summary.as_deref(), Some("Clean the cache"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            &items[1].payload,
+            ItemPayload::Subagent {
+                state: SubagentState::Running,
+                ..
+            }
+        ));
+        // Long after the last update an `open` edge is no longer running.
+        let later = codex_subagent_items(&home, "p", 10_000_000);
+        assert!(matches!(
+            &later[1].payload,
+            ItemPayload::Subagent {
+                state: SubagentState::Done,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

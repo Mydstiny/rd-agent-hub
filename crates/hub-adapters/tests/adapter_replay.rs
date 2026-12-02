@@ -518,6 +518,10 @@ async fn pi_adapter_fixture_replay_end_to_end() {
 async fn agy_adapter_fixture_replay_end_to_end() {
     let tmp = TempDir::new("agy-pres");
     fs::write(tmp.path().join("busy_desktop_sess.lock"), "12345").unwrap();
+    // The CLI leaves lock files behind: only a lock that is held marks a live session.
+    fs::write(tmp.path().join("stale_sess.lock"), "").unwrap();
+    let held = fs::File::open(tmp.path().join("busy_desktop_sess.lock")).unwrap();
+    held.lock().unwrap();
 
     let spawner = FakeProcessSpawner::from_fixture_file(&fixture_path("agy_session.ndjson"))
         .expect("parse agy fixture");
@@ -529,7 +533,7 @@ async fn agy_adapter_fixture_replay_end_to_end() {
 
     let probe = adapter.probe(&LoginEnv::default()).await;
     assert_eq!(probe.id, HarnessId::Agy);
-    assert!(!probe.caps.spectate);
+    assert!(probe.caps.spectate);
     assert!(!probe.caps.modes.iter().any(|m| m.norm == NormMode::Full));
 
     // Presence lock detection & busy refusal
@@ -554,11 +558,11 @@ async fn agy_adapter_fixture_replay_end_to_end() {
         .unwrap();
     assert!(matches!(err, AdapterError::SessionBusyElsewhere));
 
-    // Spectate explicitly unsupported
+    // Spectate reads the brain transcript; there is none for an unknown conversation.
     let (tx_sp, _rx_sp) = mpsc::unbounded_channel();
     assert!(matches!(
         adapter.spectate("any", tx_sp).await,
-        Err(AdapterError::Unsupported(_))
+        Err(AdapterError::NotFound(_))
     ));
 
     // Normal ACP session flow

@@ -1,4 +1,5 @@
 pub mod agy;
+mod agy_local;
 pub mod classify;
 pub mod claude;
 pub mod codex;
@@ -416,6 +417,26 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     /// (for sessions started or modified outside the Hub).
     async fn read_config(&self, _native_id: &str) -> Option<hub_proto::SessionConfig> {
         None
+    }
+
+    /// Subagents of a session, read from the harness's own records (`ItemPayload::Subagent` items
+    /// whose `agent_id` can be passed to [`HarnessAdapter::read_subagent_items`]). Used for sessions
+    /// started outside the Hub, whose cached items rarely contain every subagent.
+    async fn list_subagents(&self, _native_id: &str) -> AdapterResult<Vec<Item>> {
+        Ok(Vec::new())
+    }
+
+    /// The items of one subagent of `native_id`, read from the harness's own records.
+    async fn read_subagent_items(
+        &self,
+        _native_id: &str,
+        _agent_id: &str,
+        _page: PageReq,
+    ) -> AdapterResult<HistoryPage> {
+        Ok(HistoryPage {
+            items: Vec::new(),
+            more: false,
+        })
     }
 
     /// Create or resume a managed session.

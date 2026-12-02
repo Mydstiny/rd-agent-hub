@@ -18,10 +18,22 @@ pub fn classify_tool(native_name: &str, context_hint: Option<&str>) -> ToolClass
                 verb_key: "tool.browser",
             };
         }
-        if hint.contains("computer") || hint.contains("desktop") || hint.contains("screen") {
+        // `cua` = Codex's computer-use agent (`mcp__cua_repl` namespace, tool `js`).
+        if hint.contains("computer")
+            || hint.contains("desktop")
+            || hint.contains("screen")
+            || hint.contains("cua")
+        {
             return ToolClassification {
                 category: ToolCategory::Computer,
                 verb_key: "tool.computer",
+            };
+        }
+        // Codex multi-agent tools (`collaboration` namespace).
+        if hint == "collaboration" && matches!(lower.as_str(), "spawn_agent" | "followup_task") {
+            return ToolClassification {
+                category: ToolCategory::Task,
+                verb_key: "tool.task",
             };
         }
     }
@@ -34,7 +46,7 @@ pub fn classify_tool(native_name: &str, context_hint: Option<&str>) -> ToolClass
                 verb_key: "tool.browser",
             };
         }
-        if lower.contains("computer") || lower.contains("desktop") {
+        if lower.contains("computer") || lower.contains("desktop") || lower.contains("__cua") {
             return ToolClassification {
                 category: ToolCategory::Computer,
                 verb_key: "tool.computer",
@@ -120,6 +132,18 @@ mod tests {
         assert_eq!(
             classify_tool("custom_tool", Some("desktop control")).category,
             ToolCategory::Computer
+        );
+        assert_eq!(
+            classify_tool("js", Some("mcp__cua_repl")).category,
+            ToolCategory::Computer
+        );
+        assert_eq!(
+            classify_tool("mcp__cua_repl__js", None).category,
+            ToolCategory::Computer
+        );
+        assert_eq!(
+            classify_tool("spawn_agent", Some("collaboration")).category,
+            ToolCategory::Task
         );
         assert_eq!(
             classify_tool("totally_unknown", None).category,
