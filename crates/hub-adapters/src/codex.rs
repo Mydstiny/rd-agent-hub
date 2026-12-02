@@ -27,9 +27,9 @@ use hub_proto::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 pub const CODEX_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -247,6 +247,14 @@ struct CodexDaemon {
     rpc: Arc<JsonRpcClient>,
     routes: Arc<Mutex<HashMap<String, Arc<SessionRoute>>>>,
     last_quota: Arc<Mutex<Option<Quota>>>,
+    /// `auth.json`'s mtime when this app-server started. It reads the account once at startup, so after the user
+    /// switches accounts it keeps answering (or failing) for the old one.
+    auth_stamp: Option<SystemTime>,
+    /// The `auth.json` it was started with, to tell whether the account has changed since.
+    auth_file: Option<PathBuf>,
+    /// Set before the Hub stops this app-server on purpose (account switch, one-shot quota read, failed handshake):
+    /// its exit is then not a crash — no notices, no backoff, and the shared slot is left alone.
+    retired: AtomicBool,
 }
 
 impl CodexDaemon {
@@ -279,6 +287,8 @@ pub struct CodexAdapter {
     last_env: Mutex<LoginEnv>,
     daemon: Arc<AsyncMutex<Option<Arc<CodexDaemon>>>>,
     last_quota: Arc<Mutex<Option<Quota>>>,
+    /// The login (`auth_stamp`) `last_quota` was read under.
+    last_quota_stamp: Mutex<Option<SystemTime>>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
     recently_closed: Arc<RecentlyClosedTracker>,
     crash_backoff: Arc<Mutex<CrashBackoffState>>,
@@ -302,6 +312,7 @@ impl CodexAdapter {
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
             last_quota: Arc::new(Mutex::new(None)),
+            last_quota_stamp: Mutex::new(None),
             cached_models: Arc::new(Mutex::new(Vec::new())),
             recently_closed: Arc::new(RecentlyClosedTracker::default()),
             crash_backoff: Arc::new(Mutex::new(CrashBackoffState::default())),
@@ -323,6 +334,7 @@ impl CodexAdapter {
             last_env: Mutex::new(LoginEnv::from_current_process()),
             daemon: Arc::new(AsyncMutex::new(None)),
             last_quota: Arc::new(Mutex::new(None)),
+            last_quota_stamp: Mutex::new(None),
             cached_models: Arc::new(Mutex::new(Vec::new())),
             recently_closed: Arc::new(RecentlyClosedTracker::default()),
             crash_backoff: Arc::new(Mutex::new(CrashBackoffState::default())),
@@ -361,10 +373,26 @@ impl CodexAdapter {
         locate_binary("codex", manual.as_deref(), env)
     }
 
+    /// Modification time of the Codex login (`$CODEX_HOME/auth.json`); it changes when the user switches accounts.
+    fn auth_stamp(&self) -> Option<SystemTime> {
+        codex_auth_stamp(&self.codex_home()?.join("auth.json"))
+    }
+
     async fn ensure_daemon(&self, cwd: &Path) -> AdapterResult<Arc<CodexDaemon>> {
         let mut guard = self.daemon.lock().await;
         if let Some(ref d) = *guard {
-            return Ok(Arc::clone(d));
+            let switched = d.auth_stamp != self.auth_stamp();
+            let idle = d.routes.lock().unwrap().is_empty();
+            if !(switched && idle) {
+                return Ok(Arc::clone(d));
+            }
+            // The account changed and nothing runs on the old app-server: replace it, so models, new sessions and
+            // quota all follow the account the user switched to.
+            if let Some(old) = guard.take() {
+                old.retired.store(true, Ordering::SeqCst);
+                old.rpc.shutdown().await;
+            }
+            *self.last_quota.lock().unwrap() = None;
         }
 
         // Apply exponential backoff if a previous app-server crashed recently (P1-16)
@@ -376,6 +404,16 @@ impl CodexAdapter {
             }
         }
 
+        let daemon = self.spawn_daemon(cwd, true).await?;
+        *guard = Some(Arc::clone(&daemon));
+        Ok(daemon)
+    }
+
+    /// Starts `codex app-server` and completes the handshake. `shared`: the adapter's long-lived app-server (its
+    /// crashes feed the backoff and empty the shared slot); otherwise a one-shot the caller stops itself. A failed
+    /// handshake stops the process instead of leaving it running unowned.
+    async fn spawn_daemon(&self, cwd: &Path, shared: bool) -> AdapterResult<Arc<CodexDaemon>> {
+        let auth_stamp = self.auth_stamp();
         let env = self.last_env.lock().unwrap().clone();
         let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
         let io = self
@@ -394,9 +432,12 @@ impl CodexAdapter {
             rpc: Arc::clone(&rpc),
             routes: Arc::new(Mutex::new(HashMap::new())),
             last_quota: Arc::clone(&self.last_quota),
+            auth_stamp,
+            auth_file: self.codex_home().map(|h| h.join("auth.json")),
+            retired: AtomicBool::new(false),
         });
 
-        {
+        if shared {
             let mut bo = self.crash_backoff.lock().unwrap();
             bo.daemon_started_at = Some(Instant::now());
             bo.next_allowed_spawn = None;
@@ -415,6 +456,9 @@ impl CodexAdapter {
                         handle_codex_server_request(&daemon_for_loop, id, &method, &params);
                     }
                     IncomingJsonRpc::Exited { stderr_tail } => {
+                        if !shared || daemon_for_loop.retired.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let code_str = match classify_harness_error(&stderr_tail) {
                             AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
                             _ => "HARNESS_CRASHED",
@@ -461,7 +505,13 @@ impl CodexAdapter {
                             bo.next_allowed_spawn = Some(Instant::now() + delay);
                             bo.daemon_started_at = None;
                         }
-                        *daemon_slot.lock().await = None;
+                        let mut slot = daemon_slot.lock().await;
+                        if slot
+                            .as_ref()
+                            .is_some_and(|d| Arc::ptr_eq(d, &daemon_for_loop))
+                        {
+                            *slot = None;
+                        }
                         break;
                     }
                 }
@@ -469,23 +519,28 @@ impl CodexAdapter {
         });
 
         // Handshake: initialize + initialized (clientInfo.name uses underscore per P3-04 & 04-adapters.md §2.1)
-        rpc.request(
-            "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "rd_agent_hub",
-                    "title": "RD Agent Hub",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "experimentalApi": true
-                }
-            }),
-        )
-        .await?;
-        rpc.notify("initialized", json!({})).await?;
-
-        *guard = Some(Arc::clone(&daemon));
+        let handshake = async {
+            rpc.request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "rd_agent_hub",
+                        "title": "RD Agent Hub",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "experimentalApi": true
+                    }
+                }),
+            )
+            .await?;
+            rpc.notify("initialized", json!({})).await
+        };
+        if let Err(e) = handshake.await {
+            daemon.retired.store(true, Ordering::SeqCst);
+            rpc.shutdown().await;
+            return Err(e);
+        }
         Ok(daemon)
     }
 }
@@ -1100,18 +1155,42 @@ impl HarnessAdapter for CodexAdapter {
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
         // Start app-server daemon on demand when Codex is installed so quota is always readable (P1-16, 04-adapters §2.6)
-        if let Ok(daemon) = self.ensure_daemon(Path::new(".")).await
-            && let Ok(res) = daemon
-                .rpc
-                .request("account/rateLimits/read", json!({}))
-                .await
-            && let Some(q) = parse_codex_rate_limits(&res)
-        {
-            *self.last_quota.lock().unwrap() = Some(q.clone());
-            return Ok(QuotaSnapshot { quota: q });
+        let stamp = self.auth_stamp();
+        if let Ok(daemon) = self.ensure_daemon(Path::new(".")).await {
+            let read = if daemon.auth_stamp == stamp {
+                daemon
+                    .rpc
+                    .request("account/rateLimits/read", json!({}))
+                    .await
+            } else {
+                // The account changed while a session still runs on the shared app-server (it keeps the old login
+                // until it is idle): read the new account's limits from a one-shot app-server.
+                match self.spawn_daemon(Path::new("."), false).await {
+                    Ok(once) => {
+                        let res = once
+                            .rpc
+                            .request("account/rateLimits/read", json!({}))
+                            .await;
+                        once.retired.store(true, Ordering::SeqCst);
+                        once.rpc.shutdown().await;
+                        res
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Ok(res) = read
+                && let Some(q) = parse_codex_rate_limits(&res)
+            {
+                *self.last_quota.lock().unwrap() = Some(q.clone());
+                *self.last_quota_stamp.lock().unwrap() = stamp;
+                return Ok(QuotaSnapshot { quota: q });
+            }
         }
 
-        if let Some(cached) = self.last_quota.lock().unwrap().clone() {
+        // The last good reading, unless it belongs to the account the user switched away from.
+        if *self.last_quota_stamp.lock().unwrap() == stamp
+            && let Some(cached) = self.last_quota.lock().unwrap().clone()
+        {
             return Ok(QuotaSnapshot { quota: cached });
         }
 
@@ -1857,9 +1936,18 @@ impl LiveSession for CodexSession {
     }
 }
 
+fn codex_auth_stamp(auth_file: &Path) -> Option<SystemTime> {
+    std::fs::metadata(auth_file).ok()?.modified().ok()
+}
+
 fn handle_codex_notification(daemon: &CodexDaemon, method: &str, params: &Value) {
     if method == "account/rateLimits/updated" {
-        if let Some(quota) = parse_codex_rate_limits(params) {
+        // An app-server started before an account switch reports the old account's limits: ignore those.
+        let current = daemon
+            .auth_file
+            .as_deref()
+            .is_none_or(|f| codex_auth_stamp(f) == daemon.auth_stamp);
+        if current && let Some(quota) = parse_codex_rate_limits(params) {
             *daemon.last_quota.lock().unwrap() = Some(quota.clone());
             let routes: Vec<Arc<SessionRoute>> =
                 daemon.routes.lock().unwrap().values().cloned().collect();
@@ -4371,6 +4459,89 @@ mod subagent_filter_tests {
         let mut hidden = codex_hidden_session_ids(&home, &ids, false);
         hidden.sort();
         assert_eq!(hidden, vec!["guardian", "worker"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod account_switch_tests {
+    use super::*;
+    use crate::testing::fake_proc::{FakeProcessSpawner, FixtureStep};
+    use serde_json::json;
+
+    fn app_server(used: f64) -> Vec<FixtureStep> {
+        vec![
+            FixtureStep::In {
+                expect: json!({"method": "initialize"}),
+            },
+            FixtureStep::Out {
+                line: json!({"jsonrpc": "2.0", "id": "$last_id", "result": {}}),
+            },
+            FixtureStep::In {
+                expect: json!({"method": "initialized"}),
+            },
+            FixtureStep::In {
+                expect: json!({"method": "account/rateLimits/read"}),
+            },
+            FixtureStep::Out {
+                line: json!({"jsonrpc": "2.0", "id": "$last_id", "result": {"rateLimits": {"primary": {
+                    "usedPercent": used, "windowDurationMins": 10080, "resetsAt": 1800000000
+                }}}}),
+            },
+        ]
+    }
+
+    fn touch(auth: &Path, secs: u64) {
+        std::fs::write(auth, format!("{{\"n\":{secs}}}")).unwrap();
+        let f = std::fs::File::options().write(true).open(auth).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_follows_an_account_switch() {
+        let home = std::env::temp_dir().join(format!("rdhub-codex-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let auth = home.join("auth.json");
+        touch(&auth, 1_700_000_000);
+
+        let spawner = FakeProcessSpawner::from_multiple_scripts(vec![app_server(97.0), app_server(5.0)]);
+        let adapter = CodexAdapter::with_spawner(
+            spawner.clone(),
+            PathBuf::from("/fake/codex"),
+            Some(home.clone()),
+        );
+        let q = adapter.quota().await.unwrap().quota;
+        assert_eq!(q.windows[0].used_percent, 97.0);
+
+        // The user logs into another account: the idle app-server is replaced and the new limits show up.
+        touch(&auth, 1_700_000_500);
+        let q = adapter.quota().await.unwrap().quota;
+        assert_eq!(q.windows[0].used_percent, 5.0);
+        assert_eq!(spawner.captured_spawns().len(), 2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn no_old_account_quota_when_the_new_one_cannot_be_read() {
+        let home = std::env::temp_dir().join(format!("rdhub-codex-auth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let auth = home.join("auth.json");
+        touch(&auth, 1_700_000_000);
+
+        // Only one app-server script: the respawn after the switch fails.
+        let spawner = FakeProcessSpawner::from_multiple_scripts(vec![app_server(97.0)]);
+        let adapter = CodexAdapter::with_spawner(
+            spawner.clone(),
+            PathBuf::from("/fake/codex"),
+            Some(home.clone()),
+        );
+        assert_eq!(adapter.quota().await.unwrap().quota.windows[0].used_percent, 97.0);
+        touch(&auth, 1_700_000_500);
+        let q = adapter.quota().await.unwrap().quota;
+        assert!(q.windows.is_empty(), "stale quota of the previous account: {q:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
