@@ -597,15 +597,29 @@ impl HubRuntime {
         let turns = self.db.list_turns(&params.sid)?;
         let limit = params.limit.unwrap_or(80).clamp(1, 500) as usize;
         let tail = params.tail.unwrap_or(false);
-        let (mut items, mut more) = self
-            .db
-            .list_items(&params.sid, params.before, limit, tail)?;
+        let managed = self.sessions.contains(&params.sid).await;
+
+        // 从没被 Hub 接管过的会话（没有 turn 记录）里，除提示条目外的所有条目都来自 harness 自己的记录。
+        // 这类会话按源记录整份同步进缓存：先到的「电脑端开始了新操作」等提示不会再挡住历史，
+        // 「加载更早」也直接从缓存分页，不必每页重读一遍源文件。
+        let mut before = params.before;
+        let synced = !managed && turns.is_empty() && {
+            match self.sync_external_history(&params.sid, &row).await {
+                Some(remap) => {
+                    before = before.map(|b| remap.map_before(b));
+                    true
+                }
+                None => false,
+            }
+        };
+        let (mut items, mut more) = self.db.list_items(&params.sid, before, limit, tail)?;
 
         // For non-managed desktop/resumable/external sessions with 0 persisted items,
         // lazily fall back to adapter.read_history and persist them into SQLite (P1-03).
-        if items.is_empty()
+        if !synced
+            && items.is_empty()
             && params.before.is_none()
-            && !self.sessions.contains(&params.sid).await
+            && !managed
             && let Ok(adapter) = self.get_adapter(row.harness)
             && let Ok(page) = adapter
                 .read_history(
@@ -627,9 +641,10 @@ impl HubRuntime {
             }
             items = hydrated;
             more = page.more;
-        } else if params.before.is_none()
+        } else if !synced
+            && params.before.is_none()
             && !items.is_empty()
-            && !self.sessions.contains(&params.sid).await
+            && !managed
             && self
                 .refresh_stale_items(&params.sid, row.harness, &row.native_id)
                 .await
@@ -716,6 +731,66 @@ impl HubRuntime {
         })
     }
 
+    /// 把从没被 Hub 接管过的会话按 harness 源记录整份同步进条目缓存，返回是否做了同步。
+    ///
+    /// - 源记录里的条目按源顺序排列；缓存里已有的提示条目（外部开始/结束等）按时间插回历史中间；
+    /// - 缓存里不在源记录中的非提示条目（旧解析规则产生的、现在会被过滤掉的条目）删除；
+    /// - 只改写内容或位置变了的行；以会话更新时间 + 解析规则版本为戳，源记录没变时不重读。
+    ///
+    /// 调用方必须保证会话没被 Hub 持有、也没有 turn 记录，否则缓存里可能有 Hub 自己产生的条目。
+    pub(crate) async fn sync_external_history(
+        &self,
+        sid: &str,
+        row: &crate::storage::SessionRow,
+    ) -> Option<SeqRemap> {
+        const HISTORY_SYNC_REV: &str = "1";
+        let key = format!("history_synced:{sid}");
+        let stamp = format!(
+            "{HISTORY_SYNC_REV}:{ITEM_PARSER_REV}:{}",
+            row.summary.updated_at
+        );
+        if self.db.get_meta(&key).ok().flatten().as_deref() == Some(stamp.as_str()) {
+            return None;
+        }
+        let adapter = self.get_adapter(row.harness).ok()?;
+        let page = adapter
+            .read_history(
+                &row.native_id,
+                PageReq {
+                    before: None,
+                    limit: usize::MAX,
+                },
+            )
+            .await
+            .ok()?;
+        if page.items.is_empty() {
+            // 源记录暂时读不到内容时保留缓存原样，下次打开再试。
+            return None;
+        }
+        let existing = self.db.list_all_items(sid).ok()?;
+        let plan = plan_history_sync(page.items, &existing);
+        if !plan.write.is_empty() || !plan.delete.is_empty() {
+            if let Err(err) = self
+                .db
+                .rewrite_session_items(sid, &plan.write, &plan.delete)
+            {
+                tracing::warn!(sid, %err, "history sync failed");
+                return None;
+            }
+            tracing::info!(
+                sid,
+                written = plan.write.len(),
+                deleted = plan.delete.len(),
+                "synced session history from source"
+            );
+        }
+        let _ = self.db.set_meta(&key, &stamp);
+        let _ = self
+            .db
+            .set_meta(&format!("item_parser_rev:{sid}"), ITEM_PARSER_REV);
+        Some(plan.remap)
+    }
+
     /// 外部会话的条目是早先按旧解析规则缓存的；解析规则升级后（例如补上命令目标），
     /// 打开会话时按源文件重新解析一次，只改写已缓存条目的内容，保留原有 seq。
     /// 每个会话按 `ITEM_PARSER_REV` 只做一次，返回是否改写了任何条目。
@@ -725,7 +800,6 @@ impl HubRuntime {
         harness: hub_proto::HarnessId,
         native_id: &str,
     ) -> bool {
-        const ITEM_PARSER_REV: &str = "7";
         let key = format!("item_parser_rev:{sid}");
         if self.db.get_meta(&key).ok().flatten().as_deref() == Some(ITEM_PARSER_REV) {
             return false;
@@ -4537,6 +4611,105 @@ fn percent_decode_file_uri(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 解析规则版本：改动任一 harness 的历史解析结果时加一，已缓存的外部会话会在下次打开时按新规则重写。
+const ITEM_PARSER_REV: &str = "8";
+
+/// 一次历史同步要写入/删除的行，以及旧 `seq` 到新 `seq` 的映射。
+struct HistorySyncPlan {
+    write: Vec<Item>,
+    delete: Vec<String>,
+    remap: SeqRemap,
+}
+
+/// 同步会给缓存条目重新编号；客户端手里的「加载更早」游标还是旧编号，用这张表换算。
+#[derive(Debug, Default)]
+pub(crate) struct SeqRemap {
+    /// (旧 seq, 新 seq)，按旧 seq 升序，只含同步后仍在的行。
+    pairs: Vec<(u64, u64)>,
+    /// 同步后最大的新 seq。
+    max_new: u64,
+}
+
+impl SeqRemap {
+    /// `before` 指向客户端已有的最早一条；换成同一条（若已删除则取它之后第一条仍在的）的新编号。
+    pub(crate) fn map_before(&self, before: u64) -> u64 {
+        let idx = self.pairs.partition_point(|(old, _)| *old < before);
+        match self.pairs.get(idx) {
+            Some((_, new)) => *new,
+            None => self.max_new + 1,
+        }
+    }
+}
+
+/// 把源记录（按源顺序）与缓存条目合并：源记录条目全部保留并按源顺序排列，缓存里的提示条目
+/// 按时间插到最后一条不晚于它的历史条目之后，其余不在源记录里的缓存条目删除。返回需要写入的行
+/// （内容或位置有变化的）和要删除的行。
+fn plan_history_sync(history: Vec<Item>, existing: &[Item]) -> HistorySyncPlan {
+    let mut seen = HashSet::new();
+    let history: Vec<Item> = history
+        .into_iter()
+        .filter(|it| seen.insert(it.id.clone()))
+        .collect();
+    let mut notices: Vec<&Item> = Vec::new();
+    let mut delete = Vec::new();
+    for it in existing {
+        if seen.contains(&it.id) {
+            continue;
+        }
+        if matches!(it.payload, ItemPayload::Notice { .. }) {
+            notices.push(it);
+        } else {
+            delete.push(it.id.clone());
+        }
+    }
+    // 提示条目插在第 slot 条历史条目之前；同一位置的多条提示保持原先的先后。
+    let mut slotted: Vec<(usize, u64, &Item)> = notices
+        .into_iter()
+        .map(|n| {
+            let slot = history
+                .iter()
+                .rposition(|h| h.ts <= n.ts)
+                .map_or(0, |i| i + 1);
+            (slot, n.seq, n)
+        })
+        .collect();
+    slotted.sort_by_key(|(slot, seq, _)| (*slot, *seq));
+
+    let mut merged: Vec<Item> = Vec::with_capacity(history.len() + slotted.len());
+    let mut notice_iter = slotted.into_iter().peekable();
+    for (i, h) in history.into_iter().enumerate() {
+        while let Some((_, _, n)) = notice_iter.next_if(|(slot, _, _)| *slot <= i) {
+            merged.push((*n).clone());
+        }
+        merged.push(h);
+    }
+    merged.extend(notice_iter.map(|(_, _, n)| n.clone()));
+
+    let old_by_id: HashMap<&str, &Item> = existing.iter().map(|it| (it.id.as_str(), it)).collect();
+    let mut write = Vec::new();
+    let mut pairs = Vec::new();
+    let mut max_new = 0;
+    for (new_seq, mut item) in (1u64..).zip(merged) {
+        item.seq = new_seq;
+        max_new = new_seq;
+        match old_by_id.get(item.id.as_str()) {
+            Some(old) => {
+                pairs.push((old.seq, new_seq));
+                if serde_json::to_value(*old).ok() != serde_json::to_value(&item).ok() {
+                    write.push(item);
+                }
+            }
+            None => write.push(item),
+        }
+    }
+    pairs.sort_unstable();
+    HistorySyncPlan {
+        write,
+        delete,
+        remap: SeqRemap { pairs, max_new },
+    }
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

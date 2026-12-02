@@ -1112,6 +1112,54 @@ impl Database {
         Ok(out)
     }
 
+    /// Writes a re-ordered item set for one session in a single transaction: rows in `delete_ids`
+    /// are removed, every item in `items` is inserted or fully overwritten (including `seq`, `turn`
+    /// and `ts`). Rows that belong to a different session are never touched, so forked sessions that
+    /// share native item ids cannot steal each other's rows.
+    pub fn rewrite_session_items(
+        &self,
+        sid: &str,
+        items: &[Item],
+        delete_ids: &[String],
+    ) -> HubResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut del = tx.prepare("DELETE FROM items WHERE id = ?1 AND sid = ?2")?;
+            for id in delete_ids {
+                del.execute(params![id, sid])?;
+            }
+            let mut up = tx.prepare(
+                "INSERT INTO items (id, sid, turn, seq, kind, status, agent, ts, body_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                   turn = excluded.turn,
+                   seq = excluded.seq,
+                   kind = excluded.kind,
+                   status = excluded.status,
+                   agent = excluded.agent,
+                   ts = excluded.ts,
+                   body_json = excluded.body_json
+                 WHERE items.sid = excluded.sid",
+            )?;
+            for item in items {
+                up.execute(params![
+                    item.id,
+                    sid,
+                    item.turn,
+                    item.seq as i64,
+                    item_kind_str(item),
+                    encode_item_status(item.status),
+                    item.agent,
+                    item.ts,
+                    serde_json::to_string(item)?,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn next_item_seq(&self, sid: &str) -> HubResult<u64> {
         let conn = self.conn.lock().unwrap();
         let max_seq: Option<i64> =

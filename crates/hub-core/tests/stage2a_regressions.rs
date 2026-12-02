@@ -763,6 +763,286 @@ async fn p1_03_sync_local_sessions_and_history_fallback() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// A desktop session whose cache only ever received hub-side rows (external-activity notices, an
+/// older partial hydration, rows from an outdated parser) gets its full history from the harness.
+async fn start_external_history_runtime(
+    label: &str,
+    history_len: usize,
+    base_ts: i64,
+) -> (PathBuf, Arc<HubRuntime>, RequestContext, String) {
+    let base = make_temp_dir(label);
+    let proj = base.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let mock = MockAdapter::new(HarnessId::Codex);
+    mock.desktop_sessions
+        .lock()
+        .unwrap()
+        .push(NativeSessionMeta {
+            native_id: "desktop-native-ext".into(),
+            cwd: proj.clone(),
+            title: Some("External".into()),
+            created_at: base_ts,
+            updated_at: base_ts + 100_000,
+            turn_count: 1,
+            config: SessionConfig {
+                model: None,
+                effort: None,
+                mode: "ask".into(),
+                norm: NormMode::Ask,
+                fast: None,
+            },
+            archived: false,
+        });
+    {
+        let mut hist = mock.history_items.lock().unwrap();
+        for i in 1..=history_len {
+            hist.push(Item {
+                id: format!("h{i}"),
+                turn: "turn_1".into(),
+                seq: i as u64,
+                ts: base_ts + i as i64 * 1000,
+                status: ItemStatus::Done,
+                agent: None,
+                payload: ItemPayload::Assistant {
+                    text: format!("history {i}"),
+                },
+            });
+        }
+    }
+    let rt = HubRuntime::start_with_adapters(
+        HubPaths::from_root(base.join("hub")),
+        fast_tuning(),
+        vec![mock.clone()],
+    )
+    .await
+    .unwrap();
+    rt.add_root(&proj).unwrap();
+    let dev = seed_device(&rt, "dev1", "Phone", None);
+    let ctx = make_ctx(&dev);
+    assert_eq!(rt.sync_local_sessions().await.unwrap(), 1);
+    let sid = rt.list_sessions_summary().unwrap()[0].sid.clone();
+    (base, rt, ctx, sid)
+}
+
+fn notice_item(id: &str, seq: u64, ts: i64, code: NoticeCode) -> Item {
+    Item {
+        id: id.into(),
+        turn: String::new(),
+        seq,
+        ts,
+        status: ItemStatus::Done,
+        agent: None,
+        payload: ItemPayload::Notice {
+            level: hub_proto::NoticeLevel::Info,
+            code,
+            data: None,
+        },
+    }
+}
+
+fn item_ids(read: &serde_json::Value) -> Vec<String> {
+    read["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn external_session_with_only_notices_is_hydrated_and_pages_back() {
+    let base_ts = now_ms() - 3_600_000;
+    let (base, rt, ctx, sid) = start_external_history_runtime("ext-notices", 10, base_ts).await;
+    // Desktop activity was noticed before anyone opened the session: the cache holds notices only.
+    rt.db
+        .upsert_item(
+            &sid,
+            &notice_item("n_started", 1, base_ts + 5500, NoticeCode::ExternalStarted),
+        )
+        .unwrap();
+    rt.db
+        .upsert_item(
+            &sid,
+            &notice_item(
+                "n_finished",
+                2,
+                base_ts + 60_000,
+                NoticeCode::ExternalFinished,
+            ),
+        )
+        .unwrap();
+
+    let read = rt
+        .dispatch_rpc(
+            &ctx,
+            MethodName::SessionRead,
+            json!({ "sid": sid, "limit": 4 }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item_ids(&read), ["h8", "h9", "h10", "n_finished"]);
+    assert_eq!(read["more"], true);
+
+    // History comes first, the earlier notice sits between the items around its time.
+    let all = rt.db.list_all_items(&sid).unwrap();
+    let order: Vec<&str> = all.iter().map(|it| it.id.as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "n_started",
+            "h6",
+            "h7",
+            "h8",
+            "h9",
+            "h10",
+            "n_finished"
+        ]
+    );
+    assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    // "Load earlier" pages back through the whole history.
+    let oldest = read["items"][0]["seq"].as_u64().unwrap();
+    let page2 = rt
+        .dispatch_rpc(
+            &ctx,
+            MethodName::SessionRead,
+            json!({ "sid": sid, "limit": 4, "before": oldest }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item_ids(&page2), ["h5", "n_started", "h6", "h7"]);
+    assert_eq!(page2["more"], true);
+    let oldest = page2["items"][0]["seq"].as_u64().unwrap();
+    let page3 = rt
+        .dispatch_rpc(
+            &ctx,
+            MethodName::SessionRead,
+            json!({ "sid": sid, "limit": 4, "before": oldest }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item_ids(&page3), ["h1", "h2", "h3", "h4"]);
+    assert_eq!(page3["more"], false);
+
+    // A later open with an unchanged source does not rewrite anything and returns the same page.
+    let again = rt
+        .dispatch_rpc(
+            &ctx,
+            MethodName::SessionRead,
+            json!({ "sid": sid, "limit": 4 }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item_ids(&again), ["h8", "h9", "h10", "n_finished"]);
+    assert_eq!(again["items"][0]["seq"], read["items"][0]["seq"]);
+
+    rt.close_all_sessions().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn partially_hydrated_external_session_maps_old_cursor_to_older_history() {
+    let base_ts = now_ms() - 3_600_000;
+    let (base, rt, ctx, sid) = start_external_history_runtime("ext-partial", 10, base_ts).await;
+    // State left by the old lazy hydration: notices first, then only the latest page of history,
+    // plus a row an older parser produced that the current parser drops.
+    rt.db
+        .upsert_item(
+            &sid,
+            &notice_item("n_started", 1, base_ts + 5500, NoticeCode::ExternalStarted),
+        )
+        .unwrap();
+    rt.db
+        .upsert_item(
+            &sid,
+            &notice_item(
+                "n_finished",
+                2,
+                base_ts + 60_000,
+                NoticeCode::ExternalFinished,
+            ),
+        )
+        .unwrap();
+    for (seq, id) in [(3u64, "h9"), (4, "h10")] {
+        let n: i64 = id[1..].parse().unwrap();
+        rt.db
+            .upsert_item(
+                &sid,
+                &Item {
+                    id: id.into(),
+                    turn: "turn_1".into(),
+                    seq,
+                    ts: base_ts + n * 1000,
+                    status: ItemStatus::Done,
+                    agent: None,
+                    payload: ItemPayload::Assistant {
+                        text: format!("history {n}"),
+                    },
+                },
+            )
+            .unwrap();
+    }
+    rt.db
+        .upsert_item(
+            &sid,
+            &Item {
+                id: "stale_injected".into(),
+                turn: "turn_1".into(),
+                seq: 5,
+                ts: base_ts + 9500,
+                status: ItemStatus::Done,
+                agent: None,
+                payload: ItemPayload::User {
+                    text: "# AGENTS.md instructions for /x".into(),
+                    attachments: Vec::new(),
+                    refs: Vec::new(),
+                    via: UserVia::Desktop,
+                    device: None,
+                },
+            },
+        )
+        .unwrap();
+
+    // The phone still holds h9 (old seq 3) and asks for what came before it.
+    let page = rt
+        .dispatch_rpc(
+            &ctx,
+            MethodName::SessionRead,
+            json!({ "sid": sid, "limit": 4, "before": 3 }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item_ids(&page), ["n_started", "h6", "h7", "h8"]);
+    assert_eq!(page["more"], true);
+
+    let all = rt.db.list_all_items(&sid).unwrap();
+    assert_eq!(all.len(), 12);
+    assert!(all.iter().all(|it| it.id != "stale_injected"));
+    let latest = rt
+        .dispatch_rpc(
+            &ctx,
+            MethodName::SessionRead,
+            json!({ "sid": sid, "limit": 3 }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item_ids(&latest), ["h9", "h10", "n_finished"]);
+
+    rt.close_all_sessions().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[tokio::test]
 async fn p1_04_p1_05_subcap_idle_eviction_crash_recovery_interrupt_timeout_and_zombie_reset() {
     let base = make_temp_dir("p1-04-05");

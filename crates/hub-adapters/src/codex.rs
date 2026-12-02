@@ -3115,6 +3115,10 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                     continue;
                 }
                 if role == "user" {
+                    // Codex 把 AGENTS.md、环境信息、目标提醒等上下文也写成 user 消息；它们不是用户说的话。
+                    if is_codex_injected_user_message(p, &text) {
+                        continue;
+                    }
                     turn_idx += 1;
                     seq += 1;
                     items.push(Item {
@@ -3545,6 +3549,35 @@ fn js_call_string_arg(src: &str) -> Option<String> {
     None
 }
 
+/// Codex 注入到对话里的上下文（AGENTS.md、`<environment_context>`、目标提醒等）以 user 消息落盘。
+/// 新版记录在 `internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.type`
+/// 标注来源，只有含 `user` 来源的才是用户输入；旧版没有元数据时按固定开头识别。
+fn is_codex_injected_user_message(payload: &Value, text: &str) -> bool {
+    if let Some(meta) = payload
+        .get("internal_chat_message_metadata_passthrough")
+        .and_then(|m| m.get("content_item_metadata"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        return !meta.iter().any(|m| {
+            m.get("provenance")
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                == Some("user")
+        });
+    }
+    let head = text.trim_start();
+    [
+        "# AGENTS.md instructions for ",
+        "<environment_context>",
+        "<user_instructions>",
+        "<codex_internal_context",
+        "<permissions instructions>",
+    ]
+    .iter()
+    .any(|prefix| head.starts_with(prefix))
+}
+
 fn extract_codex_message_text(payload: &Value) -> Option<String> {
     if let Some(arr) = payload.get("content").and_then(Value::as_array) {
         let joined = arr
@@ -3654,6 +3687,49 @@ mod call_target_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// 新版记录同时写 `event_msg/item_completed` 和 `response_item`；只按 `response_item` 解析，
+    /// 且 Codex 注入的上下文（AGENTS.md、环境信息、目标提醒）不算用户消息、也不开新 turn。
+    #[test]
+    fn rollout_skips_injected_context_and_event_duplicates() {
+        let user_meta = |kind: &str, prov: &str| {
+            serde_json::json!({"turn_id":"t","content_item_kinds":[kind],
+                "content_item_metadata":[{"provenance":{"type":prov}}]})
+        };
+        let lines = vec![
+            serde_json::json!({"timestamp":"2026-11-17T04:43:44.000Z","type":"response_item","payload":{
+                "type":"message","id":"msg_u1","role":"user",
+                "internal_chat_message_metadata_passthrough": user_meta("user.text","user"),
+                "content":[{"type":"input_text","text":"port the game"}]}}),
+            serde_json::json!({"timestamp":"2026-11-17T04:43:44.001Z","type":"event_msg","payload":{
+                "type":"item_completed","turn_id":"t","item":{"type":"UserMessage","id":"ev_u1",
+                "content":[{"type":"text","text":"port the game"}]}}}),
+            serde_json::json!({"timestamp":"2026-11-17T04:43:45.000Z","type":"response_item","payload":{
+                "type":"message","id":"msg_ctx","role":"user",
+                "internal_chat_message_metadata_passthrough": user_meta("agents_md.instructions","agents_md"),
+                "content":[{"type":"input_text","text":"# AGENTS.md instructions for /p"},
+                           {"type":"input_text","text":"<environment_context></environment_context>"}]}}),
+            serde_json::json!({"timestamp":"2026-11-17T04:43:46.000Z","type":"response_item","payload":{
+                "type":"message","id":"msg_goal","role":"user",
+                "internal_chat_message_metadata_passthrough": user_meta("goal.internal_context","harness"),
+                "content":[{"type":"input_text","text":"<codex_internal_context source=\"goal\">go on"}]}}),
+            // Older records carry no metadata: recognised by their fixed opening.
+            serde_json::json!({"timestamp":"2026-11-17T04:43:47.000Z","type":"response_item","payload":{
+                "type":"message","role":"user",
+                "content":[{"type":"input_text","text":"<environment_context>\n<cwd>/p</cwd>"}]}}),
+            serde_json::json!({"timestamp":"2026-11-17T04:43:48.000Z","type":"event_msg","payload":{
+                "type":"item_completed","turn_id":"t","item":{"type":"AgentMessage","id":"ev_a1",
+                "content":[{"type":"Text","text":"done"}]}}}),
+            serde_json::json!({"timestamp":"2026-11-17T04:43:48.001Z","type":"response_item","payload":{
+                "type":"message","id":"msg_a1","role":"assistant",
+                "content":[{"type":"output_text","text":"done"}]}}),
+        ];
+        let items = super::parse_codex_rollout_entries(&lines, "n");
+        let ids: Vec<&str> = items.iter().map(|it| it.id.as_str()).collect();
+        assert_eq!(ids, ["msg_u1", "msg_a1"]);
+        assert!(items.iter().all(|it| it.turn == "turn_1"));
+        assert_eq!(items[1].seq, 2);
     }
 
     #[test]
