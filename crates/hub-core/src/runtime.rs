@@ -1660,7 +1660,43 @@ impl HubRuntime {
     }
 
     /// Dispatches an authenticated, post-hello RPC method with scope, role, cap, and idempotent receipt handling.
+    /// Failures are logged at `warn` with the method, session id (when present), duration and error code.
     pub async fn dispatch_rpc(
+        self: &Arc<Self>,
+        ctx: &RequestContext,
+        method: MethodName,
+        params: Value,
+        op: Option<String>,
+    ) -> Result<Value, ErrorBody> {
+        let started = std::time::Instant::now();
+        let sid = params
+            .get("sid")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let res = self.dispatch_rpc_inner(ctx, method, params, op).await;
+        if let Err(err) = &res {
+            let method_name = serde_json::to_value(method)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{method:?}"));
+            let code = serde_json::to_value(err.code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{:?}", err.code));
+            tracing::warn!(
+                method = %method_name,
+                sid = sid.as_deref().unwrap_or("-"),
+                device = %ctx.device.id,
+                duration_ms = started.elapsed().as_millis() as u64,
+                code = %code,
+                msg = %err.msg,
+                "rpc failed"
+            );
+        }
+        res
+    }
+
+    async fn dispatch_rpc_inner(
         self: &Arc<Self>,
         ctx: &RequestContext,
         method: MethodName,
