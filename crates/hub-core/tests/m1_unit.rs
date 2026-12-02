@@ -132,6 +132,26 @@ fn h1_1_data_dir_permissions_config_and_sqlite_migrations() {
         "all 16 tables from 03-hub.md §5 must exist"
     );
 
+    // Secondary sid indexes exist without bumping user_version (older builds can still open it).
+    let indexes = db.index_names().unwrap();
+    for idx in [
+        "idx_events_sid",
+        "idx_turns_sid_idx",
+        "idx_checkpoints_sid_created",
+        "idx_queue_sid",
+    ] {
+        assert!(indexes.iter().any(|i| i == idx), "missing index {idx}");
+    }
+    assert_eq!(db.schema_version().unwrap(), 1);
+
+    // List reads go through the separate read-only WAL connection and see committed writes.
+    assert!(db.has_reader_connection());
+    db.add_root("/tmp/rd-reader-check", now_ms()).unwrap();
+    assert_eq!(db.list_roots().unwrap(), vec!["/tmp/rd-reader-check"]);
+    let (busy, _, _) = db.wal_checkpoint_truncate().unwrap();
+    assert_eq!(busy, 0);
+    assert_eq!(db.list_roots().unwrap(), vec!["/tmp/rd-reader-check"]);
+
     // Fail-closed on looser permissions
     #[cfg(unix)]
     {

@@ -122,7 +122,20 @@ pub struct CheckpointRow {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    /// Separate read-only WAL connection for list-style reads (UI snapshots, device/root lists)
+    /// so they never queue behind the writer mutex. `None` falls back to `conn`.
+    reader: Option<Arc<Mutex<Connection>>>,
 }
+
+/// Secondary indexes added after v1 shipped. They are created idempotently on every open
+/// WITHOUT bumping `user_version`, so an older Hub build can still open the same database
+/// (it simply ignores the extra indexes) if the user downgrades.
+const SECONDARY_INDEXES_SQL: &str = "
+    CREATE INDEX IF NOT EXISTS idx_events_sid ON events(sid);
+    CREATE INDEX IF NOT EXISTS idx_turns_sid_idx ON turns(sid, idx);
+    CREATE INDEX IF NOT EXISTS idx_checkpoints_sid_created ON checkpoints(sid, created_at);
+    CREATE INDEX IF NOT EXISTS idx_queue_sid ON queue(sid);
+";
 
 impl Database {
     /// Opens the SQLite database read-write and migrates schema if needed.
@@ -147,12 +160,51 @@ impl Database {
         if user_version < 1 {
             migrate_v1(&conn)?;
         }
+        conn.execute_batch(SECONDARY_INDEXES_SQL)?;
 
         enforce_sqlite_sidecar_modes(path)?;
+        let reader = open_reader_connection(path).map(|c| Arc::new(Mutex::new(c)));
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader,
         })
+    }
+
+    /// Connection for read-only list queries: the dedicated WAL reader when available.
+    fn read_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.reader {
+            Some(r) => r.lock().unwrap(),
+            None => self.conn.lock().unwrap(),
+        }
+    }
+
+    /// Names of all indexes (diagnostics and tests).
+    pub fn index_names(&self) -> HubResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Whether list reads go through a separate read-only connection.
+    pub fn has_reader_connection(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)`, returning `(busy, log_frames, checkpointed)`.
+    pub fn wal_checkpoint_truncate(&self) -> HubResult<(i64, i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(res)
     }
 
     /// Opens an existing SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
@@ -177,6 +229,7 @@ impl Database {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader: None,
         })
     }
 
@@ -379,7 +432,7 @@ impl Database {
     }
 
     pub fn list_devices(&self) -> HubResult<Vec<DeviceRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, kind, fingerprint, expires_at,
                     next_fingerprint, next_expires_at, role, cap,
@@ -577,7 +630,7 @@ impl Database {
     }
 
     pub fn list_roots(&self) -> HubResult<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT path FROM roots ORDER BY added_at ASC")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         let mut out = Vec::new();
@@ -825,7 +878,7 @@ impl Database {
     }
 
     pub fn list_sessions(&self) -> HubResult<Vec<SessionRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT sid, harness, native_id, project_id, summary_json, archived
              FROM sessions ORDER BY updated_at DESC",
@@ -1530,7 +1583,7 @@ impl Database {
     }
 
     pub fn list_quotas(&self) -> HubResult<Vec<Quota>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT body_json FROM quotas ORDER BY harness ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -2074,7 +2127,7 @@ impl Database {
             })
         }
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let rows: Vec<TextBindingDbRow> = if let Some(dev) = device_id {
             let mut stmt = conn.prepare(
                 "SELECT id, device_id, protocol, connection_key, display_id,
@@ -2181,6 +2234,22 @@ fn decode_text_protocol(s: &str) -> hub_proto::TextHelperProtocol {
         "moonlight" => hub_proto::TextHelperProtocol::Moonlight,
         _ => hub_proto::TextHelperProtocol::Rustdesk,
     }
+}
+
+/// Opens the secondary read-only connection used by [`Database::read_conn`]. Failure is not
+/// fatal: reads then share the writer connection as before.
+fn open_reader_connection(path: &Path) -> Option<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA query_only = ON;",
+    )
+    .ok()?;
+    Some(conn)
 }
 
 /// Idempotent v1 schema migration creating all 16 tables from 03-hub.md section 5.

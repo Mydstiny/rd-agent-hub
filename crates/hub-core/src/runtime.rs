@@ -321,6 +321,9 @@ impl Drop for HubRuntime {
     }
 }
 
+/// Minimum spacing between idle `PRAGMA wal_checkpoint(TRUNCATE)` runs.
+const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
+
 impl HubRuntime {
     pub async fn start(paths: HubPaths, tuning: RuntimeTuning) -> HubResult<Arc<Self>> {
         Self::start_with_adapters(paths, tuning, Vec::new()).await
@@ -469,6 +472,21 @@ impl HubRuntime {
         Ok(rt)
     }
 
+    /// True when no session is running or waiting on the user: a safe moment for maintenance
+    /// such as truncating the SQLite WAL.
+    fn is_idle_for_maintenance(&self) -> bool {
+        self.list_sessions_summary().is_ok_and(|sessions| {
+            !sessions.iter().any(|s| {
+                matches!(
+                    s.status,
+                    hub_proto::SessionStatus::Running
+                        | hub_proto::SessionStatus::AwaitingApproval
+                        | hub_proto::SessionStatus::AwaitingInput
+                )
+            })
+        })
+    }
+
     fn spawn_maintenance_loop(self: &Arc<Self>) {
         let rt_weak = Arc::downgrade(self);
         let mut shutdown_rx = self.maintenance_shutdown.subscribe();
@@ -499,6 +517,8 @@ impl HubRuntime {
             let mut quota_tick = tokio::time::interval(Duration::from_secs(600));
             quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             quota_tick.tick().await;
+
+            let mut last_wal_checkpoint = std::time::Instant::now();
 
             loop {
                 tokio::select! {
@@ -538,6 +558,25 @@ impl HubRuntime {
                                 let _ = rt.cleanup_old_checkpoints().await;
                                 crate::cleanup_old_logs(&rt.paths, 7);
                                 let _ = rt.pki.renew_server_cert_if_needed(&rt.paths);
+                                if last_wal_checkpoint.elapsed() >= WAL_CHECKPOINT_INTERVAL
+                                    && rt.is_idle_for_maintenance()
+                                {
+                                    last_wal_checkpoint = std::time::Instant::now();
+                                    let db = rt.db.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        db.wal_checkpoint_truncate()
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok((busy, frames, done))) => tracing::debug!(
+                                            busy, frames, done, "wal checkpoint (truncate)"
+                                        ),
+                                        Ok(Err(e)) => {
+                                            tracing::warn!(error = %e, "wal checkpoint failed")
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                             } => {}
                         }
                     }
