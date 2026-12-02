@@ -794,6 +794,14 @@ impl Database {
         Ok(())
     }
 
+    /// Deletes a session row; its turns, items, queue and checkpoints go with it
+    /// (`ON DELETE CASCADE`). Returns whether a row was deleted.
+    pub fn delete_session(&self, sid: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM sessions WHERE sid = ?1", [sid])?;
+        Ok(n > 0)
+    }
+
     pub fn get_session(&self, sid: &str) -> HubResult<Option<SessionRow>> {
         let conn = self.conn.lock().unwrap();
         let row = conn

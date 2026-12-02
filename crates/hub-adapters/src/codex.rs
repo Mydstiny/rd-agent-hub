@@ -564,6 +564,7 @@ impl HarnessAdapter for CodexAdapter {
     async fn list_sessions(&self, q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>> {
         let codex_home = self.codex_home();
         let defaults = read_codex_user_defaults(codex_home.as_deref());
+        let names = read_codex_thread_names(codex_home.as_deref());
         // Start app-server daemon on demand when Codex is installed (P1-16); fall back to rollout scan if unavailable.
         let daemon_cwd = q.cwd.as_deref().unwrap_or(Path::new("."));
         if let Ok(daemon) = self.ensure_daemon(daemon_cwd).await {
@@ -586,10 +587,25 @@ impl HarnessAdapter for CodexAdapter {
                     .and_then(Value::as_array)
                 {
                     for entry in arr {
-                        if let Some(meta) = parse_codex_thread_meta(entry, &defaults) {
+                        if let Some(meta) = parse_codex_thread_meta(entry, &defaults, &names) {
                             items.push(meta);
                         }
                     }
+                }
+                // `thread/list` entries may not say what spawned a thread: check the rest
+                // against Codex's thread index so subagents never reach the session list.
+                if let Some(home) = codex_home.clone()
+                    && !items.is_empty()
+                {
+                    let ids: Vec<String> = items.iter().map(|m| m.native_id.clone()).collect();
+                    let hidden: HashSet<String> = tokio::task::spawn_blocking(move || {
+                        codex_hidden_session_ids(&home, &ids, false)
+                    })
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                    items.retain(|m| !hidden.contains(&m.native_id));
                 }
                 let next = res
                     .get("nextCursor")
@@ -619,7 +635,11 @@ impl HarnessAdapter for CodexAdapter {
             };
             let mut metas = Vec::new();
             for (_, path) in dated.into_iter().take(max_scan) {
-                if let Some(meta) = parse_codex_rollout_meta_with_defaults(&path, &defaults) {
+                if let Some(head) = parse_codex_rollout_head(&path, &defaults, &names) {
+                    if head.subagent {
+                        continue;
+                    }
+                    let meta = head.meta;
                     if archived != meta.archived {
                         continue;
                     }
@@ -906,12 +926,15 @@ impl HarnessAdapter for CodexAdapter {
                 if !is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW) {
                     continue;
                 }
-                if let Some(meta) = parse_codex_rollout_meta(&path)
-                    && !managed_ids.contains(&meta.native_id)
-                    && recently_closed.is_externally_modified(&meta.native_id, &path)
+                // Subagent threads (guardian reviewers, spawned workers) have no session row.
+                if let Some(head) =
+                    parse_codex_rollout_head(&path, &CodexUserDefaults::default(), &HashMap::new())
+                    && !head.subagent
+                    && !managed_ids.contains(&head.meta.native_id)
+                    && recently_closed.is_externally_modified(&head.meta.native_id, &path)
                 {
                     active.push(ExternalActivity {
-                        native_id: meta.native_id,
+                        native_id: head.meta.native_id,
                         pid: None,
                         busy: true,
                     });
@@ -1192,6 +1215,19 @@ impl HarnessAdapter for CodexAdapter {
         }
 
         Ok(EnvSnapshot { env })
+    }
+
+    async fn hidden_sessions(&self, native_ids: &[String]) -> Vec<String> {
+        let Some(home) = self.codex_home() else {
+            return Vec::new();
+        };
+        if native_ids.is_empty() {
+            return Vec::new();
+        }
+        let ids = native_ids.to_vec();
+        tokio::task::spawn_blocking(move || codex_hidden_session_ids(&home, &ids, true))
+            .await
+            .unwrap_or_default()
     }
 
     async fn set_archived(&self, native_id: &str, archived: bool) -> AdapterResult<()> {
@@ -2973,10 +3009,16 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// One `thread/list` entry as session metadata; `None` for subagent threads, which are not
+/// conversations of their own (see [`codex_thread_is_subagent`]).
 fn parse_codex_thread_meta(
     entry: &Value,
     defaults: &CodexUserDefaults,
+    names: &HashMap<String, String>,
 ) -> Option<NativeSessionMeta> {
+    if codex_thread_is_subagent(entry) {
+        return None;
+    }
     let id = entry.get("id").and_then(Value::as_str)?.to_string();
     let cwd = PathBuf::from(entry.get("cwd").and_then(Value::as_str).unwrap_or("."));
     let created = entry
@@ -3032,14 +3074,26 @@ fn parse_codex_thread_meta(
             }
         });
 
+    // Codex's own name, then the sidebar name from `session_index.jsonl`, then the preview —
+    // unless the preview is injected context (AGENTS.md, `<environment_context>`…).
+    let title = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .or_else(|| names.get(&id).cloned())
+        .or_else(|| {
+            entry
+                .get("preview")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !is_codex_injected_text(s))
+                .map(ToString::to_string)
+        });
+
     Some(NativeSessionMeta {
         native_id: id,
         cwd,
-        title: entry
-            .get("name")
-            .or_else(|| entry.get("preview"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        title,
         created_at: created,
         updated_at: updated,
         turn_count: entry
@@ -3053,19 +3107,86 @@ fn parse_codex_thread_meta(
 }
 
 fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
-    parse_codex_rollout_meta_with_defaults(path, &CodexUserDefaults::default())
+    parse_codex_rollout_head(path, &CodexUserDefaults::default(), &HashMap::new()).map(|h| h.meta)
 }
 
-fn parse_codex_rollout_meta_with_defaults(
+/// Head of a Codex rollout: its session metadata, and whether the thread is a subagent rather
+/// than a conversation the user started (see [`codex_thread_is_subagent`]).
+struct CodexRolloutHead {
+    meta: NativeSessionMeta,
+    subagent: bool,
+}
+
+/// Whether a Codex thread is a subagent — a guardian approval reviewer, a spawned worker, a
+/// compaction or review helper — rather than a conversation the user started. Accepts a rollout
+/// `session_meta` payload (snake_case) and an app-server `thread/list` entry (camelCase).
+///
+/// `source` decides whenever it is present. A plain kind (`cli`, `vscode`, `exec`, `appServer`)
+/// is a user thread even when `thread_source` says `subagent`: Codex Desktop wrote that on some
+/// user threads, and its own sidebar lists them. `{"subagent": …}` (`{"subAgent": …}` over the
+/// app-server) is a subagent. Without `source`, a guardian `thread_source` or a parent thread id
+/// marks one. A user fork records `forked_from_id`, not a parent thread id, and keeps its plain
+/// `source`, so forks stay listed.
+fn codex_thread_is_subagent(meta: &Value) -> bool {
+    let is_subagent_kind = |s: &str| s.to_ascii_lowercase().starts_with("subagent");
+    match meta.get("source") {
+        Some(Value::String(s)) => return is_subagent_kind(s),
+        Some(Value::Object(o)) => return o.keys().any(|k| is_subagent_kind(k)),
+        _ => {}
+    }
+    let thread_source = meta
+        .get("thread_source")
+        .or_else(|| meta.get("threadSource"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(thread_source, "guardian_review" | "guardianReview") {
+        return true;
+    }
+    let has_parent = meta
+        .get("parent_thread_id")
+        .or_else(|| meta.get("parentThreadId"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    has_parent && thread_source != "user"
+}
+
+/// Thread names from `session_index.jsonl` (what Codex Desktop shows in its sidebar), keyed by
+/// thread id. A thread renamed later appears again further down, so the last line wins.
+fn read_codex_thread_names(home: Option<&Path>) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let Some(home) = home else {
+        return names;
+    };
+    let Ok(raw) = std::fs::read_to_string(home.join("session_index.jsonl")) else {
+        return names;
+    };
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let (Some(id), Some(name)) = (
+            v.get("id").and_then(Value::as_str),
+            v.get("thread_name").and_then(Value::as_str),
+        ) && !name.trim().is_empty()
+        {
+            names.insert(id.to_string(), name.trim().to_string());
+        }
+    }
+    names
+}
+
+fn parse_codex_rollout_head(
     path: &Path,
     defaults: &CodexUserDefaults,
-) -> Option<NativeSessionMeta> {
+    names: &HashMap<String, String>,
+) -> Option<CodexRolloutHead> {
     let lines = read_jsonl_or_zstd_head(path, 64).ok()?;
     let mut native_id = None;
     let mut cwd = None;
-    let mut title = None;
+    let mut first_message = None;
     let mut turns = 0u32;
     let mut head_config: Option<SessionConfig> = None;
+    let mut subagent = false;
 
     for v in &lines {
         match v.get("type").and_then(Value::as_str) {
@@ -3077,6 +3198,7 @@ fn parse_codex_rollout_meta_with_defaults(
                 if let Some(c) = p.get("cwd").and_then(Value::as_str) {
                     cwd = Some(PathBuf::from(c));
                 }
+                subagent |= codex_thread_is_subagent(p);
             }
             Some("turn_context") => {
                 if let Some(p) = v.get("payload") {
@@ -3086,11 +3208,15 @@ fn parse_codex_rollout_meta_with_defaults(
             Some("response_item") => {
                 let p = v.get("payload").unwrap_or(v);
                 if p.get("role").and_then(Value::as_str) == Some("user") {
+                    // AGENTS.md, `<environment_context>` and other harness-injected context is
+                    // stored as user messages: it is neither a turn nor a usable title.
+                    let text = extract_codex_message_text(p).unwrap_or_default();
+                    if is_codex_injected_user_message(p, &text) {
+                        continue;
+                    }
                     turns += 1;
-                    if title.is_none() {
-                        title = extract_codex_message_text(p)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.chars().take(60).collect());
+                    if first_message.is_none() && !text.trim().is_empty() {
+                        first_message = Some(text.trim().chars().take(60).collect::<String>());
                     }
                 }
             }
@@ -3121,17 +3247,84 @@ fn parse_codex_rollout_meta_with_defaults(
                 .map(|s| s.eq_ignore_ascii_case("fast")),
         }
     });
+    let title = names.get(&id).cloned().or(first_message);
 
-    Some(NativeSessionMeta {
-        native_id: id,
-        cwd: cwd.unwrap_or_else(|| PathBuf::from(".")),
-        title,
-        created_at: mtime_ms,
-        updated_at: mtime_ms,
-        turn_count: turns,
-        config,
-        archived: false,
+    Some(CodexRolloutHead {
+        meta: NativeSessionMeta {
+            native_id: id,
+            cwd: cwd.unwrap_or_else(|| PathBuf::from(".")),
+            title,
+            created_at: mtime_ms,
+            updated_at: mtime_ms,
+            turn_count: turns,
+            config,
+            archived: false,
+        },
+        subagent,
     })
+}
+
+/// Of `ids`, the Codex subagent threads. Looks each one up in Codex's thread index
+/// (`state_<n>.sqlite`); with `scan_rollouts`, threads the index does not hold are decided by
+/// the `session_meta` line of their rollout.
+fn codex_hidden_session_ids(home: &Path, ids: &[String], scan_rollouts: bool) -> Vec<String> {
+    let mut hidden = Vec::new();
+    let mut unresolved: Vec<&String> = Vec::new();
+    let conn = codex_state_db(home).and_then(|db| {
+        rusqlite::Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+    });
+    let mut stmt = conn.as_ref().and_then(|c| {
+        c.prepare("SELECT source, thread_source FROM threads WHERE id = ?1")
+            .ok()
+    });
+    for id in ids {
+        let row = stmt.as_mut().and_then(|s| {
+            s.query_row([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .ok()
+        });
+        match row {
+            Some((source, thread_source)) => {
+                // `source` is a bare kind (`vscode`) or JSON text (`{"subagent":{…}}`).
+                let source =
+                    serde_json::from_str::<Value>(&source).unwrap_or(Value::String(source));
+                let meta = json!({ "source": source, "thread_source": thread_source });
+                if codex_thread_is_subagent(&meta) {
+                    hidden.push(id.clone());
+                }
+            }
+            None => unresolved.push(id),
+        }
+    }
+    if unresolved.is_empty() || !scan_rollouts {
+        return hidden;
+    }
+    let mut files = Vec::new();
+    collect_rollout_files(&home.join("sessions"), &mut files);
+    collect_rollout_files(&home.join("archived_sessions"), &mut files);
+    for id in unresolved {
+        let Some(path) = files.iter().find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains(id.as_str()))
+        }) else {
+            continue;
+        };
+        let is_subagent = read_jsonl_or_zstd_head(path, 1)
+            .ok()
+            .and_then(|lines| lines.into_iter().next())
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("session_meta"))
+            .is_some_and(|v| codex_thread_is_subagent(v.get("payload").unwrap_or(&v)));
+        if is_subagent {
+            hidden.push(id.clone());
+        }
+    }
+    hidden
 }
 
 pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<Vec<Item>> {
@@ -3632,6 +3825,11 @@ fn is_codex_injected_user_message(payload: &Value, text: &str) -> bool {
                 == Some("user")
         });
     }
+    is_codex_injected_text(text)
+}
+
+/// Fixed openings of the context Codex injects as user messages (AGENTS.md, environment, …).
+fn is_codex_injected_text(text: &str) -> bool {
     let head = text.trim_start();
     [
         "# AGENTS.md instructions for ",
@@ -3957,6 +4155,222 @@ mod subagent_index_tests {
                 ..
             }
         ));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod subagent_filter_tests {
+    use super::{
+        CodexUserDefaults, codex_hidden_session_ids, codex_thread_is_subagent,
+        parse_codex_rollout_head, parse_codex_thread_meta, read_codex_thread_names,
+    };
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    fn temp_home(label: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "rdhub-codex-{label}-{}-{}",
+            std::process::id(),
+            super::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("sessions/2026/12/02")).unwrap();
+        home
+    }
+
+    fn guardian_meta(id: &str) -> Value {
+        json!({
+            "id": id,
+            "session_id": "01a19753-parent",
+            "parent_thread_id": "01a19753-parent",
+            "cwd": "/work/dsp",
+            "source": {"subagent": {"other": "guardian"}},
+            "thread_source": "guardian_review"
+        })
+    }
+
+    fn user_message(text: &str) -> Value {
+        json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]
+        }})
+    }
+
+    fn write_rollout(home: &Path, id: &str, meta: Value, rest: &[Value]) -> PathBuf {
+        let path = home.join(format!(
+            "sessions/2026/12/02/rollout-2026-12-02T17-51-51-{id}.jsonl"
+        ));
+        let mut text = format!("{}\n", json!({"type": "session_meta", "payload": meta}));
+        for v in rest {
+            text += &format!("{v}\n");
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn subagent_threads_are_told_apart_from_user_threads_and_forks() {
+        // Guardian approval reviewer and a spawned worker, as Codex writes their rollouts.
+        assert!(codex_thread_is_subagent(&guardian_meta("g")));
+        assert!(codex_thread_is_subagent(&json!({
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": "p", "depth": 1}}},
+            "thread_source": "subagent", "parent_thread_id": "p"
+        })));
+        // A user thread Codex Desktop marked `thread_source: subagent`, and a user fork.
+        assert!(!codex_thread_is_subagent(
+            &json!({"source": "vscode", "thread_source": "subagent"})
+        ));
+        assert!(!codex_thread_is_subagent(&json!({
+            "source": "vscode", "thread_source": "agent_forked_thread", "forked_from_id": "p"
+        })));
+        assert!(!codex_thread_is_subagent(
+            &json!({"source": "exec", "thread_source": "user"})
+        ));
+        // app-server `thread/list` entries spell it in camelCase.
+        assert!(codex_thread_is_subagent(
+            &json!({"source": {"subAgent": {"other": "guardian"}}})
+        ));
+        assert!(codex_thread_is_subagent(
+            &json!({"source": "subAgentOther"})
+        ));
+        assert!(!codex_thread_is_subagent(&json!({"source": "appServer"})));
+        // Without `source`, the guardian kind or a parent thread decides.
+        assert!(codex_thread_is_subagent(
+            &json!({"threadSource": "guardian_review"})
+        ));
+        assert!(codex_thread_is_subagent(&json!({"parentThreadId": "p"})));
+        assert!(!codex_thread_is_subagent(&json!({"forked_from_id": "p"})));
+        assert!(!codex_thread_is_subagent(&json!({})));
+    }
+
+    #[test]
+    fn rollout_scan_flags_guardian_and_titles_past_injected_context() {
+        let home = temp_home("head");
+        let agents = "# AGENTS.md instructions for /work/dsp\n\n<INSTRUCTIONS>…</INSTRUCTIONS>";
+        let guardian = write_rollout(
+            &home,
+            "01a2362a-guardian",
+            guardian_meta("01a2362a-guardian"),
+            &[
+                user_message(agents),
+                user_message("Approve `rm -rf build`?"),
+            ],
+        );
+        let user = write_rollout(
+            &home,
+            "01a2-user",
+            json!({"id": "01a2-user", "cwd": "/work/dsp", "source": "vscode", "thread_source": "user"}),
+            &[
+                user_message(agents),
+                user_message(
+                    "<environment_context>\n  <cwd>/work/dsp</cwd>\n</environment_context>",
+                ),
+                user_message("Fix the FFT window"),
+            ],
+        );
+        let defaults = CodexUserDefaults::default();
+        let none = HashMap::new();
+
+        let head = parse_codex_rollout_head(&guardian, &defaults, &none).unwrap();
+        assert!(head.subagent);
+
+        let head = parse_codex_rollout_head(&user, &defaults, &none).unwrap();
+        assert!(!head.subagent);
+        assert_eq!(head.meta.title.as_deref(), Some("Fix the FFT window"));
+        assert_eq!(head.meta.turn_count, 1);
+
+        // The sidebar name from `session_index.jsonl` wins over the first message.
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            concat!(
+                "{\"id\":\"01a2-user\",\"thread_name\":\"Old name\",\"updated_at\":\"2026-12-01T00:00:00Z\"}\n",
+                "{\"id\":\"01a2-user\",\"thread_name\":\"FFT window fix\",\"updated_at\":\"2026-12-02T00:00:00Z\"}\n",
+                "not json\n",
+            ),
+        )
+        .unwrap();
+        let names = read_codex_thread_names(Some(&home));
+        let head = parse_codex_rollout_head(&user, &defaults, &names).unwrap();
+        assert_eq!(head.meta.title.as_deref(), Some("FFT window fix"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn thread_list_drops_subagents_and_skips_injected_previews() {
+        let defaults = CodexUserDefaults::default();
+        let mut names = HashMap::new();
+        let guardian = json!({
+            "id": "g", "cwd": "/work", "preview": "# AGENTS.md instructions for /work",
+            "source": {"subAgent": {"other": "guardian"}}, "parentThreadId": "p"
+        });
+        assert!(parse_codex_thread_meta(&guardian, &defaults, &names).is_none());
+
+        let injected = json!({
+            "id": "u", "cwd": "/work", "source": "vscode",
+            "preview": "# AGENTS.md instructions for /work\n…"
+        });
+        let meta = parse_codex_thread_meta(&injected, &defaults, &names).unwrap();
+        assert_eq!(meta.title, None);
+        names.insert("u".to_string(), "Port the parser".to_string());
+        let meta = parse_codex_thread_meta(&injected, &defaults, &names).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Port the parser"));
+
+        let named =
+            json!({"id": "n", "cwd": "/work", "source": "cli", "name": "Mine", "preview": "hi"});
+        let meta = parse_codex_thread_meta(&named, &defaults, &names).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Mine"));
+        let plain = json!({"id": "q", "cwd": "/work", "source": "cli", "preview": "hi"});
+        let meta = parse_codex_thread_meta(&plain, &defaults, &names).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn hidden_ids_come_from_the_thread_index_and_rollout_heads() {
+        let home = temp_home("hidden");
+        let conn = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT NOT NULL, thread_source TEXT);
+             INSERT INTO threads VALUES ('guardian', '{"subagent":{"other":"guardian"}}', 'guardian_review');
+             INSERT INTO threads VALUES ('worker', '{"subagent":{"thread_spawn":{"parent_thread_id":"p"}}}', 'subagent');
+             INSERT INTO threads VALUES ('user', 'vscode', 'user');
+             INSERT INTO threads VALUES ('legacy-user', 'vscode', 'subagent');"#,
+        )
+        .unwrap();
+        drop(conn);
+        // Not in the index: decided by the rollout head.
+        write_rollout(
+            &home,
+            "rollout-only-guardian",
+            guardian_meta("rollout-only-guardian"),
+            &[],
+        );
+        write_rollout(
+            &home,
+            "rollout-only-user",
+            json!({"id": "rollout-only-user", "cwd": "/work", "source": "cli"}),
+            &[],
+        );
+        let ids: Vec<String> = [
+            "guardian",
+            "worker",
+            "user",
+            "legacy-user",
+            "rollout-only-guardian",
+            "rollout-only-user",
+            "unknown",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let mut hidden = codex_hidden_session_ids(&home, &ids, true);
+        hidden.sort();
+        assert_eq!(hidden, vec!["guardian", "rollout-only-guardian", "worker"]);
+        // The listing path only consults the index.
+        let mut hidden = codex_hidden_session_ids(&home, &ids, false);
+        hidden.sort();
+        assert_eq!(hidden, vec!["guardian", "worker"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

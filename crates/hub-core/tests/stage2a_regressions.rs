@@ -110,6 +110,8 @@ struct MockAdapter {
     close_calls: Arc<AtomicUsize>,
     opened_cwds: Arc<Mutex<Vec<PathBuf>>>,
     desktop_sessions: Arc<Mutex<Vec<NativeSessionMeta>>>,
+    /// Native ids `hidden_sessions` reports as not being user conversations.
+    hidden_native: Arc<Mutex<Vec<String>>>,
     history_items: Arc<Mutex<Vec<Item>>>,
     fail_approval_answer: Arc<AtomicBool>,
     stuck_interrupt: Arc<AtomicBool>,
@@ -125,6 +127,7 @@ impl MockAdapter {
             close_calls: Arc::new(AtomicUsize::new(0)),
             opened_cwds: Arc::new(Mutex::new(Vec::new())),
             desktop_sessions: Arc::new(Mutex::new(Vec::new())),
+            hidden_native: Arc::new(Mutex::new(Vec::new())),
             history_items: Arc::new(Mutex::new(Vec::new())),
             fail_approval_answer: Arc::new(AtomicBool::new(false)),
             stuck_interrupt: Arc::new(AtomicBool::new(false)),
@@ -193,6 +196,15 @@ impl HarnessAdapter for MockAdapter {
             items: self.history_items.lock().unwrap().clone(),
             more: false,
         })
+    }
+
+    async fn hidden_sessions(&self, native_ids: &[String]) -> Vec<String> {
+        let hidden = self.hidden_native.lock().unwrap();
+        native_ids
+            .iter()
+            .filter(|id| hidden.contains(id))
+            .cloned()
+            .collect()
     }
 
     async fn open(
@@ -758,6 +770,101 @@ async fn p1_03_sync_local_sessions_and_history_fallback() {
         .unwrap();
     assert_eq!(read["items"].as_array().unwrap().len(), 1);
     assert_eq!(read["items"][0]["text"], "from desktop");
+
+    rt.close_all_sessions().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn desktop_meta(native_id: &str, cwd: &Path, title: &str) -> NativeSessionMeta {
+    NativeSessionMeta {
+        native_id: native_id.into(),
+        cwd: cwd.to_path_buf(),
+        title: Some(title.into()),
+        created_at: now_ms() - 5000,
+        updated_at: now_ms(),
+        turn_count: 1,
+        config: SessionConfig {
+            model: None,
+            effort: None,
+            mode: "ask".into(),
+            norm: NormMode::Ask,
+            fast: None,
+        },
+        archived: false,
+    }
+}
+
+/// Codex guardian reviewers and spawned subagents that older listings cached (titled with the
+/// injected AGENTS.md text) leave the session list on the next sync; real sessions that merely
+/// dropped out of the listing, or that the harness cannot place, stay.
+#[tokio::test]
+async fn sync_drops_cached_sessions_the_harness_hides() {
+    let base = make_temp_dir("hidden-sync");
+    let proj = base.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let mock = MockAdapter::new(HarnessId::Codex);
+    {
+        let mut listed = mock.desktop_sessions.lock().unwrap();
+        listed.push(desktop_meta("real", &proj, "Fix the FFT window"));
+        listed.push(desktop_meta("old-real", &proj, "Older chat"));
+        listed.push(desktop_meta(
+            "guardian",
+            &proj,
+            "# AGENTS.md instructions for /work",
+        ));
+    }
+    let rt = HubRuntime::start_with_adapters(
+        HubPaths::from_root(base.join("hub")),
+        fast_tuning(),
+        vec![mock.clone()],
+    )
+    .await
+    .unwrap();
+    rt.add_root(&proj).unwrap();
+    assert_eq!(rt.sync_local_sessions().await.unwrap(), 3);
+    let guardian_sid = rt
+        .db
+        .find_session_by_native(HarnessId::Codex, "guardian")
+        .unwrap()
+        .unwrap()
+        .sid;
+    let since = rt.db.current_event_seq().unwrap();
+
+    // The fixed listing leaves out the guardian thread and, say, an old session past its page.
+    mock.desktop_sessions
+        .lock()
+        .unwrap()
+        .retain(|m| m.native_id == "real");
+    mock.hidden_native
+        .lock()
+        .unwrap()
+        .extend(["guardian".to_string(), "real".to_string()]);
+    rt.sync_local_sessions().await.unwrap();
+
+    let mut left: Vec<String> = rt
+        .list_sessions_summary()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.title)
+        .collect();
+    left.sort();
+    assert_eq!(left, vec!["Fix the FFT window", "Older chat"]);
+    assert!(
+        rt.db
+            .find_session_by_native(HarnessId::Codex, "guardian")
+            .unwrap()
+            .is_none()
+    );
+    let removed: Vec<String> = rt
+        .db
+        .events_since(since)
+        .unwrap()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ev| ev.kind == hub_proto::EventKind::SessionRemoved)
+        .map(|ev| ev.body["sid"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(removed, vec![guardian_sid]);
 
     rt.close_all_sessions().await;
     let _ = fs::remove_dir_all(&base);

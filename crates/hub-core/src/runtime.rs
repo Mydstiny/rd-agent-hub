@@ -28,8 +28,9 @@ use hub_proto::{
     HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams, OpReadResult,
     OpState, PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams,
     ProjectBrowseResult, ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag,
-    ServerFrame, SessionSummary, SessionUpsertedEvent, SessionWatchParams, WS_CLOSE_BACKPRESSURE,
-    WS_CLOSE_REPLACED, WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS, WS_PING_INTERVAL_SECS,
+    ServerFrame, SessionRemovedEvent, SessionSummary, SessionUpsertedEvent, SessionWatchParams,
+    WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS,
+    WS_PING_INTERVAL_SECS,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1504,6 +1505,14 @@ impl HubRuntime {
             session: summary.clone(),
         })?;
         self.publish_event(EventKind::SessionUpserted, None, val)?;
+        Ok(())
+    }
+
+    pub fn publish_session_removed(&self, sid: &str) -> HubResult<()> {
+        let val = serde_json::to_value(SessionRemovedEvent {
+            sid: sid.to_string(),
+        })?;
+        self.publish_event(EventKind::SessionRemoved, None, val)?;
         Ok(())
     }
 

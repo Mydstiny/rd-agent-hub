@@ -405,6 +405,14 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     /// List existing local sessions (read-only).
     async fn list_sessions(&self, q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>>;
 
+    /// Of `native_ids` — cached sessions the latest [`HarnessAdapter::list_sessions`] did not
+    /// return — the ones the harness positively identifies as not being user conversations
+    /// (Codex guardian reviewers and spawned subagents). The Hub drops those from its session list.
+    /// Ids the harness cannot place must not be returned.
+    async fn hidden_sessions(&self, _native_ids: &[String]) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Read persisted session history normalized to unified Items.
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage>;
 

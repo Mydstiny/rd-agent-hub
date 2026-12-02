@@ -321,6 +321,8 @@ impl HubRuntime {
                     }
                 }
             }
+            self.drop_hidden_desktop_sessions(h_info.id, adapter.as_ref(), &seen_native)
+                .await;
 
             let default_mode_id = h_info
                 .caps
@@ -506,6 +508,54 @@ impl HubRuntime {
             }
         }
         Ok(synced)
+    }
+
+    /// Removes cached desktop sessions of `harness` that the latest listing left out and the
+    /// harness identifies as not being user conversations — Codex guardian reviewers and spawned
+    /// subagents, which older listings stored (titled with the injected AGENTS.md text).
+    /// Sessions the Hub runs, Hub-started sessions, and ids the harness cannot place stay.
+    async fn drop_hidden_desktop_sessions(
+        &self,
+        harness: HarnessId,
+        adapter: &dyn HarnessAdapter,
+        listed: &HashSet<String>,
+    ) {
+        let Ok(rows) = self.db.list_sessions() else {
+            return;
+        };
+        let mut candidates: HashMap<String, String> = HashMap::new();
+        for row in rows {
+            if row.harness != harness
+                || row.summary.origin != SessionOrigin::Desktop
+                || listed.contains(&row.native_id)
+                || self.sessions.contains(&row.sid).await
+            {
+                continue;
+            }
+            candidates.insert(row.native_id, row.sid);
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = candidates.keys().cloned().collect();
+        let hidden = adapter.hidden_sessions(&ids).await;
+        let mut removed = 0usize;
+        for native_id in hidden {
+            let Some(sid) = candidates.get(&native_id) else {
+                continue;
+            };
+            if self.sessions.contains(sid).await {
+                continue;
+            }
+            self.spectate.stop(sid).await;
+            if self.db.delete_session(sid).unwrap_or(false) {
+                let _ = self.publish_session_removed(sid);
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            tracing::info!(?harness, removed, "dropped cached subagent sessions");
+        }
     }
 
     pub(crate) async fn handle_session_list(
