@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Dict, Locale } from '../lib/i18n';
+  import { fmt, type Dict, type Locale } from '../lib/i18n';
   import type {
     FirewallStatusDto,
     HubSnapshotDto,
@@ -68,7 +68,8 @@
     onQuit: () => void;
   } = $props();
 
-  let confirmGlobalFull = $state(false);
+  /** Cap change waiting for confirmation: upgrades to `full` and every downgrade. */
+  let pendingCap = $state<NormMode | null>(null);
   let confirmRemoveRoot = $state<string | null>(null);
   let showManualPath = $state(false);
   let manualPathDraft = $state('');
@@ -119,12 +120,25 @@
     return parts[parts.length - 1] ?? p;
   }
 
+  const CAP_RANK: Record<string, number> = { read_only: 0, ask: 1, auto_edit: 2, full: 3 };
+
+  function capLabel(cap: string): string {
+    return capOptions.find((o) => o.value === cap)?.label ?? cap;
+  }
+
   function requestCapChange(val: string) {
-    if (val === 'full' && snapshot.globalCap !== 'full') {
-      confirmGlobalFull = true;
+    const current = snapshot.globalCap;
+    if (val === current) {
+      pendingCap = null;
       return;
     }
-    confirmGlobalFull = false;
+    const isUpgradeToFull = val === 'full';
+    const isDowngrade = (CAP_RANK[val] ?? 0) < (CAP_RANK[current] ?? 0);
+    if (isUpgradeToFull || isDowngrade) {
+      pendingCap = val as NormMode;
+      return;
+    }
+    pendingCap = null;
     onSetGlobalCap(val as NormMode);
   }
 
@@ -164,29 +178,33 @@
         value={snapshot.globalCap}
         compact={true}
         ariaLabel={dict.globalCapTitle}
+        keyboardSelects={false}
         onchange={requestCapChange}
       />
       <p class="cap-desc">{activeCapDescription}</p>
 
-      {#if confirmGlobalFull}
+      {#if pendingCap}
+        {@const target = pendingCap}
         <div class="warn-box" transition:expand={{ gap: 9 }}>
           <div class="warn-line">
             <Icon name="alert" size={13} />
-            <span>{dict.capFullWarn}</span>
+            <span>
+              {target === 'full' ? dict.capFullWarn : fmt(dict.capDowngradeWarn, { cap: capLabel(target) })}
+            </span>
           </div>
           <div class="warn-actions">
-            <button type="button" class="btn ghost sm" onclick={() => (confirmGlobalFull = false)}>
+            <button type="button" class="btn ghost sm" onclick={() => (pendingCap = null)}>
               {dict.cancel}
             </button>
             <button
               type="button"
               class="btn danger-solid sm"
               onclick={() => {
-                confirmGlobalFull = false;
-                onSetGlobalCap('full');
+                pendingCap = null;
+                onSetGlobalCap(target);
               }}
             >
-              {dict.confirm}
+              {target === 'full' ? dict.confirm : dict.capDowngradeConfirm}
             </button>
           </div>
         </div>

@@ -115,6 +115,7 @@
               value={dev.role}
               compact={true}
               ariaLabel={dict.roleLabel}
+              keyboardSelects={false}
               onchange={(val) => onUpdateDevice(dev, val as DeviceRole, currentCap)}
             />
           </div>

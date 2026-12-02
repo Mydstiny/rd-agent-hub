@@ -12,12 +12,19 @@
     value,
     compact = false,
     ariaLabel = undefined,
+    keyboardSelects = true,
     onchange,
   }: {
     options: SegOption[];
     value: string;
     compact?: boolean;
     ariaLabel?: string;
+    /**
+     * `true` (tabs): arrow keys / Home / End select immediately. `false` (settings such as the
+     * permission cap): those keys only move focus; Enter or Space on the focused segment selects,
+     * so a stray key press can never change a security setting.
+     */
+    keyboardSelects?: boolean;
     onchange: (val: string) => void;
   } = $props();
 
@@ -50,19 +57,24 @@
     prevIndex = idx;
   });
 
-  /** Arrow keys / Home / End move the selection, roving focus with it (WAI-ARIA tabs). */
+  /**
+   * Arrow keys / Home / End move focus (WAI-ARIA tabs). With `keyboardSelects` they also select;
+   * otherwise only Enter / Space (the native button activation) changes the value.
+   */
   function handleKeydown(e: KeyboardEvent) {
+    const buttons = rootEl ? Array.from(rootEl.querySelectorAll<HTMLButtonElement>('.seg-btn')) : [];
+    const focused = buttons.findIndex((b) => b === document.activeElement);
+    const from = keyboardSelects || focused < 0 ? activeIndex : focused;
     let next = -1;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (activeIndex + 1) % options.length;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (from + 1) % options.length;
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp')
-      next = (activeIndex - 1 + options.length) % options.length;
+      next = (from - 1 + options.length) % options.length;
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = options.length - 1;
     if (next < 0) return;
     e.preventDefault();
-    onchange(options[next].value);
-    const btn = rootEl?.querySelectorAll<HTMLButtonElement>('.seg-btn')[next];
-    btn?.focus();
+    if (keyboardSelects) onchange(options[next].value);
+    buttons[next]?.focus();
   }
 </script>
 

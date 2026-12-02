@@ -862,12 +862,14 @@ impl HubRuntime {
     }
 
     pub fn set_global_cap(&self, cap: NormMode) -> HubResult<()> {
-        let cfg = {
+        let (cfg, old) = {
             let mut guard = self.config.write().unwrap();
+            let old = guard.cap;
             guard.cap = cap;
-            guard.clone()
+            (guard.clone(), old)
         };
         cfg.save(&self.paths)?;
+        tracing::info!(old = ?old, new = ?cap, "global permission cap changed");
         let _ = self.publish_hub_updated();
         Ok(())
     }
