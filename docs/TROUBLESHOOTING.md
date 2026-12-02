@@ -76,6 +76,18 @@ RD Agent Hub **never** reads, stores, or refreshes agent credentials. Sign in di
 - **Antigravity (`agy`)**: sign in via the Antigravity CLI/IDE on this computer.
 - **DSH**: sign in / configure your provider via `dsh` locally.
 
+### A usage card has no plan or windows
+The Hub reports why in `Quota.reason`:
+- `not_logged_in` — the harness CLI on this computer has no sign-in. For Claude Code, `claude auth status` run in Terminal must say `"loggedIn": true`.
+- `no_plan_limits` — signed in with an API key or a third-party provider; plan windows do not apply.
+- `needs_run` — the harness only reports limits while a turn runs (start one turn).
+- `probe_failed` — the CLI could not be asked (not installed, timed out).
+
+Claude Code's plan and windows come from the CLI's own `/usage` data (a `get_usage` control request, no prompt sent, refreshed at most every 2 minutes).
+
+### Antigravity conversations started in the desktop app
+`agy acp` cannot load or resume a conversation owned by the Antigravity desktop app. The Hub lists those conversations, shows them as running while Antigravity works on them, and shows their history and subagents from Antigravity's local transcript, but sending a message to one returns `CAPABILITY_UNAVAILABLE` (`data.cap = "resume_antigravity_app_session"`). Continue such a conversation in Antigravity itself, or start a new one from the device.
+
 ---
 
 ## 4. Remote Text Input Helper (`hub-texthelper`) Issues
