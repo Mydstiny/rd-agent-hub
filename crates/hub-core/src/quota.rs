@@ -228,6 +228,7 @@ impl HubRuntime {
                     usage: None,
                     state: QuotaState::Unavailable,
                     limited: None,
+                    reason: None,
                 };
                 let enriched = enrich_quota_with_sources(&self.db, placeholder, local_stats)?;
                 if enriched.usage.is_some() || !enriched.windows.is_empty() {

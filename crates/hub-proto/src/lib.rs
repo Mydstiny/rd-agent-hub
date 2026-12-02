@@ -98,6 +98,8 @@ pub struct HubProtocolV2Schema {
     pub device_rename_params: DeviceRenameParams,
     pub harness_models_params: HarnessModelsParams,
     pub harness_models_result: HarnessModelsResult,
+    pub hub_set_cap_params: HubSetCapParams,
+    pub hub_set_cap_result: HubSetCapResult,
     pub quota_read_params: QuotaReadParams,
     pub quota_read_result: QuotaReadResult,
 

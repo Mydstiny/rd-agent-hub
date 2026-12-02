@@ -258,9 +258,15 @@ pub struct ClaudeAdapter {
     active_sessions: Arc<Mutex<HashSet<String>>>,
     recently_closed: Arc<RecentlyClosedTracker>,
     last_quota: Arc<Mutex<Option<Quota>>>,
+    /// When the last zero-prompt `get_usage` probe ran (rate-limits it, see [`USAGE_PROBE_MIN_INTERVAL`]).
+    usage_probe_at: Mutex<Option<std::time::Instant>>,
     last_env_snapshot: Arc<Mutex<EnvState>>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
 }
+
+/// Minimum spacing between two `get_usage` probes (each spawns the CLI, which runs the user's
+/// SessionStart hooks and asks claude.ai's usage endpoint once).
+const USAGE_PROBE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl ClaudeAdapter {
     pub fn new(manual_path: Option<String>) -> Self {
@@ -280,6 +286,7 @@ impl ClaudeAdapter {
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             recently_closed: Arc::new(RecentlyClosedTracker::default()),
             last_quota: Arc::new(Mutex::new(None)),
+            usage_probe_at: Mutex::new(None),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
         }
@@ -299,6 +306,7 @@ impl ClaudeAdapter {
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             recently_closed: Arc::new(RecentlyClosedTracker::default()),
             last_quota: Arc::new(Mutex::new(None)),
+            usage_probe_at: Mutex::new(None),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
         }
@@ -844,9 +852,50 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
-        if let Some(cached) = self.last_quota.lock().unwrap().clone() {
+        // Ask the installed CLI for its own /usage data (`get_usage` control request): no prompt is
+        // sent and the Hub never touches the CLI's credentials — the CLI answers with its plan and
+        // claude.ai rate-limit windows, or says why it has none.
+        let due = self.fake_exe.is_none() && {
+            let mut at = self.usage_probe_at.lock().unwrap();
+            let now = std::time::Instant::now();
+            match *at {
+                Some(prev) if now.duration_since(prev) < USAGE_PROBE_MIN_INTERVAL => false,
+                _ => {
+                    *at = Some(now);
+                    true
+                }
+            }
+        };
+        let mut probe_reason: Option<&'static str> = None;
+        if due {
+            let env = self.last_env.lock().unwrap().clone();
+            let cwd = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+            match self.resolve_exe(&env) {
+                Some(exe) => match probe_claude_usage(&exe, &cwd, &env).await {
+                    ClaudeUsageProbe::Quota(q) => {
+                        let merged = {
+                            let mut guard = self.last_quota.lock().unwrap();
+                            let merged = merge_probe_with_live(q, guard.as_ref());
+                            *guard = Some(merged.clone());
+                            merged
+                        };
+                        return Ok(QuotaSnapshot { quota: merged });
+                    }
+                    ClaudeUsageProbe::NoWindows(reason) => probe_reason = Some(reason),
+                    ClaudeUsageProbe::Failed => probe_reason = Some("probe_failed"),
+                },
+                None => probe_reason = Some("probe_failed"),
+            }
+        }
+        if let Some(cached) = self.last_quota.lock().unwrap().clone()
+            && !cached.windows.is_empty()
+        {
             return Ok(QuotaSnapshot { quota: cached });
         }
+        let state = match probe_reason {
+            Some("not_logged_in") | Some("no_plan_limits") => QuotaState::Unavailable,
+            _ => QuotaState::NeedsRun,
+        };
         Ok(QuotaSnapshot {
             quota: Quota {
                 harness: HarnessId::Claude,
@@ -854,8 +903,9 @@ impl HarnessAdapter for ClaudeAdapter {
                 updated_at: now_ms(),
                 windows: Vec::new(),
                 usage: None,
-                state: QuotaState::NeedsRun,
+                state,
                 limited: None,
+                reason: Some(probe_reason.unwrap_or("needs_run").to_string()),
             },
         })
     }
@@ -1982,10 +2032,15 @@ async fn run_claude_reader(
             }
             "rate_limit_event" => {
                 if let Some(info) = msg.get("rate_limit_info") {
-                    let quota = parse_claude_rate_limit(info);
+                    let event_quota = parse_claude_rate_limit(info);
                     let is_rejected =
                         info.get("status").and_then(Value::as_str) == Some("rejected");
-                    *ctx.last_quota.lock().unwrap() = Some(quota.clone());
+                    let quota = {
+                        let mut guard = ctx.last_quota.lock().unwrap();
+                        let merged = merge_live_rate_limit(guard.as_ref(), event_quota);
+                        *guard = Some(merged.clone());
+                        merged
+                    };
                     let _ = ctx.sink.send(AdapterEvent::QuotaUpdated { quota });
                     if is_rejected {
                         let _ = ctx.sink.send(AdapterEvent::Notice {
@@ -2241,7 +2296,223 @@ fn parse_claude_rate_limit(info: &Value) -> Quota {
         usage: None,
         state: QuotaState::Ok,
         limited,
+        reason: None,
     }
+}
+
+/// Outcome of one zero-prompt `get_usage` probe.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ClaudeUsageProbe {
+    /// Plan and/or windows reported by the CLI.
+    Quota(Quota),
+    /// The CLI answered but has no plan windows; the reason code goes to `Quota.reason`.
+    NoWindows(&'static str),
+    /// The CLI could not be asked (spawn failure, timeout, unknown control request).
+    Failed,
+}
+
+/// Spawns the CLI in stream-json mode, sends `initialize` + `get_usage` control requests and
+/// closes it again. Sends no prompt and reads no credential file: the CLI uses its own sign-in.
+async fn probe_claude_usage(exe: &Path, cwd: &Path, env: &LoginEnv) -> ClaudeUsageProbe {
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
+        "--no-session-persistence",
+    ])
+    .current_dir(cwd)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return ClaudeUsageProbe::Failed;
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        return ClaudeUsageProbe::Failed;
+    };
+    let init_id = make_id("ctl_usage_init");
+    let usage_id = make_id("ctl_usage");
+    for frame in [
+        json!({ "type": "control_request", "request_id": init_id, "request": { "subtype": "initialize" } }),
+        json!({ "type": "control_request", "request_id": usage_id, "request": { "subtype": "get_usage" } }),
+    ] {
+        if write_ndjson_line(&mut stdin, &frame).await.is_err() {
+            let _ = child.kill().await;
+            return ClaudeUsageProbe::Failed;
+        }
+    }
+    let mut reader = LineReader::new(stdout);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut account: Option<Value> = None;
+        while let Ok(Some(line)) = reader.next_line().await {
+            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if msg.get("type").and_then(Value::as_str) != Some("control_response") {
+                continue;
+            }
+            let Some(resp) = msg.get("response") else {
+                continue;
+            };
+            let rid = resp.get("request_id").and_then(Value::as_str);
+            if rid == Some(init_id.as_str()) {
+                account = resp.pointer("/response/account").cloned();
+            } else if rid == Some(usage_id.as_str()) {
+                if resp.get("subtype").and_then(Value::as_str) != Some("success") {
+                    return ClaudeUsageProbe::Failed;
+                }
+                let body = resp.get("response").cloned().unwrap_or(Value::Null);
+                return parse_claude_get_usage(&body, account.as_ref(), now_ms());
+            }
+        }
+        ClaudeUsageProbe::Failed
+    })
+    .await
+    .unwrap_or(ClaudeUsageProbe::Failed);
+    drop(stdin);
+    let _ = child.kill().await;
+    outcome
+}
+
+/// Parses a `get_usage` control response (Claude Code 2.1.x `/usage` data) into a quota.
+/// `account` is the `initialize` response's `account` object (`tokenSource`, `apiKeySource`), used
+/// only to tell "not signed in" from "signed in with an API key".
+pub(crate) fn parse_claude_get_usage(
+    body: &Value,
+    account: Option<&Value>,
+    now: i64,
+) -> ClaudeUsageProbe {
+    let plan = body
+        .get("subscription_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut windows = Vec::new();
+    if let Some(rl) = body.get("rate_limits").filter(|v| v.is_object()) {
+        let fixed: [(&str, QuotaWindowKind, Option<&str>); 4] = [
+            ("five_hour", QuotaWindowKind::FiveHours, None),
+            ("seven_day", QuotaWindowKind::Week, None),
+            ("seven_day_opus", QuotaWindowKind::Week, Some("Opus")),
+            ("seven_day_sonnet", QuotaWindowKind::Week, Some("Sonnet")),
+        ];
+        for (key, kind, label) in fixed {
+            if let Some(w) = rl.get(key).and_then(|w| usage_window(w, kind, label)) {
+                windows.push(w);
+            }
+        }
+        if let Some(arr) = rl.get("model_scoped").and_then(Value::as_array) {
+            for m in arr {
+                let label = m
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(w) = usage_window(m, QuotaWindowKind::Week, label) {
+                    windows.push(w);
+                }
+            }
+        }
+    }
+    if windows.is_empty() && plan.is_none() {
+        let token_source = account
+            .and_then(|a| a.get("tokenSource"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let api_key_source = account
+            .and_then(|a| a.get("apiKeySource"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let signed_out = (token_source.is_empty() || token_source == "none")
+            && (api_key_source.is_empty() || api_key_source == "none");
+        return ClaudeUsageProbe::NoWindows(if signed_out {
+            "not_logged_in"
+        } else {
+            "no_plan_limits"
+        });
+    }
+    let limited = windows
+        .iter()
+        .filter(|w| w.used_percent >= 100.0)
+        .map(|w| w.resets_at)
+        .max()
+        .map(|resets_at| QuotaLimited { resets_at });
+    let reason = windows.is_empty().then(|| "no_plan_limits".to_string());
+    ClaudeUsageProbe::Quota(Quota {
+        harness: HarnessId::Claude,
+        plan,
+        updated_at: now,
+        windows,
+        usage: None,
+        state: QuotaState::Ok,
+        limited,
+        reason,
+    })
+}
+
+fn usage_window(w: &Value, kind: QuotaWindowKind, label: Option<&str>) -> Option<QuotaWindow> {
+    let used = w.get("utilization").and_then(Value::as_f64)?;
+    let resets_at = w
+        .get("resets_at")
+        .and_then(Value::as_str)
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|d| d.timestamp_millis());
+    Some(QuotaWindow {
+        kind,
+        label: label.map(ToString::to_string),
+        used_percent: used.clamp(0.0, 100.0),
+        resets_at,
+    })
+}
+
+/// A fresh probe wins, but keeps a newer `limited` flag seen live on a running turn.
+fn merge_probe_with_live(mut probe: Quota, live: Option<&Quota>) -> Quota {
+    if probe.limited.is_none()
+        && let Some(prev) = live
+        && let Some(ref lim) = prev.limited
+        && lim.resets_at.is_some_and(|r| r > probe.updated_at)
+    {
+        probe.limited = Some(lim.clone());
+    }
+    probe
+}
+
+/// A live `rate_limit_event` carries one window: update that window in the last known quota
+/// (keeping the plan and the other windows) instead of replacing the whole quota.
+fn merge_live_rate_limit(prev: Option<&Quota>, event: Quota) -> Quota {
+    let Some(prev) = prev.filter(|p| !p.windows.is_empty()) else {
+        return event;
+    };
+    let mut merged = prev.clone();
+    for w in event.windows {
+        match merged
+            .windows
+            .iter_mut()
+            .find(|x| x.kind == w.kind && x.label == w.label)
+        {
+            Some(slot) => *slot = w,
+            None => merged.windows.push(w),
+        }
+    }
+    merged.updated_at = event.updated_at;
+    merged.limited = event.limited;
+    merged.state = QuotaState::Ok;
+    merged.reason = None;
+    merged
 }
 
 fn extract_tool_result_text(content: Option<&Value>) -> String {
@@ -3028,5 +3299,76 @@ mod session_time_tests {
         assert_eq!(meta.created_at, 1_795_780_800_000);
         assert_eq!(meta.updated_at, 1_795_780_805_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod usage_probe_tests {
+    use super::{
+        ClaudeUsageProbe, merge_live_rate_limit, parse_claude_get_usage, parse_claude_rate_limit,
+    };
+    use hub_proto::{QuotaState, QuotaWindowKind};
+    use serde_json::json;
+
+    #[test]
+    fn get_usage_with_plan_windows_maps_every_bucket() {
+        let body = json!({
+            "subscription_type": "max",
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": { "utilization": 42.5, "resets_at": "2026-12-02T12:00:00Z" },
+                "seven_day": { "utilization": 10.0, "resets_at": "2026-12-08T00:00:00Z" },
+                "seven_day_opus": null,
+                "model_scoped": [{ "display_name": "Fable", "utilization": 3.0, "resets_at": null }]
+            }
+        });
+        let ClaudeUsageProbe::Quota(q) = parse_claude_get_usage(&body, None, 1) else {
+            panic!("expected quota");
+        };
+        assert_eq!(q.plan.as_deref(), Some("max"));
+        assert_eq!(q.state, QuotaState::Ok);
+        assert_eq!(q.reason, None);
+        assert_eq!(q.windows.len(), 3);
+        assert_eq!(q.windows[0].kind, QuotaWindowKind::FiveHours);
+        assert_eq!(q.windows[0].used_percent, 42.5);
+        assert_eq!(q.windows[0].resets_at, Some(1_796_212_800_000));
+        assert_eq!(q.windows[2].label.as_deref(), Some("Fable"));
+        assert!(q.limited.is_none());
+    }
+
+    #[test]
+    fn get_usage_without_windows_reports_a_reason() {
+        let body = json!({ "subscription_type": null, "rate_limits_available": false, "rate_limits": null });
+        let signed_out = json!({ "tokenSource": "none", "apiProvider": "firstParty" });
+        assert_eq!(
+            parse_claude_get_usage(&body, Some(&signed_out), 1),
+            ClaudeUsageProbe::NoWindows("not_logged_in")
+        );
+        let api_key = json!({ "tokenSource": "none", "apiKeySource": "ANTHROPIC_API_KEY" });
+        assert_eq!(
+            parse_claude_get_usage(&body, Some(&api_key), 1),
+            ClaudeUsageProbe::NoWindows("no_plan_limits")
+        );
+    }
+
+    #[test]
+    fn live_rate_limit_event_updates_one_window_and_keeps_plan() {
+        let body = json!({
+            "subscription_type": "pro",
+            "rate_limits": {
+                "five_hour": { "utilization": 5.0, "resets_at": null },
+                "seven_day": { "utilization": 20.0, "resets_at": null }
+            }
+        });
+        let ClaudeUsageProbe::Quota(base) = parse_claude_get_usage(&body, None, 1) else {
+            panic!("expected quota");
+        };
+        let ev =
+            parse_claude_rate_limit(&json!({ "rateLimitType": "five_hour", "utilization": 0.5 }));
+        let merged = merge_live_rate_limit(Some(&base), ev);
+        assert_eq!(merged.plan.as_deref(), Some("pro"));
+        assert_eq!(merged.windows.len(), 2);
+        assert_eq!(merged.windows[0].used_percent, 50.0);
+        assert_eq!(merged.windows[1].used_percent, 20.0);
     }
 }

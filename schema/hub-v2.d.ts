@@ -486,6 +486,15 @@ export interface HubInfo {
   version: string;
 }
 
+export interface HubSetCapParams {
+  cap: NormMode;
+}
+
+export interface HubSetCapResult {
+  cap: NormMode;
+  previous: NormMode;
+}
+
 export interface HubStateResult {
   harnesses: HarnessInfo[];
   hub: HubInfo;
@@ -652,7 +661,7 @@ export interface ItemUpdatedEvent {
   patch: unknown;
 }
 
-export type MethodName = 'hub.hello' | 'blob.begin' | 'hub.state' | 'op.read' | 'device.renew' | 'device.rename' | 'harness.models' | 'quota.read' | 'project.list' | 'project.browse' | 'fs.list' | 'fs.read' | 'fs.search' | 'session.list' | 'session.read' | 'session.watch' | 'session.create' | 'session.take' | 'session.release' | 'session.rename' | 'session.archive' | 'session.unarchive' | 'session.fork' | 'session.compact' | 'session.config' | 'session.handoff' | 'session.agents' | 'session.agentItems' | 'session.artifacts' | 'session.bg' | 'session.bgStop' | 'session.env' | 'turn.send' | 'turn.interrupt' | 'queue.remove' | 'approval.answer' | 'question.answer' | 'git.state' | 'git.diff' | 'git.draft' | 'git.commit' | 'git.push' | 'git.pr' | 'worktree.remove' | 'checkpoint.list' | 'checkpoint.restore' | 'texthelper.bind' | 'texthelper.snapshot' | 'texthelper.release';
+export type MethodName = 'hub.hello' | 'blob.begin' | 'hub.state' | 'hub.setCap' | 'op.read' | 'device.renew' | 'device.rename' | 'harness.models' | 'quota.read' | 'project.list' | 'project.browse' | 'fs.list' | 'fs.read' | 'fs.search' | 'session.list' | 'session.read' | 'session.watch' | 'session.create' | 'session.take' | 'session.release' | 'session.rename' | 'session.archive' | 'session.unarchive' | 'session.fork' | 'session.compact' | 'session.config' | 'session.handoff' | 'session.agents' | 'session.agentItems' | 'session.artifacts' | 'session.bg' | 'session.bgStop' | 'session.env' | 'turn.send' | 'turn.interrupt' | 'queue.remove' | 'approval.answer' | 'question.answer' | 'git.state' | 'git.diff' | 'git.draft' | 'git.commit' | 'git.push' | 'git.pr' | 'worktree.remove' | 'checkpoint.list' | 'checkpoint.restore' | 'texthelper.bind' | 'texthelper.snapshot' | 'texthelper.release';
 
 export interface ModeInfo {
   id: string;
@@ -839,6 +848,7 @@ export interface Quota {
   harness: HarnessId;
   limited?: QuotaLimited;
   plan?: string;
+  reason?: string;
   state: QuotaState;
   updatedAt: number;
   usage?: QuotaUsage;
@@ -1297,6 +1307,7 @@ export interface RpcParamsMap {
   'hub.hello': HubHelloParams;
   'blob.begin': BlobBeginParams;
   'hub.state': Record<string, never>;
+  'hub.setCap': HubSetCapParams;
   'op.read': OpReadParams;
   'device.renew': DeviceRenewParams;
   'device.rename': DeviceRenameParams;
@@ -1349,6 +1360,7 @@ export interface RpcResultMap {
   'hub.hello': HubHelloResult;
   'blob.begin': BlobBeginResult;
   'hub.state': HubStateResult;
+  'hub.setCap': HubSetCapResult;
   'op.read': OpReadResult;
   'device.renew': DeviceRenewResult;
   'device.rename': Record<string, never>;

@@ -1059,6 +1059,7 @@ impl HarnessAdapter for CodexAdapter {
                 usage: None,
                 state: QuotaState::NeedsRun,
                 limited: None,
+                reason: None,
             },
         })
     }
@@ -2680,6 +2681,7 @@ fn parse_codex_rate_limits(val: &Value) -> Option<Quota> {
         usage: None,
         state: QuotaState::Ok,
         limited,
+        reason: None,
     })
 }
 

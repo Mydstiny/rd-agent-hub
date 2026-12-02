@@ -1754,6 +1754,7 @@ impl HarnessAdapter for AgyAdapter {
                 usage: None,
                 state: QuotaState::Unavailable,
                 limited: None,
+                reason: None,
             },
         })
     }

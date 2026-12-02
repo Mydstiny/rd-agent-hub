@@ -1661,6 +1661,7 @@ async fn p0_04_session_config_forwards_canonical_resolved_mode_id() {
                     usage: None,
                     state: QuotaState::Unavailable,
                     limited: None,
+                    reason: None,
                 },
             })
         }

@@ -7,8 +7,8 @@ use crate::errors::ErrorBody;
 use crate::events::EventKind;
 use crate::models::{
     ApprovalOption, BgState, BlobRef, Checkpoint, DeviceRole, EnvState, FsEntry, GitPr, GitState,
-    HarnessId, HarnessInfo, HubInfo, Item, ModelInfo, Project, ProtocolRange, QuestionAnswer,
-    Quota, SessionConfig, SessionControl, SessionSummary, Turn,
+    HarnessId, HarnessInfo, HubInfo, Item, ModelInfo, NormMode, Project, ProtocolRange,
+    QuestionAnswer, Quota, SessionConfig, SessionControl, SessionSummary, Turn,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -38,6 +38,8 @@ pub enum MethodName {
     BlobBegin,
     #[serde(rename = "hub.state")]
     HubState,
+    #[serde(rename = "hub.setCap")]
+    HubSetCap,
     #[serde(rename = "op.read")]
     OpRead,
     #[serde(rename = "device.renew")]
@@ -137,6 +139,7 @@ impl MethodName {
         "hub.hello",
         "blob.begin",
         "hub.state",
+        "hub.setCap",
         "op.read",
         "device.renew",
         "device.rename",
@@ -189,6 +192,7 @@ impl MethodName {
         matches!(
             self,
             Self::BlobBegin
+                | Self::HubSetCap
                 | Self::DeviceRenew
                 | Self::DeviceRename
                 | Self::SessionCreate
@@ -216,8 +220,15 @@ impl MethodName {
         )
     }
 
+    /// Write methods that need an operator device whose effective cap is not `read_only`.
+    /// `hub.setCap` is exempt from the cap half (it is how a `read_only` cap is raised again) and
+    /// checks the operator role itself.
     pub fn requires_operator(self) -> bool {
-        self.requires_op() && !matches!(self, Self::DeviceRenew | Self::DeviceRename)
+        self.requires_op()
+            && !matches!(
+                self,
+                Self::DeviceRenew | Self::DeviceRename | Self::HubSetCap
+            )
     }
 
     pub fn allowed_in_texthelper_scope(self) -> bool {
@@ -407,6 +418,23 @@ pub struct HarnessModelsParams {
 #[serde(rename_all = "camelCase")]
 pub struct HarnessModelsResult {
     pub models: Vec<ModelInfo>,
+}
+
+/// `hub.setCap` params: the new global permission cap for the computer (persisted to
+/// `config.toml`, broadcast as `hub.updated` with `HubInfo.cap`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSetCapParams {
+    pub cap: NormMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSetCapResult {
+    /// The cap now in force.
+    pub cap: NormMode,
+    /// The cap before this call (equal to `cap` when nothing changed).
+    pub previous: NormMode,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -820,6 +820,7 @@ impl HarnessAdapter for PiAdapter {
                 usage: None,
                 state: QuotaState::Unavailable,
                 limited: None,
+                reason: None,
             },
         })
     }

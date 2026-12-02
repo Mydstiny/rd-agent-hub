@@ -24,12 +24,12 @@ use hub_proto::{
     DeviceRenameParams, DeviceRenewParams, DeviceRenewResult, DeviceRole, ErrorBody, ErrorCode,
     EventKind, EventTag, HarnessId, HarnessInfo, HarnessModelsParams, HarnessModelsResult,
     HarnessUpdatedEvent, HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures,
-    HubHelloParams, HubHelloResult, HubInfo, HubStateResult, HubUpdatedEvent, MAX_WATCHED_SESSIONS,
-    MethodName, NormMode, OpReadParams, OpReadResult, OpState, PROTOCOL_VERSION, PairAddress,
-    ProjectBrowseEntry, ProjectBrowseParams, ProjectBrowseResult, ProjectListResult, ProtocolRange,
-    QueueMode, QuotaReadParams, ResponseTag, ServerFrame, SessionSummary, SessionUpsertedEvent,
-    SessionWatchParams, WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED,
-    WS_HUB_IDLE_TIMEOUT_SECS, WS_PING_INTERVAL_SECS,
+    HubHelloParams, HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult, HubStateResult,
+    HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams, OpReadResult,
+    OpState, PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams,
+    ProjectBrowseResult, ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag,
+    ServerFrame, SessionSummary, SessionUpsertedEvent, SessionWatchParams, WS_CLOSE_BACKPRESSURE,
+    WS_CLOSE_REPLACED, WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS, WS_PING_INTERVAL_SECS,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -890,16 +890,88 @@ impl HubRuntime {
     }
 
     pub fn set_global_cap(&self, cap: NormMode) -> HubResult<()> {
+        self.set_global_cap_by(cap, None).map(|_| ())
+    }
+
+    /// Persists a new global permission cap, logs who changed it (`device` is `None` for the
+    /// local tray UI), and broadcasts `hub.updated` so every connected device sees the new
+    /// `HubInfo.cap`. Returns the previous cap.
+    pub fn set_global_cap_by(
+        &self,
+        cap: NormMode,
+        device: Option<(&str, &str)>,
+    ) -> HubResult<NormMode> {
         let (cfg, old) = {
             let mut guard = self.config.write().unwrap();
             let old = guard.cap;
             guard.cap = cap;
             (guard.clone(), old)
         };
-        cfg.save(&self.paths)?;
-        tracing::info!(old = ?old, new = ?cap, "global permission cap changed");
+        if let Err(err) = cfg.save(&self.paths) {
+            // Keep memory and disk in agreement: a cap that could not be persisted is not applied.
+            self.config.write().unwrap().cap = old;
+            return Err(err);
+        }
+        match device {
+            Some((id, name)) => tracing::info!(
+                device = id,
+                name,
+                old = ?old,
+                new = ?cap,
+                "global permission cap changed remotely"
+            ),
+            None => tracing::info!(old = ?old, new = ?cap, "global permission cap changed"),
+        }
         let _ = self.publish_hub_updated();
-        Ok(())
+        Ok(old)
+    }
+
+    /// `hub.setCap`: an operator device changes the computer's global permission cap.
+    /// Viewers are refused; a device with its own per-device cap cannot raise the global cap
+    /// above that override (it could not use the extra permission itself either).
+    pub(crate) fn handle_hub_set_cap(
+        &self,
+        ctx: &RequestContext,
+        params: HubSetCapParams,
+    ) -> HubResult<HubSetCapResult> {
+        if ctx.device.role != DeviceRole::Operator {
+            return Err(HubError::protocol(
+                ErrorCode::Forbidden,
+                "only operator devices can change the permission cap",
+            ));
+        }
+        if !matches!(
+            params.cap,
+            NormMode::ReadOnly | NormMode::Ask | NormMode::AutoEdit | NormMode::Full
+        ) {
+            return Err(HubError::protocol_with_data(
+                ErrorCode::BadRequest,
+                "cap must be read_only, ask, auto_edit or full",
+                json!({ "field": "cap" }),
+            ));
+        }
+        if let Some(dev_cap) = ctx.device.cap
+            && params.cap.rank() > dev_cap.rank()
+        {
+            return Err(HubError::protocol_with_data(
+                ErrorCode::CapExceeded,
+                "requested cap is above this device's own cap",
+                json!({ "deviceCap": dev_cap }),
+            ));
+        }
+        let current = self.config.read().unwrap().cap;
+        if current == params.cap {
+            return Ok(HubSetCapResult {
+                cap: current,
+                previous: current,
+            });
+        }
+        let previous =
+            self.set_global_cap_by(params.cap, Some((&ctx.device.id, &ctx.device.name)))?;
+        Ok(HubSetCapResult {
+            cap: params.cap,
+            previous,
+        })
     }
 
     pub fn set_discovery_pairing(&self, enabled: bool) -> HubResult<()> {
@@ -2037,6 +2109,10 @@ impl HubRuntime {
                     harnesses,
                     quotas,
                 })?)
+            }
+            MethodName::HubSetCap => {
+                let p: HubSetCapParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_hub_set_cap(ctx, p)?)?)
             }
             MethodName::OpRead => {
                 let p: OpReadParams = parse_params(params)?;

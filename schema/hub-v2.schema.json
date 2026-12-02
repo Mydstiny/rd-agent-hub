@@ -48,6 +48,8 @@
     "hubHelloParams",
     "hubHelloResult",
     "hubInfo",
+    "hubSetCapParams",
+    "hubSetCapResult",
     "hubStateResult",
     "hubUpdatedEvent",
     "item",
@@ -250,6 +252,12 @@
     },
     "hubInfo": {
       "$ref": "#/definitions/HubInfo"
+    },
+    "hubSetCapParams": {
+      "$ref": "#/definitions/HubSetCapParams"
+    },
+    "hubSetCapResult": {
+      "$ref": "#/definitions/HubSetCapResult"
     },
     "hubStateResult": {
       "$ref": "#/definitions/HubStateResult"
@@ -2387,6 +2395,43 @@
         }
       }
     },
+    "HubSetCapParams": {
+      "description": "`hub.setCap` params: the new global permission cap for the computer (persisted to `config.toml`, broadcast as `hub.updated` with `HubInfo.cap`).",
+      "type": "object",
+      "required": [
+        "cap"
+      ],
+      "properties": {
+        "cap": {
+          "$ref": "#/definitions/NormMode"
+        }
+      }
+    },
+    "HubSetCapResult": {
+      "type": "object",
+      "required": [
+        "cap",
+        "previous"
+      ],
+      "properties": {
+        "cap": {
+          "description": "The cap now in force.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NormMode"
+            }
+          ]
+        },
+        "previous": {
+          "description": "The cap before this call (equal to `cap` when nothing changed).",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NormMode"
+            }
+          ]
+        }
+      }
+    },
     "HubStateResult": {
       "type": "object",
       "required": [
@@ -3014,6 +3059,7 @@
         "hub.hello",
         "blob.begin",
         "hub.state",
+        "hub.setCap",
         "op.read",
         "device.renew",
         "device.rename",
@@ -3770,6 +3816,13 @@
           ]
         },
         "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Machine-readable reason why `plan` / `windows` are missing, so a client can explain it instead of showing an empty card. Known values: `not_logged_in` (the harness CLI on the computer has no sign-in), `no_plan_limits` (signed in with an API key / third-party provider: plan windows do not apply), `needs_run` (the harness only reports limits while a turn runs), `probe_failed` (the harness could not be asked). Absent when windows are present.",
           "type": [
             "string",
             "null"

@@ -1715,3 +1715,105 @@ async fn e2e_rate_limit_timeouts_session_lifecycle_and_interrupt_queue() {
 
     server2.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_hub_set_cap_operator_only_persisted_and_broadcast() {
+    let tmp = TempDir::new("set-cap");
+    let paths = HubPaths::from_root(tmp.path());
+    let tuning = RuntimeTuning {
+        skip_login_env_capture: true,
+        ..RuntimeTuning::default()
+    };
+    let rt =
+        HubRuntime::start_with_adapters(paths.clone(), tuning, vec![Arc::new(EchoAdapter::new())])
+            .await
+            .unwrap();
+    // A fresh install starts at auto_edit.
+    assert_eq!(rt.get_config().cap, NormMode::AutoEdit);
+    rt.set_global_cap(NormMode::ReadOnly).unwrap();
+
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = start_server(Arc::clone(&rt), bind).await.unwrap();
+    let addr = server.local_addr;
+    let (key_op, dev_op) = pair_qr_over_https(&rt, addr, "OpPad", DeviceKind::Tablet).await;
+    let (key_v, dev_v) = pair_qr_over_https(&rt, addr, "ViewPc", DeviceKind::Pc).await;
+    let (key_lim, dev_lim) = pair_qr_over_https(&rt, addr, "LimPhone", DeviceKind::Phone).await;
+    rt.db
+        .set_device_role_and_cap(&dev_v.device_id, DeviceRole::Viewer, None)
+        .unwrap();
+    rt.db
+        .set_device_role_and_cap(
+            &dev_lim.device_id,
+            DeviceRole::Operator,
+            Some(NormMode::AutoEdit),
+        )
+        .unwrap();
+
+    let ca = rt.pki.ca_der().to_vec();
+    let sn = rt.pki.server_name().to_string();
+    let mut op = TestWsClient::connect(addr, &sn, &ca, &dev_op.certificate, &key_op).await;
+    let mut viewer = TestWsClient::connect(addr, &sn, &ca, &dev_v.certificate, &key_v).await;
+    let mut lim = TestWsClient::connect(addr, &sn, &ca, &dev_lim.certificate, &key_lim).await;
+    assert_eq!(op.hello(None, None).await["ok"], true);
+    assert_eq!(viewer.hello(None, None).await["ok"], true);
+    assert_eq!(lim.hello(None, None).await["ok"], true);
+
+    // Write method: an idempotency op id is required.
+    let no_op = op.rpc("hub.setCap", json!({ "cap": "full" }), None).await;
+    assert_eq!(no_op["e"]["code"], "BAD_REQUEST");
+
+    // Only the four cap values are accepted.
+    let bad = op
+        .rpc("hub.setCap", json!({ "cap": "plan" }), Some("op_bad_cap"))
+        .await;
+    assert_eq!(bad["e"]["code"], "BAD_REQUEST");
+
+    // Viewers cannot change the cap.
+    let denied = viewer
+        .rpc("hub.setCap", json!({ "cap": "full" }), Some("op_v_cap"))
+        .await;
+    assert_eq!(denied["ok"], false);
+    assert_eq!(denied["e"]["code"], "FORBIDDEN");
+
+    // A device limited to auto_edit cannot raise the global cap above that.
+    let over = lim
+        .rpc("hub.setCap", json!({ "cap": "full" }), Some("op_lim_cap"))
+        .await;
+    assert_eq!(over["e"]["code"], "CAP_EXCEEDED");
+
+    // An operator can raise it even while the cap is read_only, and it is persisted.
+    let raised = op
+        .rpc("hub.setCap", json!({ "cap": "full" }), Some("op_cap_1"))
+        .await;
+    assert_eq!(raised["ok"], true, "{raised}");
+    assert_eq!(raised["r"]["cap"], "full");
+    assert_eq!(raised["r"]["previous"], "read_only");
+    assert_eq!(rt.get_config().cap, NormMode::Full);
+    assert_eq!(
+        hub_core::config::HubConfig::load_read_only(&paths)
+            .unwrap()
+            .cap,
+        NormMode::Full
+    );
+
+    // Every connected device sees the change via hub.updated.
+    let ev = viewer
+        .wait_for_event(Duration::from_secs(5), |v| {
+            v["k"] == "hub.updated" && v["d"]["hub"]["cap"] == "full"
+        })
+        .await;
+    assert_eq!(ev["d"]["hub"]["cap"], "full");
+
+    // Replaying the same op returns the stored receipt; a no-op change reports previous == cap.
+    let replay = op
+        .rpc("hub.setCap", json!({ "cap": "full" }), Some("op_cap_1"))
+        .await;
+    assert_eq!(replay["r"]["previous"], "read_only");
+    let same = lim
+        .rpc("hub.setCap", json!({ "cap": "ask" }), Some("op_lim_cap_2"))
+        .await;
+    assert_eq!(same["r"]["cap"], "ask");
+    assert_eq!(rt.get_config().cap, NormMode::Ask);
+
+    server.shutdown().await;
+}

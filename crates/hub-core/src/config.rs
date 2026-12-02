@@ -191,3 +191,29 @@ impl CompatMatrix {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_and_partial_configs_default_the_global_cap_to_auto_edit() {
+        assert_eq!(HubConfig::default().cap, NormMode::AutoEdit);
+        let root = std::env::temp_dir().join(format!("rdhub-cfg-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = HubPaths::from_root(&root);
+        // First run: no config.toml yet, the written file carries auto_edit.
+        let created = HubConfig::load_or_create(&paths).unwrap();
+        assert_eq!(created.cap, NormMode::AutoEdit);
+        let text = fs::read_to_string(paths.config_file()).unwrap();
+        assert!(text.contains("cap = \"auto_edit\""), "{text}");
+        // An older config.toml without a `cap` key also reads as auto_edit.
+        fs::write(paths.config_file(), "port = 9450\n").unwrap();
+        assert_eq!(
+            HubConfig::load_read_only(&paths).unwrap().cap,
+            NormMode::AutoEdit
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

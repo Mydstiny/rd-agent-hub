@@ -1060,6 +1060,13 @@ pub struct Quota {
     pub state: QuotaState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limited: Option<QuotaLimited>,
+    /// Machine-readable reason why `plan` / `windows` are missing, so a client can explain it
+    /// instead of showing an empty card. Known values: `not_logged_in` (the harness CLI on the
+    /// computer has no sign-in), `no_plan_limits` (signed in with an API key / third-party provider:
+    /// plan windows do not apply), `needs_run` (the harness only reports limits while a turn runs),
+    /// `probe_failed` (the harness could not be asked). Absent when windows are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

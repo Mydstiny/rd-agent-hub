@@ -241,6 +241,7 @@ impl HarnessAdapter for MockAdapter {
                 usage: None,
                 state: QuotaState::Ok,
                 limited: None,
+                reason: None,
             },
         })
     }
@@ -1196,6 +1197,7 @@ async fn p1_09_usage_delta_dedup_enriched_quotas_and_rate_limit_notice() {
                 limited: Some(QuotaLimited {
                     resets_at: Some(now_ms() + 60_000),
                 }),
+                reason: None,
             },
         },
     ]);

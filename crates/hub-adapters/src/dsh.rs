@@ -939,6 +939,7 @@ impl HarnessAdapter for DshAdapter {
                 usage: None,
                 state: QuotaState::Unavailable,
                 limited: None,
+                reason: None,
             },
         })
     }

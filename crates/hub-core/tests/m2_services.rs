@@ -1125,6 +1125,7 @@ async fn m2_handoff_quota_spectate_host_controls_and_diagnostics() {
         limited: Some(QuotaLimited {
             resets_at: Some(now_ms() + 60_000),
         }),
+        reason: None,
     })
     .await
     .unwrap();

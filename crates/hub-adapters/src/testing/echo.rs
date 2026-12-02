@@ -246,6 +246,7 @@ impl HarnessAdapter for EchoAdapter {
                 usage: None,
                 state: QuotaState::Ok,
                 limited: None,
+                reason: None,
             },
         })
     }
