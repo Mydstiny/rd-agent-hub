@@ -200,8 +200,10 @@
               type="button"
               class="btn danger-solid sm"
               onclick={() => {
+                // Read the value before clearing: `target` is derived from `pendingCap`.
+                const cap = pendingCap;
                 pendingCap = null;
-                onSetGlobalCap(target);
+                if (cap) onSetGlobalCap(cap);
               }}
             >
               {target === 'full' ? dict.confirm : dict.capDowngradeConfirm}
