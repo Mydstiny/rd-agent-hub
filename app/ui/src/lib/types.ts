@@ -18,11 +18,31 @@ export interface QuotaWindow {
   resetsAt?: number;
 }
 
+export interface QuotaModelUsage {
+  model: string;
+  tokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  requests: number;
+  sharePercent?: number;
+  costUsd?: number;
+}
+
 export interface QuotaUsage {
   tokensToday: number;
   costToday?: number;
+  cost7d?: number;
+  cost30d?: number;
   currency?: string;
   daily: number[];
+  tokens7d?: number;
+  tokens30d?: number;
+  cacheHitPercent?: number;
+  requests7d?: number;
+  sessions7d?: number;
+  models?: QuotaModelUsage[];
 }
 
 export interface QuotaDto {

@@ -1,6 +1,7 @@
 use crate::LoginEnv;
 use std::path::Path;
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 use tokio::process::{Child, Command};
 

@@ -10,7 +10,7 @@ use crate::{DisplayGeometry, FocusKind, PermissionState, RawFocusObservation, Te
 use hub_proto::{TextHelperInputKind, TextHelperRect};
 use std::ffi::c_void;
 use std::ptr;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -23,8 +23,8 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
-    OpenInputDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+    GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, ProcessIdToSessionId,
@@ -43,6 +43,7 @@ use windows::Win32::UI::HiDpi::{
     GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, MONITORINFOF_PRIMARY};
+use windows::core::BOOL;
 use windows::core::Interface;
 
 const DESKTOP_READOBJECTS: u32 = 0x0001;
@@ -92,7 +93,7 @@ fn desktop_name(hdesk: HDESK) -> Option<String> {
     let mut needed: u32 = 0;
     let ok = unsafe {
         GetUserObjectInformationW(
-            hdesk.0,
+            HANDLE(hdesk.0),
             UOI_NAME,
             Some(buf.as_mut_ptr().cast::<c_void>()),
             (buf.len() * std::mem::size_of::<u16>()) as u32,
@@ -118,7 +119,7 @@ fn current_thread_desktop_name() -> String {
 fn is_input_desktop_locked(expected_name: &str) -> bool {
     let Ok(input_desk) = (unsafe {
         OpenInputDesktop(
-            DESKTOP_ACCESS_FLAGS(0),
+            DESKTOP_CONTROL_FLAGS(0),
             false,
             DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
         )

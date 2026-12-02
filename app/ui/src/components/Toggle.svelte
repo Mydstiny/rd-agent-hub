@@ -13,20 +13,39 @@
 
   /** Only animate the thumb stretch after a user toggle, never on mount or data refresh. */
   let touched = $state(false);
+
+  /**
+   * Optimistic state: the thumb moves the moment it is clicked instead of waiting for the IPC
+   * round trip. It snaps back to the real value when the backend answers (or after 2.5 s when
+   * the action failed and `checked` never changed).
+   */
+  let pending = $state<boolean | null>(null);
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let shown = $derived(pending ?? checked);
+
+  $effect(() => {
+    void checked;
+    pending = null;
+    if (pendingTimer) clearTimeout(pendingTimer);
+  });
 </script>
 
 <button
   type="button"
   role="switch"
-  aria-checked={checked}
+  aria-checked={shown}
   aria-label={ariaLabel}
   class="mac-switch"
-  class:on={checked}
+  class:on={shown}
   class:touched
   {disabled}
   onclick={() => {
     touched = true;
-    onchange(!checked);
+    const next = !shown;
+    pending = next;
+    if (pendingTimer) clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(() => (pending = null), 2500);
+    onchange(next);
   }}
 >
   <span class="thumb"></span>

@@ -433,9 +433,9 @@ impl HarnessAdapter for ClaudeAdapter {
         }
         let config_dir = self.config_dir();
         let want_cwd = q.cwd.clone();
-        let limit = if q.limit == 0 { 200 } else { q.limit.min(500) };
+        let limit = if q.limit == 0 { 500 } else { q.limit.min(2000) };
         let metas = tokio::task::spawn_blocking(move || {
-            let Some(root) = config_dir.map(|d| d.join("projects")) else {
+            let Some(root) = config_dir.as_ref().map(|d| d.join("projects")) else {
                 return Vec::new();
             };
             let mut files = Vec::new();
@@ -444,8 +444,17 @@ impl HarnessAdapter for ClaudeAdapter {
                 collect_jsonl_in_dir(&root.join(slug), &mut files);
             } else if let Ok(entries) = std::fs::read_dir(&root) {
                 for entry in entries.flatten() {
-                    if entry.path().is_dir() {
-                        collect_jsonl_in_dir(&entry.path(), &mut files);
+                    let path = entry.path();
+                    if path.is_dir() {
+                        // Skip ephemeral OS temp dirs so real workspace projects aren't crowded out.
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.starts_with("-private-var-folders-")
+                            || name.starts_with("-var-folders-")
+                            || name.starts_with("-tmp-")
+                        {
+                            continue;
+                        }
+                        collect_jsonl_in_dir(&path, &mut files);
                     }
                 }
             }
@@ -453,10 +462,14 @@ impl HarnessAdapter for ClaudeAdapter {
                 files.into_iter().map(|p| (file_mtime_ms(&p), p)).collect();
             dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
 
-            let max_scan = limit.saturating_mul(2).clamp(64, 400);
+            let defaults = read_claude_user_defaults(config_dir.as_deref());
+            let max_scan = limit.saturating_mul(2).clamp(200, 3000);
             let mut metas = Vec::new();
             for (_, path) in dated.into_iter().take(max_scan) {
-                if let Some(meta) = parse_claude_session_meta(&path) {
+                if let Some(meta) = parse_claude_session_meta_with_defaults(&path, &defaults) {
+                    if want_cwd.is_none() && !meta.cwd.exists() {
+                        continue;
+                    }
                     metas.push(meta);
                     if metas.len() >= limit {
                         break;
@@ -489,6 +502,18 @@ impl HarnessAdapter for ClaudeAdapter {
             items = items.split_off(start);
         }
         Ok(HistoryPage { items, more })
+    }
+
+    async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
+        let path = self.find_session_file(native_id)?;
+        let config_dir = self.config_dir();
+        tokio::task::spawn_blocking(move || {
+            let defaults = read_claude_user_defaults(config_dir.as_deref());
+            claude_session_tail_config(&path, &defaults)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
@@ -792,17 +817,30 @@ impl HarnessAdapter for ClaudeAdapter {
             return Ok(cached);
         }
         // Zero-quota initialize probe on real Claude CLI to harvest live installed models + effort levels
+        let mut models = Vec::new();
         if self.fake_exe.is_none() {
             let env = self.last_env.lock().unwrap().clone();
             if let Some(exe) = self.resolve_exe(&env)
                 && let Some(probed) = probe_claude_models_via_init(&exe, cwd, &env).await
                 && !probed.is_empty()
             {
-                *self.cached_models.lock().unwrap() = probed.clone();
-                return Ok(probed);
+                models = probed;
             }
         }
-        Ok(default_claude_models())
+        if models.is_empty() {
+            models = default_claude_models();
+        }
+        // Enrich with non-secret local defaults (settings.json) and real recently-used models from transcripts
+        let config_dir = self.config_dir();
+        let merged = tokio::task::spawn_blocking(move || {
+            merge_claude_observed_models(models, config_dir.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| default_claude_models());
+        if !merged.is_empty() {
+            *self.cached_models.lock().unwrap() = merged.clone();
+        }
+        Ok(merged)
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
@@ -2258,7 +2296,315 @@ fn last_conversation_ts_ms(path: &Path) -> Option<i64> {
         .max()
 }
 
+#[derive(Debug, Clone, Default)]
+struct ClaudeUserDefaults {
+    model: Option<String>,
+    effort: Option<String>,
+    fast: Option<bool>,
+    mode: Option<String>,
+}
+
+/// Reads ONLY non-secret model/effort/fastMode/permission-mode defaults from `~/.claude/settings.json`.
+/// Explicitly ignores `env`, `apiKeyHelper`, and any credential/hook fields.
+fn read_claude_user_defaults(config_dir: Option<&Path>) -> ClaudeUserDefaults {
+    let mut out = ClaudeUserDefaults::default();
+    let Some(path) = config_dir.map(|d| d.join("settings.json")) else {
+        return out;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    if let Some(m) = val
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.model = Some(m.to_string());
+    }
+    if let Some(e) = val
+        .get("effortLevel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.effort = Some(e.to_string());
+    }
+    if let Some(f) = val.get("fastMode").and_then(Value::as_bool) {
+        out.fast = Some(f);
+    }
+    if let Some(pm) = val
+        .pointer("/permissions/defaultMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.mode = Some(pm.to_string());
+    }
+    out
+}
+
+fn claude_valid_model_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s == "<synthetic>"
+        || s.eq_ignore_ascii_case("unknown")
+        || s.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn claude_entry_model(v: &Value) -> Option<String> {
+    if v.get("type").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    v.pointer("/message/model")
+        .and_then(Value::as_str)
+        .and_then(claude_valid_model_id)
+}
+
+fn claude_session_tail_config(path: &Path, defaults: &ClaudeUserDefaults) -> Option<SessionConfig> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut mode_raw: Option<String> = None;
+
+    let is_zst = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"));
+    if !is_zst
+        && let Ok(mut f) = std::fs::File::open(path)
+        && let Ok(meta) = f.metadata()
+    {
+        const TAIL: u64 = 256 * 1024;
+        let len = meta.len();
+        let start = len.saturating_sub(TAIL);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let mut buf = Vec::with_capacity((len - start) as usize);
+            if f.read_to_end(&mut buf).is_ok() {
+                let text = String::from_utf8_lossy(&buf);
+                for line in text.lines().rev() {
+                    if !line.contains("\"model\"")
+                        && !line.contains("\"permissionMode\"")
+                        && !line.contains("\"effortLevel\"")
+                    {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if model.is_none() {
+                        model = claude_entry_model(&v);
+                    }
+                    if effort.is_none()
+                        && let Some(e) = v
+                            .get("effortLevel")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        effort = Some(e.to_string());
+                    }
+                    if mode_raw.is_none()
+                        && let Some(m) = v
+                            .get("permissionMode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        mode_raw = Some(m.to_string());
+                    }
+                    if model.is_some() && effort.is_some() && mode_raw.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if model.is_none()
+        && let Ok(head) = read_jsonl_or_zstd_head(path, 128)
+    {
+        for v in head.iter().rev() {
+            if model.is_none() {
+                model = claude_entry_model(v);
+            }
+            if mode_raw.is_none()
+                && let Some(m) = v
+                    .get("permissionMode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                mode_raw = Some(m.to_string());
+            }
+            if model.is_some() && mode_raw.is_some() {
+                break;
+            }
+        }
+    }
+
+    let final_model = model.or_else(|| defaults.model.clone());
+    let final_effort = effort.or_else(|| defaults.effort.clone());
+    let (mode, norm) = match mode_raw.as_deref().or(defaults.mode.as_deref()) {
+        Some(m) => {
+            let (id, n) = map_claude_mode(m);
+            (id.to_string(), n)
+        }
+        None => ("acceptEdits".to_string(), NormMode::AutoEdit),
+    };
+    if final_model.is_none()
+        && final_effort.is_none()
+        && defaults.fast.is_none()
+        && mode_raw.is_none()
+    {
+        return None;
+    }
+    Some(SessionConfig {
+        model: final_model,
+        effort: final_effort,
+        mode,
+        norm,
+        fast: defaults.fast,
+    })
+}
+
+fn format_claude_model_label(id: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let tokens: Vec<&str> = id.split('-').filter(|t| !t.is_empty()).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // Skip trailing 8-digit date stamp
+        if tok.len() == 8 && tok.chars().all(|c| c.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        // Merge consecutive single/double-digit version tokens like "5", "5" -> "5.5"
+        if tok.len() <= 2
+            && tok.chars().all(|c| c.is_ascii_digit())
+            && i + 1 < tokens.len()
+            && tokens[i + 1].len() <= 2
+            && tokens[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            parts.push(format!("{}.{}", tok, tokens[i + 1]));
+            i += 2;
+            continue;
+        }
+        let mut chars = tok.chars();
+        if let Some(first) = chars.next() {
+            parts.push(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()));
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        id.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn merge_claude_observed_models(
+    mut models: Vec<ModelInfo>,
+    config_dir: Option<&Path>,
+) -> Vec<ModelInfo> {
+    let defaults = read_claude_user_defaults(config_dir);
+    let mut observed: Vec<String> = Vec::new();
+    if let Some(ref def_m) = defaults.model
+        && let Some(clean) = claude_valid_model_id(def_m)
+    {
+        observed.push(clean);
+    }
+
+    // Scan up to 24 newest local Claude session JSONL files to include models actually used on this computer
+    if let Some(root) = config_dir.map(|d| d.join("projects"))
+        && let Ok(entries) = std::fs::read_dir(&root)
+    {
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("-private-var-folders-")
+                    || name.starts_with("-var-folders-")
+                    || name.starts_with("-tmp-")
+                {
+                    continue;
+                }
+                collect_jsonl_in_dir(&p, &mut files);
+            }
+        }
+        let mut dated: Vec<(i64, PathBuf)> =
+            files.into_iter().map(|p| (file_mtime_ms(&p), p)).collect();
+        dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+        for (_, path) in dated.into_iter().take(24) {
+            if let Some(cfg) = claude_session_tail_config(&path, &ClaudeUserDefaults::default())
+                && let Some(m) = cfg.model
+                && !observed.iter().any(|x| x == &m)
+            {
+                observed.push(m);
+            }
+        }
+    }
+
+    let mut prepended = Vec::new();
+    for m_id in observed {
+        if let Some(pos) = models.iter().position(|x| x.id == m_id) {
+            if let Some(ref def_eff) = defaults.effort
+                && defaults.model.as_deref() == Some(m_id.as_str())
+            {
+                if !models[pos].efforts.is_empty() && !models[pos].efforts.contains(def_eff) {
+                    models[pos].efforts.push(def_eff.clone());
+                }
+                models[pos].default_effort = Some(def_eff.clone());
+            }
+            continue;
+        }
+        let default_effort = defaults
+            .effort
+            .clone()
+            .unwrap_or_else(|| "high".to_string());
+        prepended.push(ModelInfo {
+            id: m_id.clone(),
+            label: format_claude_model_label(&m_id),
+            efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+            ],
+            default_effort: Some(default_effort),
+            fast: Some(true),
+            images: Some(true),
+        });
+    }
+    prepended.extend(models);
+    // Keep user's explicit settings.json default model at index 0 if present
+    if let Some(ref def_m) = defaults.model
+        && let Some(pos) = prepended.iter().position(|x| x.id == *def_m)
+        && pos > 0
+    {
+        let picked = prepended.remove(pos);
+        prepended.insert(0, picked);
+    }
+    prepended
+}
+
 fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
+    parse_claude_session_meta_with_defaults(path, &ClaudeUserDefaults::default())
+}
+
+fn parse_claude_session_meta_with_defaults(
+    path: &Path,
+    defaults: &ClaudeUserDefaults,
+) -> Option<NativeSessionMeta> {
     let native_id = path.file_stem()?.to_str()?.to_string();
     let entries = read_jsonl_or_zstd_head(path, 128).ok()?;
     let mut cwd = None;
@@ -2266,12 +2612,25 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
     let mut summary_title = None;
     let mut first_user_title = None;
     let mut turns = 0u32;
+    let mut head_model: Option<String> = None;
+    let mut head_mode: Option<String> = None;
 
     for v in &entries {
         if cwd.is_none()
             && let Some(c) = v.get("cwd").and_then(Value::as_str)
         {
             cwd = Some(PathBuf::from(c));
+        }
+        if let Some(m) = claude_entry_model(v) {
+            head_model = Some(m);
+        }
+        if let Some(pm) = v
+            .get("permissionMode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            head_mode = Some(pm.to_string());
         }
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         if ty == "custom-title"
@@ -2314,6 +2673,14 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
         .unwrap_or(mtime_ms)
         .max(created_at);
 
+    let (mode, norm) = match head_mode.as_deref().or(defaults.mode.as_deref()) {
+        Some(m) => {
+            let (id, n) = map_claude_mode(m);
+            (id.to_string(), n)
+        }
+        None => ("acceptEdits".to_string(), NormMode::AutoEdit),
+    };
+
     Some(NativeSessionMeta {
         native_id,
         cwd: cwd.unwrap_or_else(|| PathBuf::from(".")),
@@ -2322,11 +2689,11 @@ fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
         updated_at,
         turn_count: turns,
         config: SessionConfig {
-            model: None,
-            effort: None,
-            mode: "native".to_string(),
-            norm: NormMode::Native,
-            fast: None,
+            model: head_model.or_else(|| defaults.model.clone()),
+            effort: defaults.effort.clone(),
+            mode,
+            norm,
+            fast: defaults.fast,
         },
         archived: false,
     })

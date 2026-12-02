@@ -119,17 +119,19 @@ pub fn locate_binary(bin_name: &str, manual_path: Option<&str>, env: &LoginEnv) 
 
     if let Some(path_var) = env.get("PATH") {
         for dir in std::env::split_paths(path_var) {
-            let candidate = dir.join(bin_name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+            for candidate in exe_candidates(&dir, bin_name) {
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
     }
 
     for dir in fallback_bin_dirs() {
-        let candidate = dir.join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+        for candidate in exe_candidates(&dir, bin_name) {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
 
@@ -166,9 +168,38 @@ fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         (meta.permissions().mode() & 0o111) != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // npm installs an extensionless POSIX shell script next to `tool.cmd`; spawning it fails
+        // with error 193, so only real Windows launchers count.
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
+    }
+}
+
+/// File names to try for `bin_name` inside one directory: on Windows the launcher extensions in
+/// PATHEXT order (`.exe` first), elsewhere the bare name.
+fn exe_candidates(dir: &Path, bin_name: &str) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        if Path::new(bin_name).extension().is_some() {
+            return vec![dir.join(bin_name)];
+        }
+        ["exe", "cmd", "bat", "com"]
+            .iter()
+            .map(|ext| dir.join(format!("{bin_name}.{ext}")))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![dir.join(bin_name)]
     }
 }
 

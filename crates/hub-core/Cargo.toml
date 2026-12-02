@@ -50,6 +50,7 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 ulid = { workspace = true }
 x509-parser = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

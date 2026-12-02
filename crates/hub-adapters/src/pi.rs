@@ -427,7 +427,7 @@ impl HarnessAdapter for PiAdapter {
         }
         let sessions_root = self.sessions_root();
         let want_cwd = q.cwd.clone();
-        let limit = if q.limit == 0 { 200 } else { q.limit.min(500) };
+        let limit = if q.limit == 0 { 500 } else { q.limit.min(2000) };
         let metas = tokio::task::spawn_blocking(move || {
             let Some(root) = sessions_root else {
                 return Vec::new();
@@ -447,7 +447,7 @@ impl HarnessAdapter for PiAdapter {
                 files.into_iter().map(|p| (file_mtime_ms(&p), p)).collect();
             dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
 
-            let max_scan = limit.saturating_mul(2).clamp(64, 400);
+            let max_scan = limit.saturating_mul(2).clamp(200, 3000);
             let mut metas = Vec::new();
             for (_, path) in dated.into_iter().take(max_scan) {
                 if let Some(meta) = parse_pi_session_meta(&path) {
@@ -483,6 +483,14 @@ impl HarnessAdapter for PiAdapter {
             items = items.split_off(start);
         }
         Ok(HistoryPage { items, more })
+    }
+
+    async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
+        let path = self.find_session_file(native_id)?;
+        tokio::task::spawn_blocking(move || pi_session_tail_config(&path))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
@@ -2051,14 +2059,143 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
     }
 }
 
+fn pi_format_model_id(provider: Option<&str>, model: &str) -> Option<String> {
+    let m = model.trim();
+    if m.is_empty() || m.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    if m.contains('/') {
+        return Some(m.to_string());
+    }
+    match provider.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(format!("{p}/{m}")),
+        None => Some(m.to_string()),
+    }
+}
+
+fn pi_extract_config_from_entry(
+    v: &Value,
+    model: &mut Option<String>,
+    effort: &mut Option<String>,
+) {
+    match v.get("type").and_then(Value::as_str) {
+        Some("model_change") => {
+            if let Some(mid) = v.get("modelId").and_then(Value::as_str) {
+                let prov = v.get("provider").and_then(Value::as_str);
+                if let Some(full) = pi_format_model_id(prov, mid) {
+                    *model = Some(full);
+                }
+            }
+        }
+        Some("thinking_level_change") => {
+            if let Some(lvl) = v
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *effort = Some(lvl.to_string());
+            }
+        }
+        Some("message") => {
+            if let Some(m) = v.get("message")
+                && m.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(mid) = m.get("model").and_then(Value::as_str)
+            {
+                let prov = m.get("provider").and_then(Value::as_str);
+                if let Some(full) = pi_format_model_id(prov, mid) {
+                    *model = Some(full);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pi_session_tail_config(path: &Path) -> Option<SessionConfig> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+
+    if let Ok(mut f) = std::fs::File::open(path)
+        && let Ok(meta) = f.metadata()
+    {
+        const TAIL: u64 = 256 * 1024;
+        let len = meta.len();
+        let start = len.saturating_sub(TAIL);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let mut buf = Vec::with_capacity((len - start) as usize);
+            if f.read_to_end(&mut buf).is_ok() {
+                let text = String::from_utf8_lossy(&buf);
+                for line in text.lines().rev() {
+                    if !line.contains("\"model_change\"")
+                        && !line.contains("\"thinking_level_change\"")
+                        && !line.contains("\"assistant\"")
+                    {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    let mut m_tmp = None;
+                    let mut e_tmp = None;
+                    pi_extract_config_from_entry(&v, &mut m_tmp, &mut e_tmp);
+                    if model.is_none() && m_tmp.is_some() {
+                        model = m_tmp;
+                    }
+                    if effort.is_none() && e_tmp.is_some() {
+                        effort = e_tmp;
+                    }
+                    if model.is_some() && effort.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (model.is_none() || effort.is_none())
+        && let Ok(head) = read_jsonl_or_zstd_head(path, 64)
+    {
+        for v in head.iter().rev() {
+            let mut m_tmp = None;
+            let mut e_tmp = None;
+            pi_extract_config_from_entry(v, &mut m_tmp, &mut e_tmp);
+            if model.is_none() && m_tmp.is_some() {
+                model = m_tmp;
+            }
+            if effort.is_none() && e_tmp.is_some() {
+                effort = e_tmp;
+            }
+            if model.is_some() && effort.is_some() {
+                break;
+            }
+        }
+    }
+
+    if model.is_none() && effort.is_none() {
+        return None;
+    }
+    Some(SessionConfig {
+        model,
+        effort,
+        mode: "native".to_string(),
+        norm: NormMode::Native,
+        fast: None,
+    })
+}
+
 fn parse_pi_session_meta(path: &Path) -> Option<NativeSessionMeta> {
     let entries = read_jsonl_or_zstd_head(path, 64).ok()?;
     let mut native_id = None;
     let mut cwd = None;
     let mut title = None;
     let mut turns = 0u32;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
 
     for v in &entries {
+        pi_extract_config_from_entry(v, &mut model, &mut effort);
         match v.get("type").and_then(Value::as_str) {
             Some("session") => {
                 if let Some(id) = v.get("id").and_then(Value::as_str) {
@@ -2104,8 +2241,8 @@ fn parse_pi_session_meta(path: &Path) -> Option<NativeSessionMeta> {
         updated_at: mtime_ms,
         turn_count: turns,
         config: SessionConfig {
-            model: None,
-            effort: None,
+            model,
+            effort,
             mode: "native".to_string(),
             norm: NormMode::Native,
             fast: None,

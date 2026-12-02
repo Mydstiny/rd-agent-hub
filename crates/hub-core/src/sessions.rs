@@ -262,42 +262,88 @@ impl HubRuntime {
             return Ok(0);
         }
 
-        let ready_harnesses: Vec<HarnessInfo> = self
+        let active_harnesses: Vec<HarnessInfo> = self
             .harness_cache
             .read()
             .unwrap()
             .iter()
-            .filter(|h| h.installed && h.enabled && h.state == HarnessState::Ready)
+            .filter(|h| {
+                h.installed
+                    && h.enabled
+                    && (h.state == HarnessState::Ready
+                        || h.error.as_ref().is_some_and(|e| {
+                            e.code == hub_proto::HarnessErrorCode::HarnessNotLoggedIn
+                        }))
+            })
             .cloned()
             .collect();
 
         let mut synced = 0usize;
-        for h_info in ready_harnesses {
+        for h_info in active_harnesses {
             let Ok(adapter) = self.get_adapter(h_info.id) else {
                 continue;
             };
-            let Ok(Ok(page)) = tokio::time::timeout(
-                Duration::from_secs(15),
-                adapter.list_sessions(hub_adapters::ListQuery {
-                    cwd: None,
-                    archived: false,
-                    cursor: None,
-                    limit: 200,
-                }),
-            )
-            .await
-            else {
-                continue;
-            };
+            let mut all_metas = Vec::new();
+            let mut seen_native: HashSet<String> = HashSet::new();
+            let mut cursor: Option<String> = None;
+            for _page_idx in 0..15 {
+                let Ok(Ok(page)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    adapter.list_sessions(hub_adapters::ListQuery {
+                        cwd: None,
+                        archived: false,
+                        cursor: cursor.clone(),
+                        limit: 500,
+                    }),
+                )
+                .await
+                else {
+                    break;
+                };
+                if page.items.is_empty() {
+                    break;
+                }
+                for meta in page.items {
+                    if seen_native.insert(meta.native_id.clone()) {
+                        all_metas.push(meta);
+                    }
+                }
+                let next = page.next.filter(|c| !c.is_empty());
+                if next.is_none() || next == cursor || all_metas.len() >= 3000 {
+                    break;
+                }
+                cursor = next;
+            }
+            if h_info.id == HarnessId::Agy {
+                for meta in scan_agy_cli_summary_db() {
+                    if seen_native.insert(meta.native_id.clone()) {
+                        all_metas.push(meta);
+                    }
+                }
+            }
 
             let default_mode_id = h_info
                 .caps
                 .modes
-                .first()
+                .iter()
+                .find(|m| m.norm == NormMode::AutoEdit)
+                .or_else(|| {
+                    h_info
+                        .caps
+                        .modes
+                        .iter()
+                        .find(|m| m.norm == NormMode::Native)
+                })
+                .or_else(|| h_info.caps.modes.iter().find(|m| m.norm == NormMode::Ask))
+                .or_else(|| h_info.caps.modes.first())
                 .map(|m| (m.id.clone(), m.norm))
                 .unwrap_or_else(|| ("native".to_string(), NormMode::Native));
+            let default_model = h_info
+                .models
+                .as_ref()
+                .and_then(|ms| ms.first().map(|m| (m.id.clone(), m.default_effort.clone())));
 
-            for meta in page.items {
+            for meta in all_metas {
                 if meta.archived {
                     continue;
                 }
@@ -342,6 +388,35 @@ impl HubRuntime {
                         existing.summary.updated_at = meta.updated_at;
                         changed = true;
                     }
+                    // Refresh model/effort/fast/mode from real desktop transcripts for unmanaged sessions
+                    if let Some(ref m) = meta.config.model
+                        && !m.trim().is_empty()
+                        && existing.summary.config.model.as_deref() != Some(m.as_str())
+                    {
+                        existing.summary.config.model = Some(m.clone());
+                        changed = true;
+                    }
+                    if let Some(ref eff) = meta.config.effort
+                        && !eff.trim().is_empty()
+                        && existing.summary.config.effort.as_deref() != Some(eff.as_str())
+                    {
+                        existing.summary.config.effort = Some(eff.clone());
+                        changed = true;
+                    }
+                    if let Some(fast) = meta.config.fast
+                        && existing.summary.config.fast != Some(fast)
+                    {
+                        existing.summary.config.fast = Some(fast);
+                        changed = true;
+                    }
+                    if !meta.config.mode.trim().is_empty()
+                        && existing.summary.config.norm == NormMode::ReadOnly
+                        && meta.config.norm != NormMode::ReadOnly
+                    {
+                        existing.summary.config.mode = meta.config.mode.clone();
+                        existing.summary.config.norm = meta.config.norm;
+                        changed = true;
+                    }
                     if changed {
                         self.db
                             .upsert_session(&existing.native_id, &existing.summary, false)?;
@@ -367,6 +442,29 @@ impl HubRuntime {
                 } else {
                     created_at
                 };
+                let resolved_model = meta
+                    .config
+                    .model
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| default_model.as_ref().map(|(id, _)| id.clone()));
+                let resolved_effort = meta
+                    .config
+                    .effort
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        if meta.config.model.is_none() {
+                            default_model.as_ref().and_then(|(_, eff)| eff.clone())
+                        } else {
+                            None
+                        }
+                    });
+                let (resolved_mode, resolved_norm) = if !meta.config.mode.trim().is_empty() {
+                    (meta.config.mode.clone(), meta.config.norm)
+                } else {
+                    (default_mode_id.0.clone(), default_mode_id.1)
+                };
                 let summary = SessionSummary {
                     sid,
                     harness: h_info.id,
@@ -382,17 +480,14 @@ impl HubRuntime {
                     live: None,
                     created_at,
                     updated_at,
-                    turn_count: 0,
+                    turn_count: meta.turn_count,
                     worktree: None,
                     config: SessionConfig {
-                        model: h_info
-                            .models
-                            .as_ref()
-                            .and_then(|ms| ms.first().map(|m| m.id.clone())),
-                        effort: None,
-                        mode: default_mode_id.0.clone(),
-                        norm: default_mode_id.1,
-                        fast: None,
+                        model: resolved_model,
+                        effort: resolved_effort,
+                        mode: resolved_mode,
+                        norm: resolved_norm,
+                        fast: meta.config.fast,
                     },
                     usage: None,
                     pending: SessionPending::default(),
@@ -554,18 +649,56 @@ impl HubRuntime {
             }
         }
 
-        // Sessions started outside the Hub never stream usage events; read the latest context usage from the
-        // harness's own history so the context ring works for them too (e.g. Codex desktop sessions).
+        // Sessions started outside the Hub never stream usage or config events; read the latest context usage
+        // and real model / reasoning effort / mode from the harness's own history so the composer & context ring
+        // always reflect the computer's true selection.
         let mut session = row.summary.clone();
         if !self.sessions.contains(&params.sid).await
             && let Ok(adapter) = self.get_adapter(row.harness)
-            && let Some(usage) = adapter.read_usage(&row.native_id).await
-            && session.usage.as_ref() != Some(&usage)
         {
-            session.usage = Some(usage);
-            let _ = self
-                .db
-                .upsert_session(&row.native_id, &session, row.archived);
+            let mut summary_changed = false;
+            if let Some(usage) = adapter.read_usage(&row.native_id).await
+                && session.usage.as_ref() != Some(&usage)
+            {
+                session.usage = Some(usage);
+                summary_changed = true;
+            }
+            if let Some(fresh_cfg) = adapter.read_config(&row.native_id).await {
+                if let Some(ref m) = fresh_cfg.model
+                    && !m.trim().is_empty()
+                    && session.config.model.as_deref() != Some(m.as_str())
+                {
+                    session.config.model = Some(m.clone());
+                    summary_changed = true;
+                }
+                if let Some(ref eff) = fresh_cfg.effort
+                    && !eff.trim().is_empty()
+                    && session.config.effort.as_deref() != Some(eff.as_str())
+                {
+                    session.config.effort = Some(eff.clone());
+                    summary_changed = true;
+                }
+                if let Some(fast) = fresh_cfg.fast
+                    && session.config.fast != Some(fast)
+                {
+                    session.config.fast = Some(fast);
+                    summary_changed = true;
+                }
+                if !fresh_cfg.mode.trim().is_empty()
+                    && (session.config.mode != fresh_cfg.mode
+                        || session.config.norm != fresh_cfg.norm)
+                {
+                    session.config.mode = fresh_cfg.mode;
+                    session.config.norm = fresh_cfg.norm;
+                    summary_changed = true;
+                }
+            }
+            if summary_changed {
+                let _ = self
+                    .db
+                    .upsert_session(&row.native_id, &session, row.archived);
+                let _ = self.publish_session_upserted(&session);
+            }
         }
 
         let seq = self.db.current_event_seq()?;
@@ -848,6 +981,15 @@ impl HubRuntime {
         ctx: &RequestContext,
         params: SessionTakeParams,
     ) -> HubResult<SidResult> {
+        self.handle_session_take_inner(ctx, params, false).await
+    }
+
+    pub(crate) async fn handle_session_take_inner(
+        self: &Arc<Self>,
+        ctx: &RequestContext,
+        params: SessionTakeParams,
+        allow_external: bool,
+    ) -> HubResult<SidResult> {
         let _sid_guard = self.sessions.sid_lock(&params.sid).lock_owned().await;
         let (effective_cwd, _, src_wt) = self.resolve_session_paths(&params.sid)?;
         let row = self
@@ -856,11 +998,17 @@ impl HubRuntime {
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
         self.ensure_harness_writable(row.harness)?;
 
-        if row.summary.control == SessionControl::External && !params.fork.unwrap_or(false) {
+        if !allow_external
+            && row.summary.control == SessionControl::External
+            && !params.fork.unwrap_or(false)
+        {
             return Err(HubError::protocol(
                 ErrorCode::SessionBusyElsewhere,
                 "session is active externally; pass fork=true to fork",
             ));
+        }
+        if allow_external && row.summary.control == SessionControl::External {
+            self.spectate.stop(&params.sid).await;
         }
 
         // If already managed and not forking, enforce calling device's effective cap
@@ -1635,11 +1783,79 @@ impl HubRuntime {
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
         self.ensure_harness_writable(row.harness)?;
 
+        let mut took_external_now = false;
         if row.summary.control == SessionControl::External {
-            return Err(HubError::protocol(
-                ErrorCode::SessionBusyElsewhere,
-                "session is running externally on desktop",
-            ));
+            // Enforce calling device's effective permission cap even while computer is running externally.
+            let harness_info = self.get_harness_info(row.harness).await?;
+            let effective_cap = self.effective_cap_for(ctx.device.cap);
+            let target_mode = params
+                .config
+                .as_ref()
+                .and_then(|c| c.mode.as_deref())
+                .unwrap_or(row.summary.config.mode.as_str());
+            validate_mode_against_cap(&harness_info, target_mode, effective_cap)?;
+
+            if params.when == SendWhen::Queue {
+                let qid = format!("q_{}", Ulid::new());
+                self.db.enqueue_message(
+                    &qid,
+                    &params.sid,
+                    &ctx.device.id,
+                    &params.input,
+                    now_ms(),
+                )?;
+                self.publish_unmanaged_queue_state(
+                    &params.sid,
+                    &row.native_id,
+                    row.summary.clone(),
+                )?;
+                return Ok(TurnSendResult {
+                    turn: None,
+                    queued: Some(qid),
+                });
+            }
+
+            // Now / Steer while computer is active: try seamless takeover; if the desktop CLI holds an
+            // exclusive lock, gracefully enqueue in the Hub DB so the follow-up fires automatically.
+            match self
+                .handle_session_take_inner(
+                    ctx,
+                    SessionTakeParams {
+                        sid: params.sid.clone(),
+                        fork: Some(false),
+                        config: params.config.clone(),
+                    },
+                    true,
+                )
+                .await
+            {
+                Ok(_) => {
+                    took_external_now = true;
+                }
+                Err(HubError::Protocol {
+                    code: ErrorCode::SessionBusyElsewhere,
+                    ..
+                }) => {
+                    let qid = format!("q_{}", Ulid::new());
+                    self.db.enqueue_message(
+                        &qid,
+                        &params.sid,
+                        &ctx.device.id,
+                        &params.input,
+                        now_ms(),
+                    )?;
+                    self.publish_unmanaged_queue_state(
+                        &params.sid,
+                        &row.native_id,
+                        row.summary.clone(),
+                    )?;
+                    return Ok(TurnSendResult {
+                        turn: None,
+                        queued: Some(qid),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         // Auto-take resumable sessions; for already-managed sessions, ALWAYS re-check
@@ -1738,7 +1954,7 @@ impl HubRuntime {
                 })
             }
             SendWhen::Steer => {
-                if !harness_info.caps.steer {
+                if !harness_info.caps.steer && !took_external_now {
                     return Err(HubError::protocol_with_data(
                         ErrorCode::CapabilityUnavailable,
                         "harness does not support steering",
@@ -1748,6 +1964,23 @@ impl HubRuntime {
                 if (current_status == SessionStatus::Idle || current_status == SessionStatus::Error)
                     && !is_dispatching
                 {
+                    if took_external_now {
+                        let user_input =
+                            self.build_adapter_user_input(&managed.cwd, &params.input)?;
+                        let turn_id = self
+                            .dispatch_turn_to_managed(
+                                &managed,
+                                user_input,
+                                SendMode::New,
+                                UserVia::Steer,
+                                Some(ctx.device.name.clone()),
+                            )
+                            .await?;
+                        return Ok(TurnSendResult {
+                            turn: Some(turn_id),
+                            queued: None,
+                        });
+                    }
                     return Err(HubError::protocol(
                         ErrorCode::BadRequest,
                         "steer requires an active running turn",
@@ -1849,16 +2082,24 @@ impl HubRuntime {
         params: SidParams,
     ) -> HubResult<Value> {
         let _ = self.resolve_session_paths(&params.sid)?;
-        let managed = self
-            .sessions
-            .managed
-            .lock()
-            .await
-            .get(&params.sid)
-            .cloned()
-            .ok_or_else(|| {
-                HubError::protocol(ErrorCode::SessionNotManaged, "session is not managed")
-            })?;
+        let managed_opt = self.sessions.managed.lock().await.get(&params.sid).cloned();
+        let Some(managed) = managed_opt else {
+            let row = self
+                .db
+                .get_session(&params.sid)?
+                .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+            if row.summary.control == SessionControl::External
+                || row.summary.status == SessionStatus::Running
+            {
+                self.ensure_harness_writable(row.harness)?;
+                self.interrupt_external_session(&params.sid).await?;
+                return Ok(json!({}));
+            }
+            return Err(HubError::protocol(
+                ErrorCode::SessionNotManaged,
+                "session is not managed",
+            ));
+        };
         self.ensure_harness_writable(managed.harness)?;
 
         // Mark so queued messages are preserved rather than auto-drained when this turn interrupts.
@@ -1912,6 +2153,12 @@ impl HubRuntime {
         if self.db.remove_queue_item(&params.sid, &params.id)? {
             if let Some(managed) = self.sessions.get(&params.sid).await {
                 self.refresh_bg_and_queue_count(&managed).await?;
+            } else {
+                self.publish_unmanaged_queue_state(
+                    &params.sid,
+                    &row.native_id,
+                    row.summary.clone(),
+                )?;
             }
             return Ok(json!({}));
         }
@@ -2471,6 +2718,118 @@ impl HubRuntime {
                     device_name,
                 )
                 .await;
+        }
+    }
+
+    pub(crate) fn publish_unmanaged_queue_state(
+        &self,
+        sid: &str,
+        native_id: &str,
+        mut summary: SessionSummary,
+    ) -> HubResult<()> {
+        let hub_q = self.db.list_queue(sid)?;
+        let bg = BgState {
+            terminals: Vec::new(),
+            goals: Vec::new(),
+            schedules: Vec::new(),
+            queue: hub_q
+                .into_iter()
+                .map(|q| BgQueueItem {
+                    id: q.id,
+                    text: q.input.text,
+                    ts: q.created_at,
+                })
+                .collect(),
+        };
+        summary.queued = bg.queue.len() as u32;
+        summary.updated_at = now_ms();
+        self.db.upsert_session(native_id, &summary, false)?;
+        self.publish_event(
+            EventKind::BgUpdated,
+            Some(sid),
+            serde_json::to_value(BgUpdatedEvent { bg })?,
+        )?;
+        self.publish_session_upserted(&summary)?;
+        Ok(())
+    }
+
+    pub(crate) async fn interrupt_external_session(self: &Arc<Self>, sid: &str) -> HubResult<()> {
+        let mut row = self
+            .db
+            .get_session(sid)?
+            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        self.spectate.stop(sid).await;
+
+        // If the adapter exposes the exact external desktop PID for this session, send a gentle SIGINT
+        // (equivalent to pressing Ctrl+C / Esc in desktop terminal) to interrupt the running turn cleanly.
+        if let Ok(adapter) = self.get_adapter(row.harness)
+            && let Ok(acts) = adapter.external_activity().await
+        {
+            for act in acts {
+                if act.native_id == row.native_id
+                    && let Some(pid) = act.pid
+                    && pid > 1
+                    && pid != std::process::id()
+                {
+                    #[cfg(unix)]
+                    {
+                        let _ = tokio::process::Command::new("kill")
+                            .args(["-INT", &pid.to_string()])
+                            .status()
+                            .await;
+                    }
+                    break;
+                }
+            }
+        }
+
+        row.summary.control = SessionControl::Resumable;
+        row.summary.status = SessionStatus::Idle;
+        row.summary.live = None;
+        row.summary.updated_at = now_ms();
+        self.db
+            .upsert_session(&row.native_id, &row.summary, false)?;
+        self.publish_session_upserted(&row.summary)?;
+        let _ = self.emit_notice_item(sid, "", NoticeLevel::Info, NoticeCode::Interrupted, None);
+        Ok(())
+    }
+
+    pub(crate) async fn try_auto_drain_external_queue(self: &Arc<Self>, sid: &str) {
+        let Ok(queue) = self.db.list_queue(sid) else {
+            return;
+        };
+        let Some(first) = queue.first() else {
+            return;
+        };
+        let Ok(Some(device)) = self.db.get_device(&first.device_id) else {
+            return;
+        };
+        if device.revoked || device.role == hub_proto::DeviceRole::Viewer {
+            return;
+        }
+        let ctx = RequestContext {
+            conn_id: "hub_external_drain".to_string(),
+            device,
+            peer_fingerprint: String::new(),
+            matched_next_cert: false,
+            scope: hub_proto::ConnectionScope::Full,
+            locale: "zh-CN".to_string(),
+        };
+        if self
+            .handle_session_take_inner(
+                &ctx,
+                SessionTakeParams {
+                    sid: sid.to_string(),
+                    fork: Some(false),
+                    config: None,
+                },
+                true,
+            )
+            .await
+            .is_ok()
+            && let Some(managed) = self.sessions.get(sid).await
+        {
+            self.try_drain_next_queued(&managed).await;
         }
     }
 
@@ -3972,4 +4331,130 @@ fn build_handoff_summary_prompt(items: &[Item]) -> String {
         HANDOFF_SUMMARY_PROMPT.trim(),
         transcript
     )
+}
+
+/// Read-only supplement for Antigravity CLI conversations stored in
+/// `~/.gemini/antigravity-cli/conversation_summaries.db` so older sessions beyond the ACP daemon's
+/// default page are discovered (still strictly filtered by `allowed_roots` in `sync_local_sessions`).
+fn scan_agy_cli_summary_db() -> Vec<hub_adapters::NativeSessionMeta> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let db_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, title, workspace_uris, \
+         COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER) * 1000, 0), \
+         COALESCE(step_count, 0) \
+         FROM conversation_summaries \
+         WHERE COALESCE(parent_conversation_id, '') = '' \
+         ORDER BY last_modified_time DESC LIMIT 1000",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in rows.flatten() {
+        let (id, title, uris_raw, updated_ms, steps) = item;
+        if id.trim().is_empty() || uris_raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris_raw) else {
+            continue;
+        };
+        let mut best_cwd: Option<PathBuf> = None;
+        for u in uris {
+            let Some(raw_path) = u.strip_prefix("file://") else {
+                continue;
+            };
+            let decoded = percent_decode_file_uri(raw_path);
+            let pb = PathBuf::from(&decoded);
+            if !pb.is_dir() {
+                continue;
+            }
+            if decoded.starts_with("/tmp")
+                || decoded.starts_with("/private/tmp")
+                || decoded.starts_with("/private/var/folders")
+            {
+                continue;
+            }
+            best_cwd = Some(pb);
+            break;
+        }
+        let Some(cwd) = best_cwd else {
+            continue;
+        };
+        let clean_title = title.trim();
+        out.push(hub_adapters::NativeSessionMeta {
+            native_id: id,
+            cwd,
+            title: if clean_title.is_empty() {
+                None
+            } else {
+                Some(clean_title.to_string())
+            },
+            created_at: updated_ms,
+            updated_at: updated_ms,
+            turn_count: steps.max(0) as u32,
+            config: SessionConfig {
+                model: None,
+                effort: None,
+                mode: "accept-edits".to_string(),
+                norm: NormMode::AutoEdit,
+                fast: None,
+            },
+            archived: false,
+        });
+    }
+    out
+}
+
+fn percent_decode_file_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

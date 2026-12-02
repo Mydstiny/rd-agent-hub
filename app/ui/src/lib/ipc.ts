@@ -70,6 +70,7 @@ export const ipc = {
     call<void>('set_harness_enabled', { id, enabled }),
   setEnginePath: (id: string, path: string) => call<void>('set_harness_path', { id, path }),
   refreshEngines: () => call<void>('refresh_engines'),
+  refreshUsageStats: () => call<void>('refresh_usage_stats'),
   addProjectRoot: (path: string) => call<string>('add_project_root', { path }),
   removeProjectRoot: (path: string) => call<boolean>('remove_project_root', { path }),
   pickFolderDialog: () => call<string | null>('pick_folder_dialog'),
@@ -83,4 +84,5 @@ export const ipc = {
   hidePopover: () => call<void>('hide_popover'),
   resizePopover: (height: number) => call<void>('resize_popover', { height }),
   quitApp: () => call<void>('quit_app'),
+  popoverMaterial: () => call<string>('popover_material'),
 };

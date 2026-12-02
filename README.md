@@ -19,5 +19,6 @@ Lightweight menu-bar / system-tray companion app (macOS, Windows, Linux) that dr
 ## Documentation
 
 - [Installation & SHA-256 Verification](docs/INSTALL.md) — macOS, Windows, and Linux setup, checksum verification, Gatekeeper / SmartScreen unsigned app guidance, and macOS Accessibility permission for TextHelper
+- [Windows build, install & test](docs/WINDOWS_BUILD.md) — prerequisites, one-command build/package/install, manual checks and known gaps
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — port `9450` conflicts, LAN / Tailscale / EasyTier firewall rules, harness `PATH` / login recovery, TextHelper reason codes, and sanitized diagnostics export
 - [Security Policy](SECURITY.md) — trust boundaries, credential non-access invariant, release verification, and vulnerability reporting

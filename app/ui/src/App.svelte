@@ -41,6 +41,9 @@
   /** Tab whose pane is rendered; lags `activeTab` by the old pane's 100ms fade-out. */
   let shownTab = $state<TabId>('overview');
   let paneLeaving = $state(false);
+  /** +1 when the newly selected tab is to the right of the shown one, -1 to the left. */
+  let paneDir = $state<1 | -1>(1);
+  const TAB_ORDER: TabId[] = ['overview', 'pair', 'devices', 'settings'];
 
   let snapshot = $state<HubSnapshotDto | null>(null);
   let loadError = $state<UiError | null>(null);
@@ -234,6 +237,7 @@
       paneLeaving = false;
       return;
     }
+    paneDir = TAB_ORDER.indexOf(next) >= TAB_ORDER.indexOf(shownTab) ? 1 : -1;
     // Old pane fades out (100ms), then the new one mounts at the top and rises.
     paneLeaving = true;
     paneTimer = setTimeout(() => {
@@ -278,7 +282,7 @@
     }
   }
 
-  /** Popover open: 6px from the tray side + opacity, 160ms ease-out (spec 03-hub §16.2). */
+  /** Liquid Glass popover open: spring-lift 8px + subtle 0.978 -> 1 scale (230ms). */
   function playEnter() {
     const el = stageEl;
     if (!el || typeof el.animate !== 'function') return;
@@ -289,15 +293,18 @@
       [
         {
           opacity: cssFades ? 0 : 1,
-          transform: reduced ? 'none' : `translateY(${slideDir * 6}px)`,
+          transform: reduced ? 'none' : `translateY(${slideDir * 8}px) scale(0.978)`,
         },
         { opacity: 1, transform: 'none' },
       ],
-      { duration: reduced ? DUR.reduced : DUR.quick, easing: EASE_CSS.out },
+      {
+        duration: reduced ? DUR.reduced : 230,
+        easing: reduced ? EASE_CSS.out : 'cubic-bezier(0.22, 1.12, 0.36, 1)',
+      },
     );
   }
 
-  /** Popover close: back toward the tray, 120ms ease-in, while Rust fades the window. */
+  /** Liquid Glass popover close: back toward the tray, 130ms ease-in, while Rust fades the window. */
   function playExit() {
     const el = stageEl;
     if (!el || typeof el.animate !== 'function') return;
@@ -309,14 +316,25 @@
         { opacity: 1, transform: 'none' },
         {
           opacity: cssFades ? 0 : 1,
-          transform: reduced ? 'none' : `translateY(${slideDir * 6}px)`,
+          transform: reduced ? 'none' : `translateY(${slideDir * 6}px) scale(0.985)`,
         },
       ],
-      { duration: 120, easing: EASE_CSS.in, fill: 'forwards' },
+      { duration: 130, easing: EASE_CSS.in, fill: 'forwards' },
     );
   }
 
+  /** Which native material sits behind the WebView decides how translucent the layers are. */
+  async function detectMaterial() {
+    if (!isTauriEnv()) return;
+    try {
+      document.documentElement.dataset.material = await ipc.popoverMaterial();
+    } catch {
+      document.documentElement.dataset.material = 'none';
+    }
+  }
+
   onMount(async () => {
+    void detectMaterial();
     playEnter();
     unlistenShown = await listenEvent('hub-popover-shown', () => playEnter());
     unlistenHiding = await listenEvent('hub-popover-hiding', () => playExit());
@@ -439,6 +457,18 @@
           })}
         onRefreshQr={() => void generateQr()}
         onCopyLink={() => void copyPairLink()}
+        {firewallStatus}
+        onToggleAutostart={(enabled: boolean) =>
+          runAction('autostart', async () => {
+            await ipc.setAutostartEnabled(enabled);
+          })}
+        onCheckFirewall={() =>
+          runAction('fw', async () => {
+            firewallStatus = await ipc.checkFirewallStatus();
+          })}
+        onToggleTextHelper={(enabled: boolean) =>
+          runAction('th', () => ipc.setTexthelperEnabled(enabled))}
+        onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
         onComplete={finishOnboarding}
       />
     {:else}
@@ -495,7 +525,7 @@
             })}
         />
 
-        <div class="pane-host" class:leaving={paneLeaving}>
+        <div class="pane-host" class:leaving={paneLeaving} style={`--pane-dir: ${paneDir}`}>
           {#if shownTab === 'overview'}
             <OverviewTab
               {dict}
@@ -503,6 +533,7 @@
               {snapshot}
               {busyAction}
               onRescanEngines={() => runAction('rescan', () => ipc.refreshEngines())}
+              onRefreshUsage={() => runAction('usage', () => ipc.refreshUsageStats())}
               onToggleEngine={(eng: EngineRowDto, enabled: boolean) =>
                 runAction(`eng-${eng.id}`, () => ipc.setEngineEnabled(eng.id, enabled))}
               onSaveEnginePath={(id: string, path: string) =>

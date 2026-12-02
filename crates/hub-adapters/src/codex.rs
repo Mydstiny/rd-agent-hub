@@ -561,6 +561,8 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     async fn list_sessions(&self, q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>> {
+        let codex_home = self.codex_home();
+        let defaults = read_codex_user_defaults(codex_home.as_deref());
         // Start app-server daemon on demand when Codex is installed (P1-16); fall back to rollout scan if unavailable.
         let daemon_cwd = q.cwd.as_deref().unwrap_or(Path::new("."));
         if let Ok(daemon) = self.ensure_daemon(daemon_cwd).await {
@@ -583,7 +585,7 @@ impl HarnessAdapter for CodexAdapter {
                     .and_then(Value::as_array)
                 {
                     for entry in arr {
-                        if let Some(meta) = parse_codex_thread_meta(entry) {
+                        if let Some(meta) = parse_codex_thread_meta(entry, &defaults) {
                             items.push(meta);
                         }
                     }
@@ -596,10 +598,9 @@ impl HarnessAdapter for CodexAdapter {
             }
         }
 
-        let codex_home = self.codex_home();
         let archived = q.archived;
         let want_cwd = q.cwd.clone();
-        let limit = if q.limit == 0 { 200 } else { q.limit.min(500) };
+        let limit = if q.limit == 0 { 500 } else { q.limit.min(2000) };
         let metas = tokio::task::spawn_blocking(move || {
             let Some(home) = codex_home else {
                 return Vec::new();
@@ -611,13 +612,13 @@ impl HarnessAdapter for CodexAdapter {
             dated.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
 
             let max_scan = if want_cwd.is_some() {
-                limit.saturating_mul(4).clamp(200, 600)
+                limit.saturating_mul(4).clamp(400, 3000)
             } else {
-                limit.saturating_mul(2).clamp(64, 400)
+                limit.saturating_mul(2).clamp(200, 3000)
             };
             let mut metas = Vec::new();
             for (_, path) in dated.into_iter().take(max_scan) {
-                if let Some(meta) = parse_codex_rollout_meta(&path) {
+                if let Some(meta) = parse_codex_rollout_meta_with_defaults(&path, &defaults) {
                     if archived != meta.archived {
                         continue;
                     }
@@ -727,6 +728,25 @@ impl HarnessAdapter for CodexAdapter {
                     .is_some_and(|n| n.contains(&want_id))
             })?;
             codex_rollout_tail_usage(&path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
+        let codex_home = self.codex_home()?;
+        let want_id = native_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let defaults = read_codex_user_defaults(Some(&codex_home));
+            let mut files = Vec::new();
+            collect_rollout_files(&codex_home.join("sessions"), &mut files);
+            let path = files.into_iter().find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains(&want_id))
+            })?;
+            codex_rollout_tail_config(&path, &defaults)
         })
         .await
         .ok()
@@ -989,6 +1009,22 @@ impl HarnessAdapter for CodexAdapter {
                     fast: Some(true),
                     images: Some(true),
                 });
+            }
+        }
+        // Prioritize user's configured default model & reasoning effort from ~/.codex/config.toml
+        let defaults = read_codex_user_defaults(self.codex_home().as_deref());
+        if let Some(ref def_model) = defaults.model
+            && let Some(pos) = models.iter().position(|m| m.id == *def_model)
+        {
+            if let Some(ref def_effort) = defaults.effort {
+                if !models[pos].efforts.is_empty() && !models[pos].efforts.contains(def_effort) {
+                    models[pos].efforts.push(def_effort.clone());
+                }
+                models[pos].default_effort = Some(def_effort.clone());
+            }
+            if pos > 0 {
+                let picked = models.remove(pos);
+                models.insert(0, picked);
             }
         }
         if !models.is_empty() {
@@ -2647,7 +2683,190 @@ fn parse_codex_rate_limits(val: &Value) -> Option<Quota> {
     })
 }
 
-fn parse_codex_thread_meta(entry: &Value) -> Option<NativeSessionMeta> {
+#[derive(Debug, Clone, Default)]
+struct CodexUserDefaults {
+    model: Option<String>,
+    effort: Option<String>,
+    sandbox_mode: Option<String>,
+    approval_policy: Option<String>,
+    service_tier: Option<String>,
+}
+
+/// Reads only non-secret model/effort/sandbox/service_tier defaults from `~/.codex/config.toml`.
+fn read_codex_user_defaults(codex_home: Option<&Path>) -> CodexUserDefaults {
+    let mut out = CodexUserDefaults::default();
+    let Some(path) = codex_home.map(|h| h.join("config.toml")) else {
+        return out;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Only inspect top-level keys before the first `[section]` header.
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = parse_toml_basic_string(v);
+        let Some(val) = val.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match key {
+            "model" => out.model = Some(val),
+            "model_reasoning_effort" => out.effort = Some(val),
+            "sandbox_mode" => out.sandbox_mode = Some(val),
+            "approval_policy" => out.approval_policy = Some(val),
+            "service_tier" => out.service_tier = Some(val),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_toml_basic_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(rest[..end].trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(rest[..end].trim().to_string());
+    }
+    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    if no_comment.is_empty() {
+        None
+    } else {
+        Some(no_comment.to_string())
+    }
+}
+
+fn codex_mode_from_fields(
+    collab_mode: Option<&str>,
+    sandbox: Option<&str>,
+    approval: Option<&str>,
+) -> (&'static str, NormMode) {
+    if collab_mode.is_some_and(|m| m.eq_ignore_ascii_case("plan")) {
+        return ("plan", NormMode::Plan);
+    }
+    if let Some(sb) = sandbox {
+        let low = sb.to_ascii_lowercase();
+        if low.contains("danger") || low.contains("full-access") || low.contains("fullaccess") {
+            return ("full", NormMode::Full);
+        }
+        if low.contains("read-only") || low.contains("readonly") {
+            return ("read_only", NormMode::ReadOnly);
+        }
+        if low.contains("workspace") {
+            return ("auto_edit", NormMode::AutoEdit);
+        }
+    }
+    if approval.is_some_and(|a| a.eq_ignore_ascii_case("never")) {
+        return ("full", NormMode::Full);
+    }
+    ("auto_edit", NormMode::AutoEdit)
+}
+
+fn codex_turn_context_config(payload: &Value, defaults: &CodexUserDefaults) -> SessionConfig {
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| defaults.model.clone());
+    let effort = payload
+        .get("effort")
+        .or_else(|| payload.get("reasoning_effort"))
+        .or_else(|| payload.pointer("/collaboration_mode/settings/reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| defaults.effort.clone());
+    let collab_mode = payload
+        .pointer("/collaboration_mode/mode")
+        .and_then(Value::as_str);
+    let sandbox = payload
+        .pointer("/sandbox_policy/type")
+        .or_else(|| payload.get("sandbox_mode"))
+        .or_else(|| payload.get("sandbox"))
+        .and_then(Value::as_str)
+        .or(defaults.sandbox_mode.as_deref());
+    let approval = payload
+        .get("approval_policy")
+        .and_then(Value::as_str)
+        .or(defaults.approval_policy.as_deref());
+    let (mode, norm) = codex_mode_from_fields(collab_mode, sandbox, approval);
+    let fast = payload
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .or(defaults.service_tier.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.eq_ignore_ascii_case("fast"));
+    SessionConfig {
+        model,
+        effort,
+        mode: mode.to_string(),
+        norm,
+        fast,
+    }
+}
+
+/// Latest `turn_context` config from the last 512 KB of a rollout file (with head fallback).
+fn codex_rollout_tail_config(path: &Path, defaults: &CodexUserDefaults) -> Option<SessionConfig> {
+    use std::io::{Read, Seek, SeekFrom};
+    let is_zst = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"));
+    if !is_zst
+        && let Ok(mut f) = std::fs::File::open(path)
+        && let Ok(meta) = f.metadata()
+    {
+        const TAIL: u64 = 512 * 1024;
+        let len = meta.len();
+        let start = len.saturating_sub(TAIL);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let mut buf = Vec::with_capacity((len - start) as usize);
+            if f.read_to_end(&mut buf).is_ok() {
+                let text = String::from_utf8_lossy(&buf);
+                for line in text.lines().rev() {
+                    if !line.contains("\"turn_context\"") {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v.get("type").and_then(Value::as_str) == Some("turn_context")
+                        && let Some(p) = v.get("payload")
+                    {
+                        return Some(codex_turn_context_config(p, defaults));
+                    }
+                }
+            }
+        }
+    }
+    let lines = read_jsonl_or_zstd_head(path, 64).ok()?;
+    for v in lines.iter().rev() {
+        if v.get("type").and_then(Value::as_str) == Some("turn_context")
+            && let Some(p) = v.get("payload")
+        {
+            return Some(codex_turn_context_config(p, defaults));
+        }
+    }
+    None
+}
+
+fn parse_codex_thread_meta(
+    entry: &Value,
+    defaults: &CodexUserDefaults,
+) -> Option<NativeSessionMeta> {
     let id = entry.get("id").and_then(Value::as_str)?.to_string();
     let cwd = PathBuf::from(entry.get("cwd").and_then(Value::as_str).unwrap_or("."));
     let created = entry
@@ -2660,6 +2879,49 @@ fn parse_codex_thread_meta(entry: &Value) -> Option<NativeSessionMeta> {
         .and_then(Value::as_i64)
         .map(|s| if s < 10_000_000_000 { s * 1000 } else { s })
         .unwrap_or(created);
+
+    let config = entry
+        .get("path")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .and_then(|p| codex_rollout_tail_config(p, defaults))
+        .unwrap_or_else(|| {
+            let model = entry
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let effort = entry
+                .get("reasoningEffort")
+                .or_else(|| entry.get("effort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let sandbox = entry
+                .get("sandbox")
+                .or_else(|| entry.pointer("/sandboxPolicy/type"))
+                .and_then(Value::as_str)
+                .or(defaults.sandbox_mode.as_deref());
+            let approval = entry
+                .get("approvalPolicy")
+                .and_then(Value::as_str)
+                .or(defaults.approval_policy.as_deref());
+            let (mode, norm) = codex_mode_from_fields(None, sandbox, approval);
+            let fast = entry
+                .get("serviceTier")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("fast"));
+            SessionConfig {
+                model,
+                effort,
+                mode: mode.to_string(),
+                norm,
+                fast,
+            }
+        });
+
     Some(NativeSessionMeta {
         native_id: id,
         cwd,
@@ -2675,44 +2937,54 @@ fn parse_codex_thread_meta(entry: &Value) -> Option<NativeSessionMeta> {
             .and_then(Value::as_array)
             .map(|a| a.len() as u32)
             .unwrap_or(0),
-        config: SessionConfig {
-            model: None,
-            effort: None,
-            mode: "auto_edit".to_string(),
-            norm: NormMode::AutoEdit,
-            fast: None,
-        },
+        config,
         archived: false,
     })
 }
 
 fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
+    parse_codex_rollout_meta_with_defaults(path, &CodexUserDefaults::default())
+}
+
+fn parse_codex_rollout_meta_with_defaults(
+    path: &Path,
+    defaults: &CodexUserDefaults,
+) -> Option<NativeSessionMeta> {
     let lines = read_jsonl_or_zstd_head(path, 64).ok()?;
     let mut native_id = None;
     let mut cwd = None;
     let mut title = None;
     let mut turns = 0u32;
+    let mut head_config: Option<SessionConfig> = None;
 
     for v in &lines {
-        if v.get("type").and_then(Value::as_str) == Some("session_meta") {
-            let p = v.get("payload").unwrap_or(v);
-            if let Some(id) = p.get("id").and_then(Value::as_str) {
-                native_id = Some(id.to_string());
-            }
-            if let Some(c) = p.get("cwd").and_then(Value::as_str) {
-                cwd = Some(PathBuf::from(c));
-            }
-        }
-        if v.get("type").and_then(Value::as_str) == Some("response_item") {
-            let p = v.get("payload").unwrap_or(v);
-            if p.get("role").and_then(Value::as_str) == Some("user") {
-                turns += 1;
-                if title.is_none() {
-                    title = extract_codex_message_text(p)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.chars().take(60).collect());
+        match v.get("type").and_then(Value::as_str) {
+            Some("session_meta") => {
+                let p = v.get("payload").unwrap_or(v);
+                if let Some(id) = p.get("id").and_then(Value::as_str) {
+                    native_id = Some(id.to_string());
+                }
+                if let Some(c) = p.get("cwd").and_then(Value::as_str) {
+                    cwd = Some(PathBuf::from(c));
                 }
             }
+            Some("turn_context") => {
+                if let Some(p) = v.get("payload") {
+                    head_config = Some(codex_turn_context_config(p, defaults));
+                }
+            }
+            Some("response_item") => {
+                let p = v.get("payload").unwrap_or(v);
+                if p.get("role").and_then(Value::as_str) == Some("user") {
+                    turns += 1;
+                    if title.is_none() {
+                        title = extract_codex_message_text(p)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.chars().take(60).collect());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2722,6 +2994,23 @@ fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
             .map(ToString::to_string)
     })?;
     let mtime_ms = file_mtime_ms(path);
+    let config = head_config.unwrap_or_else(|| {
+        let (mode, norm) = codex_mode_from_fields(
+            None,
+            defaults.sandbox_mode.as_deref(),
+            defaults.approval_policy.as_deref(),
+        );
+        SessionConfig {
+            model: defaults.model.clone(),
+            effort: defaults.effort.clone(),
+            mode: mode.to_string(),
+            norm,
+            fast: defaults
+                .service_tier
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("fast")),
+        }
+    });
 
     Some(NativeSessionMeta {
         native_id: id,
@@ -2730,13 +3019,7 @@ fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
         created_at: mtime_ms,
         updated_at: mtime_ms,
         turn_count: turns,
-        config: SessionConfig {
-            model: None,
-            effort: None,
-            mode: "auto_edit".to_string(),
-            norm: NormMode::AutoEdit,
-            fast: None,
-        },
+        config,
         archived: false,
     })
 }

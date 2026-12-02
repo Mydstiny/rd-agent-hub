@@ -6,7 +6,7 @@ use hub_core::{
 };
 use hub_proto::{
     DeviceKind, DeviceRole, HarnessId, HarnessState, NormMode, PairAddress, QueueMode, Quota,
-    QuotaState, SessionStatus,
+    SessionStatus,
 };
 use qrcode::{Color, QrCode};
 use serde::Serialize;
@@ -349,10 +349,7 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
                 .iter()
                 .filter(|s| s.harness == rep.id && s.status == SessionStatus::Running)
                 .count();
-            let quota = quotas
-                .iter()
-                .find(|q| q.harness == rep.id && q.state == QuotaState::Ok)
-                .cloned();
+            let quota = quotas.iter().find(|q| q.harness == rep.id).cloned();
             let manual_path = cfg.manual_harness_path(rep.id).unwrap_or("").to_string();
             EngineRowDto {
                 id: engine_id_str(rep.id).to_string(),
@@ -471,7 +468,15 @@ fn emit_state_changed(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub async fn hub_snapshot(state: State<'_, AppHubState>) -> Result<HubSnapshotDto, String> {
+pub async fn hub_snapshot(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+) -> Result<HubSnapshotDto, String> {
+    // Re-read the login item every time the panel asks: the user may have removed it in System
+    // Settings → General → Login Items (or Task Manager → Startup apps) behind our back.
+    if let Ok(enabled) = app.autolaunch().is_enabled() {
+        state.autostart_enabled.store(enabled, Ordering::Relaxed);
+    }
     build_snapshot(&state).await
 }
 
@@ -709,6 +714,7 @@ pub fn set_autostart_enabled(
     let mgr = app.autolaunch();
     if enabled {
         mgr.enable().map_err(|e| e.to_string())?;
+        quote_windows_run_entry(&app);
     } else {
         mgr.disable().map_err(|e| e.to_string())?;
     }
@@ -716,6 +722,44 @@ pub fn set_autostart_enabled(
     state.autostart_enabled.store(actual, Ordering::Relaxed);
     emit_state_changed(&app);
     Ok(actual)
+}
+
+/// `auto-launch` writes the Windows Run value as `C:\path with spaces\app.exe --silent` with no
+/// quotes, and the default install folder (`%LOCALAPPDATA%\RD Agent Hub`) has spaces. Rewrite the
+/// current-user value with a quoted path so the shell never has to guess where the exe ends.
+/// No-op on other platforms.
+pub(crate) fn quote_windows_run_entry(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let name = app.package_info().name.clone();
+        let value = format!("\"{}\" --silent", exe.display());
+        let status = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                &name,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if let Err(e) = status {
+            tracing::warn!("could not quote the login Run entry: {e}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
 }
 
 #[tauri::command]
@@ -794,12 +838,17 @@ fn probe_os_firewall(port: u16) -> (String, String) {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("netsh")
             .args(["advfirewall", "show", "allprofiles", "state"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         if let Ok(o) = out {
             let txt = String::from_utf8_lossy(&o.stdout);
-            if txt.to_ascii_uppercase().contains("ON") {
+            // `State  ON` per profile; compare whole tokens so words such as "CONFIGURATION" do
+            // not count. Localised Windows prints translated states and falls through to unknown.
+            if txt.split_whitespace().any(|w| w.eq_ignore_ascii_case("ON")) {
                 return (
                     "enabled".to_string(),
                     format!(
@@ -868,6 +917,16 @@ pub async fn set_harness_path(
 #[tauri::command]
 pub async fn refresh_engines(app: AppHandle, state: State<'_, AppHubState>) -> Result<(), String> {
     state.runtime.refresh_probes().await;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn refresh_usage_stats(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+) -> Result<(), String> {
+    state.runtime.refresh_local_usage_stats(true).await;
     emit_state_changed(&app);
     Ok(())
 }
@@ -1032,8 +1091,18 @@ pub fn hide_popover(app: AppHandle) {
 pub fn resize_popover(app: AppHandle, height: f64) {
     if let Some(win) = app.get_webview_window("popover") {
         let clamped = height.clamp(380.0, 640.0);
-        let _ = win.set_size(Size::Logical(LogicalSize::new(372.0, clamped)));
+        let _ = win.set_size(Size::Logical(LogicalSize::new(
+            crate::POPOVER_WIDTH_LOGICAL,
+            clamped,
+        )));
     }
+}
+
+/// Native material drawn behind the popover WebView ("glass", "vibrancy", "acrylic", "mica" or
+/// "none"), so the UI can switch to translucent layers only when something real is behind them.
+#[tauri::command]
+pub fn popover_material() -> &'static str {
+    crate::popover_material_name()
 }
 
 #[tauri::command]

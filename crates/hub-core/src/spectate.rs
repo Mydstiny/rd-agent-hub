@@ -384,6 +384,18 @@ impl HubRuntime {
                     NoticeCode::ExternalFinished,
                     None,
                 );
+                if self
+                    .db
+                    .list_queue(&row.sid)
+                    .map(|q| !q.is_empty())
+                    .unwrap_or(false)
+                {
+                    let rt_drain = Arc::clone(self);
+                    let sid_drain = row.sid.clone();
+                    tokio::spawn(async move {
+                        rt_drain.try_auto_drain_external_queue(&sid_drain).await;
+                    });
+                }
             }
         }
 

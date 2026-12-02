@@ -843,6 +843,18 @@ export interface QuotaLimited {
   resetsAt?: number;
 }
 
+export interface QuotaModelUsage {
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  costUsd?: number;
+  inputTokens?: number;
+  model: string;
+  outputTokens?: number;
+  requests: number;
+  sharePercent?: number;
+  tokens: number;
+}
+
 export interface QuotaReadParams {
   harness?: HarnessId;
   refresh?: boolean;
@@ -859,9 +871,17 @@ export interface QuotaUpdatedEvent {
 }
 
 export interface QuotaUsage {
+  cacheHitPercent?: number;
+  cost30d?: number;
+  cost7d?: number;
   costToday?: number;
   currency?: string;
   daily: number[];
+  models?: QuotaModelUsage[];
+  requests7d?: number;
+  sessions7d?: number;
+  tokens30d?: number;
+  tokens7d?: number;
   tokensToday: number;
 }
 

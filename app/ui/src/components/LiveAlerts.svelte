@@ -173,17 +173,21 @@
 
 <style>
   .alert-card {
-    background: var(--card-solid);
-    border: 1px solid var(--accent-border);
-    border-radius: var(--radius-card);
-    padding: 12px;
+    background: color-mix(in srgb, var(--card-solid) 78%, transparent);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border: 0.75px solid color-mix(in srgb, var(--border) 130%, var(--accent-border) 35%);
+    border-radius: 18px;
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 11px;
+    box-shadow: 0 10px 28px color-mix(in srgb, #000 12%, transparent),
+      inset 0 0.5px 0 color-mix(in srgb, #fff 36%, transparent);
   }
 
   .alert-card.warn {
-    border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+    border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
   }
 
   .alert-top {
@@ -196,14 +200,14 @@
   .alert-title-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     min-width: 0;
   }
 
   .alert-icon {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -211,13 +215,15 @@
   }
 
   .alert-icon.accent {
-    background: var(--accent-soft);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
     color: var(--accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
   }
 
   .alert-icon.warn {
-    background: var(--warn-soft);
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
     color: var(--warn);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 28%, transparent);
   }
 
   .alert-head-text {
@@ -226,7 +232,8 @@
 
   .alert-title {
     font-size: var(--fs-callout);
-    font-weight: 600;
+    font-weight: 650;
+    letter-spacing: -0.01em;
     color: var(--text-1);
   }
 
@@ -239,26 +246,28 @@
     font-size: var(--fs-caption);
     font-weight: 600;
     color: var(--text-2);
-    background: var(--surface);
-    padding: 2px 7px;
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border: 0.5px solid var(--border);
+    padding: 3px 9px;
     border-radius: var(--radius-full);
     flex-shrink: 0;
   }
 
   .sas-box {
-    background: var(--surface);
-    border-radius: var(--radius-md);
-    padding: 12px 10px 10px;
+    background: color-mix(in srgb, var(--surface) 72%, transparent);
+    border: 0.5px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 12px 12px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
   }
 
   .sas-digits {
-    font-size: var(--fs-sas);
+    font-size: 24px;
     font-weight: 700;
-    letter-spacing: 0.14em;
+    letter-spacing: 0.16em;
     color: var(--text-1);
     line-height: 1.1;
   }
@@ -271,9 +280,9 @@
 
   .sas-track {
     width: 100%;
-    height: 3px;
+    height: 3.5px;
     border-radius: var(--radius-full);
-    background: var(--border);
+    background: color-mix(in srgb, var(--border) 120%, transparent);
     overflow: hidden;
     margin-top: 2px;
   }
@@ -282,7 +291,7 @@
   .sas-fill {
     width: 100%;
     height: 100%;
-    background: var(--accent);
+    background: linear-gradient(90deg, #0ea5e9, #3b82f6, #6366f1);
     transform-origin: left center;
     transition: transform var(--dur-tick) linear;
   }
@@ -290,42 +299,52 @@
   .alert-body {
     font-size: var(--fs-footnote);
     color: var(--text-2);
-    line-height: 1.45;
+    line-height: 1.5;
+    margin: 0;
   }
 
   .candidate-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
   }
 
-  /* Neutral selection: 1.5px text-colour border, background unchanged (spec 06 §2.1). */
   .candidate-pill {
     width: 100%;
-    min-height: 30px;
+    min-height: 34px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 9px;
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    border: 1.5px solid transparent;
+    padding: 7px 11px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--surface) 78%, transparent);
+    border: 1.25px solid transparent;
     font-size: var(--fs-footnote);
     text-align: left;
+    transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
   }
   .candidate-pill:hover {
     background: var(--surface-hover);
   }
+  .candidate-pill:active {
+    transform: scale(0.985);
+  }
   .candidate-pill.selected {
     border-color: var(--text-1);
     color: var(--text-1);
-    font-weight: 500;
+    font-weight: 550;
   }
 
   .alert-actions {
     display: flex;
     gap: 8px;
+  }
+
+  .alert-actions :global(.btn) {
+    border-radius: 999px;
+    min-height: 34px;
+    font-weight: 550;
   }
 
   .btn-label {

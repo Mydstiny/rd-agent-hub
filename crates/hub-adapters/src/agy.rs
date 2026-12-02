@@ -1269,6 +1269,61 @@ impl AgyAdapter {
     }
 }
 
+/// Reads the latest `PLANNER_RESPONSE` model from `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`
+/// and splits any trailing effort suffix (`-xhigh`, `-high`, `-medium`, `-low`, `-max`).
+fn agy_brain_transcript_config(native_id: &str) -> Option<SessionConfig> {
+    use std::io::{Read, Seek, SeekFrom};
+    let home = dirs::home_dir()?;
+    let path = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("brain")
+        .join(native_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    const TAIL: u64 = 256 * 1024;
+    let start = len.saturating_sub(TAIL);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        if !line.contains("\"PLANNER_RESPONSE\"") || !line.contains("\"model\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Some(raw_model) = v
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let (model, effort) = if let Some((base, eff)) = split_agy_effort_suffix(raw_model) {
+            (base.to_string(), Some(eff.to_string()))
+        } else {
+            (raw_model.to_string(), None)
+        };
+        return Some(SessionConfig {
+            model: Some(model),
+            effort,
+            mode: "accept-edits".to_string(),
+            norm: NormMode::AutoEdit,
+            fast: None,
+        });
+    }
+    None
+}
+
 #[async_trait]
 impl HarnessAdapter for AgyAdapter {
     fn id(&self) -> HarnessId {
@@ -1341,12 +1396,31 @@ impl HarnessAdapter for AgyAdapter {
         if let Some(ref cwd) = q.cwd {
             params["cwd"] = Value::String(cwd.to_string_lossy().into_owned());
         }
+        if let Some(ref cur) = q.cursor {
+            params["cursor"] = Value::String(cur.clone());
+        }
+        if q.limit > 0 {
+            params["limit"] = json!(q.limit.min(500));
+        }
         let res = daemon.rpc.request("session/list", params).await?;
         let mut items = Vec::new();
         if let Some(arr) = res.get("sessions").and_then(Value::as_array) {
+            let allow_brain = self.presence_dir_override.is_none();
             for s in arr {
                 if let Some(id) = s.get("sessionId").and_then(Value::as_str) {
                     let (created_at, updated_at) = self.session_times(id, s);
+                    let config = if allow_brain {
+                        agy_brain_transcript_config(id)
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| SessionConfig {
+                        model: None,
+                        effort: None,
+                        mode: "accept-edits".to_string(),
+                        norm: NormMode::AutoEdit,
+                        fast: None,
+                    });
                     items.push(NativeSessionMeta {
                         native_id: id.to_string(),
                         cwd: PathBuf::from(s.get("cwd").and_then(Value::as_str).unwrap_or(".")),
@@ -1357,19 +1431,18 @@ impl HarnessAdapter for AgyAdapter {
                         created_at,
                         updated_at,
                         turn_count: 0,
-                        config: SessionConfig {
-                            model: None,
-                            effort: None,
-                            mode: "accept-edits".to_string(),
-                            norm: NormMode::AutoEdit,
-                            fast: None,
-                        },
+                        config,
                         archived: false,
                     });
                 }
             }
         }
-        Ok(Page { items, next: None })
+        let next = res
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok(Page { items, next })
     }
 
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
@@ -1431,6 +1504,17 @@ impl HarnessAdapter for AgyAdapter {
             items = items.split_off(start);
         }
         Ok(HistoryPage { items, more })
+    }
+
+    async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
+        if self.presence_dir_override.is_some() {
+            return None;
+        }
+        let id = native_id.to_string();
+        tokio::task::spawn_blocking(move || agy_brain_transcript_config(&id))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {

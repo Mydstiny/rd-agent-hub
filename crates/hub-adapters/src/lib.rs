@@ -98,8 +98,20 @@ impl LoginEnv {
         }
     }
 
+    /// Environment names are case-insensitive on Windows (`std::env::vars` yields `Path`, not
+    /// `PATH`), so fall back to a case-insensitive match there.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.vars.get(key).map(String::as_str)
+        if let Some(v) = self.vars.get(key) {
+            return Some(v.as_str());
+        }
+        if cfg!(windows) {
+            return self
+                .vars
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str());
+        }
+        None
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -397,6 +409,12 @@ pub trait HarnessAdapter: Send + Sync + 'static {
 
     /// Latest context usage recorded in a session's own history (for sessions the Hub did not start).
     async fn read_usage(&self, _native_id: &str) -> Option<hub_proto::SessionUsage> {
+        None
+    }
+
+    /// Latest model / reasoning effort / permission mode recorded in a session's own history
+    /// (for sessions started or modified outside the Hub).
+    async fn read_config(&self, _native_id: &str) -> Option<hub_proto::SessionConfig> {
         None
     }
 

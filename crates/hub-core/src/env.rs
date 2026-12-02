@@ -1,9 +1,13 @@
 use hub_adapters::LoginEnv;
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::process::Command;
 
+#[cfg(unix)]
 const ENV_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const ENV_MARKER: &[u8] = b"__RDHUB_ENV_START__\0";
 

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import AnimatedNumber from './AnimatedNumber.svelte';
   import { flip } from 'svelte/animate';
   import { fmt, type Dict, type Locale } from '../lib/i18n';
-  import { DUR, EASE, expand, reducedMotion } from '../lib/motion';
+  import { DUR, EASE, expand, pop, reducedMotion } from '../lib/motion';
   import type {
     ActiveSessionDto,
     EngineRowDto,
@@ -13,6 +14,7 @@
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
   import Toggle from './Toggle.svelte';
+  import UsageAnalyticsCard from './UsageAnalyticsCard.svelte';
 
   let {
     dict,
@@ -20,6 +22,7 @@
     snapshot,
     busyAction,
     onRescanEngines,
+    onRefreshUsage,
     onToggleEngine,
     onSaveEnginePath,
     onGoPair,
@@ -31,6 +34,7 @@
     snapshot: HubSnapshotDto;
     busyAction: string | null;
     onRescanEngines: () => void;
+    onRefreshUsage?: () => void;
     onToggleEngine: (engine: EngineRowDto, enabled: boolean) => void;
     onSaveEnginePath: (engineId: string, path: string) => void;
     onGoPair: () => void;
@@ -212,13 +216,13 @@
             {:else if snapshot.paused}
               {dict.statusPaused}
             {:else if snapshot.activeConnections > 0}
-              {snapshot.activeConnections} {dict.statusDevicesSuffix}
+              <AnimatedNumber value={snapshot.activeConnections} /> {dict.statusDevicesSuffix}
             {:else}
               {dict.statusOnline} · {dict.statusNoDevices}
             {/if}
           </div>
           <div class="hero-sub mono">
-            {dict.statusListening} :{snapshot.port} · {readyEnginesCount}/{snapshot.engines.length} {dict.enginesReadyCount}
+            {dict.statusListening} :{snapshot.port} · <AnimatedNumber value={readyEnginesCount} />/{snapshot.engines.length} {dict.enginesReadyCount}
           </div>
         </div>
       </div>
@@ -264,6 +268,14 @@
       {/if}
     </div>
   </section>
+
+  <!-- CCS-style quota & model distribution analytics -->
+  <UsageAnalyticsCard
+    {dict}
+    engines={snapshot.engines}
+    busyRefresh={busyAction === 'usage'}
+    onRefresh={onRefreshUsage}
+  />
 
   <!-- Local coding AIs -->
   <section class="section">
@@ -341,7 +353,7 @@
                         style={`transform: scaleX(${Math.min(100, Math.max(0, w.usedPercent)) / 100})`}
                       ></div>
                     </div>
-                    <span class="quota-pct mono">{Math.round(w.usedPercent)}%</span>
+                    <span class="quota-pct mono"><AnimatedNumber value={w.usedPercent} format={(n) => `${Math.round(n)}%`} /></span>
                   </div>
                 {/each}
               </div>
@@ -436,7 +448,7 @@
         >
           {dict.sessionsRunningOnly}
           {#if snapshot.activeSessionsCount > 0}
-            <span class="tnum">{snapshot.activeSessionsCount}</span>
+            <span class="tnum" in:pop><AnimatedNumber value={snapshot.activeSessionsCount} /></span>
           {/if}
         </button>
       </div>
@@ -473,6 +485,9 @@
     background: var(--card);
     border: 0.5px solid var(--border);
     border-radius: var(--radius-card);
+    box-shadow: var(--card-shadow);
+    backdrop-filter: blur(22px) saturate(185%);
+    -webkit-backdrop-filter: blur(22px) saturate(185%);
     padding: 12px;
     display: flex;
     flex-direction: column;

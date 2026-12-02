@@ -12,9 +12,28 @@ export const DUR = {
   slow: 300,
   /** Opacity-only replacement for every positional motion under reduced motion. */
   reduced: 120,
-  /** Old tab pane fade-out before the new one rises. */
-  paneOut: 100,
+  /** Old tab pane fade-out before the new one slides in. */
+  paneOut: 110,
+  /** New tab pane spring-in. */
+  paneIn: 380,
+  /** Animated number count. */
+  count: 520,
 } as const;
+
+/**
+ * Critically-damped-ish spring as an easing: a soft 2–3% overshoot that settles by t = 1. Used for
+ * scale and position only (never for opacity, which must not exceed 1).
+ */
+export function springOut(t: number): number {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  return 1 - Math.exp(-8 * t) * Math.cos(7 * t);
+}
+
+/** Exponential ease-out for counters: fast start, long gentle settle. */
+export function expoOut(t: number): number {
+  return t >= 1 ? 1 : 1 - Math.pow(2, -10 * t);
+}
 
 export const EASE = { out: cubicOut, in: cubicIn, std: cubicInOut } as const;
 
@@ -137,5 +156,45 @@ export function slideAway(node: Element, { gap = 0 }: { gap?: number } = {}): Tr
       `overflow: hidden; opacity: ${t}; transform: translateX(${-12 * u}px);` +
       `height: ${t * height}px; padding-top: ${t * pt}px; padding-bottom: ${t * pb}px;` +
       `margin-top: ${-u * gap}px`,
+  };
+}
+
+/**
+ * QR code reveal: an iris opens from the centre while the code sharpens from a soft blur and
+ * settles from 94% scale on a gentle spring. Reduced motion: opacity only.
+ */
+export function qrReveal(
+  _node: Element,
+  { delay = 0, duration = 560 }: { delay?: number; duration?: number } = {},
+): TransitionConfig {
+  if (reducedMotion()) return { ...fadeOnly(), delay };
+  return {
+    delay,
+    duration,
+    easing: (t) => t,
+    css: (t) => {
+      const e = EASE.out(t);
+      const s = 0.94 + 0.06 * springOut(t);
+      return (
+        `opacity: ${Math.min(1, e * 1.8)};` +
+        `transform: scale(${s});` +
+        `filter: blur(${(1 - e) * 6}px);` +
+        `clip-path: circle(${8 + e * 70}% at 50% 50%);`
+      );
+    },
+  };
+}
+
+/** Pop for badges and chips that appear: scale from 0.6 on a spring with a quick fade. */
+export function pop(
+  _node: Element,
+  { delay = 0, duration = 320 }: { delay?: number; duration?: number } = {},
+): TransitionConfig {
+  if (reducedMotion()) return { ...fadeOnly(), delay };
+  return {
+    delay,
+    duration,
+    easing: (t) => t,
+    css: (t) => `opacity: ${Math.min(1, t * 2.5)}; transform: scale(${0.6 + 0.4 * springOut(t)})`,
   };
 }

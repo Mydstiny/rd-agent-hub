@@ -64,6 +64,7 @@ pub struct RuntimeTuning {
     pub idle_session_timeout: Duration,
     pub defer_initial_probes: bool,
     pub enable_maintenance_loop: bool,
+    pub enable_local_usage_scan: bool,
 }
 
 impl Default for RuntimeTuning {
@@ -88,6 +89,7 @@ impl Default for RuntimeTuning {
             idle_session_timeout: Duration::from_secs(600),
             defer_initial_probes: false,
             enable_maintenance_loop: true,
+            enable_local_usage_scan: true,
         }
     }
 }
@@ -305,6 +307,7 @@ pub struct HubRuntime {
     pub tuning: RuntimeTuning,
     pub(crate) bound_port: AtomicU64,
     pub(crate) quota_refresh_at: Mutex<HashMap<HarnessId, std::time::Instant>>,
+    pub(crate) usage_scanner: Arc<crate::usage_scanner::UsageScanner>,
     pub(crate) ui_notify_tx: broadcast::Sender<()>,
     server_status: RwLock<(bool, Option<String>)>,
     pub(crate) maintenance_shutdown: watch::Sender<bool>,
@@ -442,6 +445,7 @@ impl HubRuntime {
             tuning,
             bound_port: AtomicU64::new(u64::from(bound_port)),
             quota_refresh_at: Mutex::new(HashMap::new()),
+            usage_scanner: Arc::new(crate::usage_scanner::UsageScanner::default_os()),
             ui_notify_tx,
             server_status: RwLock::new((false, None)),
             maintenance_shutdown,
@@ -621,6 +625,8 @@ impl HubRuntime {
                 let _ = self.db.upsert_quota(&snap.quota);
             }
         }
+        // Passively scan local public session logs for model & token usage (CCS-style, read-only)
+        self.refresh_local_usage_stats(false).await;
 
         *self.harness_cache.write().unwrap() = infos;
         *self.doctor_cache.write().unwrap() = reports;
@@ -2049,12 +2055,13 @@ impl HubRuntime {
                     .into_iter()
                     .filter_map(|r| fs::canonicalize(r).ok())
                     .collect();
-                // Auto-register any git repos directly at or 1 level inside allowed roots so
-                // first-run users can pick projects immediately without typing paths.
+                // Auto-register any git repos at depth 1 or depth 2 inside allowed roots so
+                // nested workspace folders (e.g. Developer/Projects/RemoteDesktop) appear automatically.
                 let existing_rows = self.db.list_projects()?;
                 for root in &allowed_roots {
                     let root_str = root.to_string_lossy().to_string();
                     let mut found_child_repo = false;
+                    let mut registered_count = 0usize;
                     if let Ok(entries) = fs::read_dir(root) {
                         let mut child_dirs: Vec<PathBuf> = entries
                             .flatten()
@@ -2063,20 +2070,65 @@ impl HubRuntime {
                                 p.is_dir()
                                     && p.file_name()
                                         .and_then(|n| n.to_str())
-                                        .map(|n| !n.starts_with('.'))
+                                        .map(|n| {
+                                            !n.starts_with('.')
+                                                && n != "node_modules"
+                                                && n != "target"
+                                                && n != "build"
+                                        })
                                         .unwrap_or(false)
                             })
                             .collect();
                         child_dirs.sort();
-                        for child in child_dirs.into_iter().take(48) {
+                        for child in child_dirs.into_iter().take(64) {
+                            if registered_count >= 120 {
+                                break;
+                            }
                             if child.join(".git").exists() {
                                 found_child_repo = true;
+                                registered_count += 1;
                                 if let Some(rel) = child.file_name().and_then(|n| n.to_str()) {
                                     let _ = self.resolve_or_register_project(
                                         None,
                                         Some(&root_str),
                                         Some(rel),
                                     );
+                                }
+                            } else if let Ok(sub_entries) = fs::read_dir(&child) {
+                                let mut sub_dirs: Vec<PathBuf> = sub_entries
+                                    .flatten()
+                                    .map(|e| e.path())
+                                    .filter(|p| {
+                                        p.is_dir()
+                                            && p.file_name()
+                                                .and_then(|n| n.to_str())
+                                                .map(|n| {
+                                                    !n.starts_with('.')
+                                                        && n != "node_modules"
+                                                        && n != "target"
+                                                        && n != "build"
+                                                })
+                                                .unwrap_or(false)
+                                    })
+                                    .collect();
+                                sub_dirs.sort();
+                                for sub in sub_dirs.into_iter().take(48) {
+                                    if registered_count >= 120 {
+                                        break;
+                                    }
+                                    if sub.join(".git").exists() {
+                                        found_child_repo = true;
+                                        registered_count += 1;
+                                        if let Ok(rel_path) = sub.strip_prefix(root)
+                                            && let Some(rel) = rel_path.to_str()
+                                        {
+                                            let _ = self.resolve_or_register_project(
+                                                None,
+                                                Some(&root_str),
+                                                Some(rel),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
