@@ -5,7 +5,7 @@ use hub_adapters::LoginEnv;
 use hub_core::blobs::BlobStore;
 use hub_core::git::{
     build_readonly_snapshot_tree, collect_git_state, compute_diff_between_refs,
-    compute_session_change, compute_worktree_diff,
+    compute_session_change, compute_worktree_diff, ensure_git_repo, find_dot_git, git_repo_status,
 };
 use hub_core::paths::{HubPaths, create_private_dir};
 use hub_core::storage::Database;
@@ -284,4 +284,47 @@ async fn git_state_caps_untracked_listing() {
     assert_eq!(small.truncated, None);
     assert_eq!(small.untracked_total, None);
     assert_eq!(small.files[0].added, 1);
+}
+
+#[tokio::test]
+async fn repo_detection_handles_subdirs_symlinks_linked_worktrees_and_plain_dirs() {
+    let tmp = TempDir::new("repo-detect");
+    let repo = tmp.0.join("repo");
+    init_repo(&repo);
+    let env = LoginEnv::from_current_process();
+
+    // Subdirectory of a repository (sessions imported with a nested cwd).
+    let sub = repo.join("src");
+    assert!(find_dot_git(&sub).is_some());
+    assert!(git_repo_status(&sub, &env).await.unwrap());
+
+    // A symlink pointing at the repository (e.g. ~/Developer/x -> /Volumes/.../x).
+    #[cfg(unix)]
+    {
+        let link = tmp.0.join("link-to-repo");
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        assert!(git_repo_status(&link, &env).await.unwrap());
+        ensure_git_repo(&link, &env).await.unwrap();
+    }
+
+    // A linked worktree has a `.git` *file*.
+    let wt = tmp.0.join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-b", "feature", wt.to_str().unwrap()],
+    );
+    assert!(fs::metadata(wt.join(".git")).unwrap().is_file());
+    let state = collect_git_state(&wt, &env, None).await.unwrap();
+    assert_eq!(state.branch, "feature");
+
+    // A plain directory answers NOT_A_REPO at once, without spawning git.
+    let plain = tmp.0.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    if find_dot_git(&plain).is_none() {
+        let started = std::time::Instant::now();
+        assert!(!git_repo_status(&plain, &env).await.unwrap());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        let err = ensure_git_repo(&plain, &env).await.unwrap_err();
+        assert!(format!("{err:?}").contains("NotARepo"), "{err:?}");
+    }
 }

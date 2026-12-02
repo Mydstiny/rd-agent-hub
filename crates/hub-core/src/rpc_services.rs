@@ -59,12 +59,13 @@ impl HubRuntime {
         let effective = match &stored_wt {
             Some(wt) => {
                 let wt_root = crate::paths::expand_tilde(&self.config.read().unwrap().worktree_dir);
-                match resolve_within_roots(&[wt_root], std::path::Path::new(&wt.path), ".") {
+                let wt_path = crate::paths::expand_tilde(&wt.path);
+                match resolve_within_roots(&[wt_root], &wt_path, ".") {
                     Ok(canon_wt) => canon_wt,
                     Err(HubError::Protocol {
                         code: ErrorCode::NotFound,
                         ..
-                    }) => PathBuf::from(&wt.path),
+                    }) => wt_path,
                     Err(err) => return Err(err),
                 }
             }

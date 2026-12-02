@@ -59,6 +59,9 @@ pub async fn run_git(
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("LC_ALL", "C");
+    // Read-only queries must not take `.git/index.lock` for an opportunistic index refresh: the
+    // Hub runs several in parallel and must never make the user's own git command fail.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -117,23 +120,72 @@ fn truncate_detail(s: &str) -> String {
     }
 }
 
-pub async fn is_git_repo(cwd: &Path, env: &LoginEnv) -> bool {
+/// How long a positive "this directory is inside a work tree" answer is reused.
+const REPO_CACHE_TTL: Duration = Duration::from_secs(60);
+/// `git rev-parse` budget for the repo check. The old 5 s budget turned a slow spawn (Hub start-up,
+/// a busy disk, a first macOS volume-access check) into a false `NOT_A_REPO`.
+const REPO_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn repo_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, Instant>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Finds the nearest `.git` entry (directory, or file for linked worktrees / submodules) at or
+/// above `cwd`. Pure filesystem walk, no process spawn. Symlinked and `~`-free absolute paths are
+/// canonicalized first so a session recorded under a symlinked path finds the real repository.
+pub fn find_dot_git(cwd: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    start
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|candidate| fs::symlink_metadata(candidate).is_ok())
+}
+
+/// Whether `cwd` is inside a git work tree. `Ok(false)` is a definite "no"; a git process that
+/// cannot be spawned or does not answer in time is an error (`GIT_FAILED`), never `false`.
+pub async fn git_repo_status(cwd: &Path, env: &LoginEnv) -> HubResult<bool> {
     if !cwd.is_dir() {
-        return false;
+        return Ok(false);
     }
-    run_git(
+    let key = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    // `GIT_DIR` / `GIT_WORK_TREE` in the login environment can point anywhere: let git decide.
+    let custom_git_dir = env.get("GIT_DIR").is_some() || env.get("GIT_WORK_TREE").is_some();
+    if !custom_git_dir && find_dot_git(&key).is_none() {
+        return Ok(false);
+    }
+    if let Some(at) = repo_cache().lock().unwrap().get(&key)
+        && at.elapsed() < REPO_CACHE_TTL
+    {
+        return Ok(true);
+    }
+    let out = run_git(
         cwd,
         env,
         &["rev-parse", "--is-inside-work-tree"],
-        Duration::from_secs(5),
+        REPO_CHECK_TIMEOUT,
         &[],
     )
-    .await
-    .is_ok_and(|o| o.success && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    .await?;
+    let inside = out.success && String::from_utf8_lossy(&out.stdout).trim() == "true";
+    let mut cache = repo_cache().lock().unwrap();
+    if inside {
+        if cache.len() > 512 {
+            cache.retain(|_, at| at.elapsed() < REPO_CACHE_TTL);
+        }
+        cache.insert(key, Instant::now());
+    } else {
+        cache.remove(&key);
+    }
+    Ok(inside)
+}
+
+pub async fn is_git_repo(cwd: &Path, env: &LoginEnv) -> bool {
+    git_repo_status(cwd, env).await.unwrap_or(false)
 }
 
 pub async fn ensure_git_repo(cwd: &Path, env: &LoginEnv) -> HubResult<()> {
-    if !is_git_repo(cwd, env).await {
+    if !git_repo_status(cwd, env).await? {
         return Err(HubError::protocol(
             ErrorCode::NotARepo,
             "directory is not inside a git repository",
@@ -248,14 +300,28 @@ pub async fn collect_git_state(
 ) -> HubResult<GitState> {
     ensure_git_repo(cwd, env).await?;
 
-    let branch_out = run_git(
-        cwd,
-        env,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-        GIT_DEFAULT_TIMEOUT,
-        &[],
-    )
-    .await?;
+    // Independent queries run in parallel: on a large repository the listing dominates and the
+    // small rev-parse / remote calls finish under it instead of queueing in front of it.
+    let (branch_out, upstream_out, remote_out, working) = tokio::join!(
+        run_git(
+            cwd,
+            env,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            GIT_DEFAULT_TIMEOUT,
+            &[],
+        ),
+        run_git(
+            cwd,
+            env,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            GIT_DEFAULT_TIMEOUT,
+            &[],
+        ),
+        run_git(cwd, env, &["remote"], GIT_DEFAULT_TIMEOUT, &[]),
+        collect_working_files(cwd, env),
+    );
+    let (branch_out, upstream_out, remote_out, working) =
+        (branch_out?, upstream_out?, remote_out?, working?);
     let branch = if branch_out.success {
         String::from_utf8_lossy(&branch_out.stdout)
             .trim()
@@ -274,14 +340,6 @@ pub async fn collect_git_state(
         if s.is_empty() { "HEAD".to_string() } else { s }
     };
 
-    let upstream_out = run_git(
-        cwd,
-        env,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        GIT_DEFAULT_TIMEOUT,
-        &[],
-    )
-    .await?;
     let upstream = if upstream_out.success {
         let s = String::from_utf8_lossy(&upstream_out.stdout)
             .trim()
@@ -322,7 +380,6 @@ pub async fn collect_git_state(
         (0, 0)
     };
 
-    let remote_out = run_git(cwd, env, &["remote"], GIT_DEFAULT_TIMEOUT, &[]).await?;
     let remote = if remote_out.success {
         let remotes: Vec<String> = String::from_utf8_lossy(&remote_out.stdout)
             .lines()
@@ -346,7 +403,6 @@ pub async fn collect_git_state(
         managed: true,
     });
 
-    let working = collect_working_files(cwd, env).await?;
     let capped = working.untracked_capped();
     let untracked_total = working.untracked_total as u32;
 
@@ -452,8 +508,26 @@ pub(crate) async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResu
             "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
         ]
     };
-    let staged_numstat = run_git(cwd, env, staged_args_numstat, GIT_DEFAULT_TIMEOUT, &[]).await?;
-    let staged_status = run_git(cwd, env, staged_args_status, GIT_DEFAULT_TIMEOUT, &[]).await?;
+    let (staged_numstat, staged_status, unstaged_numstat, unstaged_status, untracked) = tokio::join!(
+        run_git(cwd, env, staged_args_numstat, GIT_DEFAULT_TIMEOUT, &[]),
+        run_git(cwd, env, staged_args_status, GIT_DEFAULT_TIMEOUT, &[]),
+        run_git(cwd, env, &["diff", "--numstat"], GIT_DEFAULT_TIMEOUT, &[]),
+        run_git(
+            cwd,
+            env,
+            &["diff", "--name-status"],
+            GIT_DEFAULT_TIMEOUT,
+            &[],
+        ),
+        list_untracked(cwd, env),
+    );
+    let (staged_numstat, staged_status, unstaged_numstat, unstaged_status, mut untracked) = (
+        staged_numstat?,
+        staged_status?,
+        unstaged_numstat?,
+        unstaged_status?,
+        untracked?,
+    );
     if staged_numstat.success && staged_status.success {
         for df in merge_numstat_and_status(
             &String::from_utf8_lossy(&staged_numstat.stdout),
@@ -470,16 +544,6 @@ pub(crate) async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResu
     }
 
     // 2. Unstaged tracked changes
-    let unstaged_numstat =
-        run_git(cwd, env, &["diff", "--numstat"], GIT_DEFAULT_TIMEOUT, &[]).await?;
-    let unstaged_status = run_git(
-        cwd,
-        env,
-        &["diff", "--name-status"],
-        GIT_DEFAULT_TIMEOUT,
-        &[],
-    )
-    .await?;
     if unstaged_numstat.success && unstaged_status.success {
         for df in merge_numstat_and_status(
             &String::from_utf8_lossy(&unstaged_numstat.stdout),
@@ -497,7 +561,6 @@ pub(crate) async fn collect_working_files(cwd: &Path, env: &LoginEnv) -> HubResu
 
     // 3. Untracked files (respecting .gitignore), capped so huge trees (e.g. 64k generated files)
     //    never balloon `git.state` / `git.updated` payloads. Line counting runs off the runtime.
-    let mut untracked = list_untracked(cwd, env).await?;
     let untracked_total = untracked.len();
     untracked.truncate(MAX_UNTRACKED_LISTED);
     let untracked_listed = untracked.len();
@@ -853,24 +916,15 @@ pub async fn compute_worktree_diff(
     db: &Database,
 ) -> HubResult<GitDiffResult> {
     validate_git_ref(base_ref)?;
-    let numstat = run_git_checked(
-        cwd,
-        env,
-        &["diff", "--numstat", base_ref, "--"],
-        GIT_DEFAULT_TIMEOUT,
-        &[],
-    )
-    .await?;
-    let name_status = run_git_checked(
-        cwd,
-        env,
-        &["diff", "--name-status", base_ref, "--"],
-        GIT_DEFAULT_TIMEOUT,
-        &[],
-    )
-    .await?;
-    let tracked = merge_numstat_and_status(&numstat, &name_status);
-    let mut untracked = list_untracked(cwd, env).await?;
+    let numstat_args = ["diff", "--numstat", base_ref, "--"];
+    let status_args = ["diff", "--name-status", base_ref, "--"];
+    let (numstat, name_status, untracked) = tokio::join!(
+        run_git_checked(cwd, env, &numstat_args, GIT_DEFAULT_TIMEOUT, &[]),
+        run_git_checked(cwd, env, &status_args, GIT_DEFAULT_TIMEOUT, &[]),
+        list_untracked(cwd, env),
+    );
+    let tracked = merge_numstat_and_status(&numstat?, &name_status?);
+    let mut untracked = untracked?;
     let untracked_total = untracked.len();
 
     if let Some(rel_path) = path_opt {
