@@ -15,9 +15,10 @@
   --ease-out: cubic-bezier(0.2, 0.85, 0.22, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --ease-std: cubic-bezier(0.4, 0, 0.2, 1);
-  --ease-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
-  /* Softer spring (≈3% overshoot) for large surfaces such as whole tab panes. */
-  --ease-spring-soft: cubic-bezier(0.25, 1.06, 0.4, 1);
+  /* Settle curves, critically damped (rd-ui-craft: damping ratio ≥ 0.8, no overshoot on chrome). The names stay
+     for the call sites; ease-out-soft is heydamir's cubic-bezier(.22,1,.36,1). */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring-soft: cubic-bezier(0.25, 1, 0.4, 1);
   --dur-pane: 380ms;
   --pane-shift: 16px;
   --rise: 8px;
@@ -63,6 +64,11 @@
   --glass-specular-edge: rgba(255, 255, 255, 0.4);
   --glass-sheen: none;
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+  /* Tactile edges (heydamir lips, glisse field rim): solid fills get a bright top and a dark bottom lip, quiet
+     fills a glass rim. Inset shadows, so layout never moves. */
+  --lip-solid: inset 0 1px 0 rgba(255, 255, 255, 0.25), inset 0 -1px 0 rgba(0, 0, 0, 0.15);
+  --lip-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.75), inset 0 -1px 0 rgba(0, 0, 0, 0.035), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+  --drop-solid: 0 3px 10px -3px color-mix(in srgb, var(--accent) 55%, transparent);
 
   --border: rgba(0, 0, 0, 0.07);
   --border-strong: rgba(0, 0, 0, 0.13);
@@ -97,8 +103,8 @@
   --on-ok: #ffffff;
   --warn: var(--text-2);
   --warn-soft: var(--surface);
-  --err: #d93025;
-  --err-soft: rgba(217, 48, 37, 0.09);
+  --err: #e5484d;
+  --err-soft: rgba(229, 72, 77, 0.09);
   --on-err: #ffffff;
   --dot-idle: #a1a1a8;
 
@@ -129,6 +135,9 @@
     --glass-specular-edge: rgba(255, 255, 255, 0.06);
     --glass-sheen: none;
     --card-shadow: none;
+    --lip-solid: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+    --lip-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+    --drop-solid: 0 3px 10px -3px rgba(0, 0, 0, 0.5);
 
     --border: rgba(255, 255, 255, 0.08);
     --border-strong: rgba(255, 255, 255, 0.15);
@@ -155,8 +164,8 @@
     --ok: #34c77b;
     --ok-soft: rgba(52, 199, 123, 0.14);
     --on-ok: #04210f;
-    --err: #ff6b60;
-    --err-soft: rgba(255, 107, 96, 0.13);
+    --err: #ff6b6f;
+    --err-soft: rgba(255, 107, 111, 0.13);
     --on-err: #2b0705;
     --dot-idle: #6c6c74;
 
@@ -514,6 +523,7 @@ input[type="search"] {
   background: var(--accent);
   color: var(--on-accent);
   font-weight: var(--fw-semibold);
+  box-shadow: var(--lip-solid), var(--drop-solid);
 }
 .btn.primary:hover:not(:disabled),
 .btn.accent:hover:not(:disabled) {
@@ -524,6 +534,7 @@ input[type="search"] {
 .btn.accent-soft {
   background: var(--surface);
   color: var(--text-1);
+  box-shadow: var(--lip-quiet);
 }
 .btn.accent-soft:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -532,6 +543,7 @@ input[type="search"] {
 .btn.ghost {
   background: var(--surface);
   color: var(--text-1);
+  box-shadow: var(--lip-quiet);
 }
 .btn.ghost:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -541,6 +553,7 @@ input[type="search"] {
 .btn.danger {
   background: var(--surface);
   color: var(--err);
+  box-shadow: var(--lip-quiet);
 }
 .btn.danger:hover:not(:disabled) {
   background: var(--err-soft);
@@ -549,6 +562,7 @@ input[type="search"] {
 .btn.danger-solid {
   background: var(--err);
   color: var(--on-err);
+  box-shadow: var(--lip-solid);
 }
 .btn.danger-solid:hover:not(:disabled) {
   background: color-mix(in srgb, var(--err) 90%, var(--text-1));
@@ -558,6 +572,7 @@ input[type="search"] {
 .btn.ok-solid {
   background: var(--ink);
   color: var(--on-ink);
+  box-shadow: var(--lip-solid);
 }
 
 /* Busy button: label fades, a 12px spinner sits in place, width unchanged. */

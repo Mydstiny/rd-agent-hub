@@ -3,13 +3,13 @@ import type { TransitionConfig } from 'svelte/transition';
 
 /**
  * Motion tokens mirrored from app.css (`--dur-*`, `--ease-*`) for Svelte transitions.
- * Keep the two in sync: 80 / 160 / 220 / 300 ms, ease-out in, ease-in out.
+ * Keep the two in sync: 80 / 170 / 240 / 340 ms, ease-out in, ease-in out.
  */
 export const DUR = {
   instant: 80,
-  quick: 160,
-  std: 220,
-  slow: 300,
+  quick: 170,
+  std: 240,
+  slow: 340,
   /** Opacity-only replacement for every positional motion under reduced motion. */
   reduced: 120,
   /** Old tab pane fade-out before the new one slides in. */
@@ -21,13 +21,14 @@ export const DUR = {
 } as const;
 
 /**
- * Critically-damped-ish spring as an easing: a soft 2–3% overshoot that settles by t = 1. Used for
- * scale and position only (never for opacity, which must not exceed 1).
+ * Critically damped spring as an easing (rd-ui-craft: damping ratio ≥ 0.8, no ringing): 1 − e^{−ωt}(1 + ωt),
+ * within 0.2 % of the end at t = 1. Used for scale and position.
  */
 export function springOut(t: number): number {
   if (t <= 0) return 0;
   if (t >= 1) return 1;
-  return 1 - Math.exp(-8 * t) * Math.cos(7 * t);
+  const w = 9;
+  return 1 - Math.exp(-w * t) * (1 + w * t);
 }
 
 /** Exponential ease-out for counters: fast start, long gentle settle. */
