@@ -89,11 +89,13 @@
     left: 2px;
     width: 17px;
     height: 17px;
-    border-radius: 50%;
+    border-radius: 999px;
     background: #ffffff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
     transform: translateX(0);
     transition:
+      width var(--dur-std) var(--ease-spring),
+      height var(--dur-std) var(--ease-spring),
       transform var(--dur-std) var(--ease-spring),
       background-color var(--dur-std) var(--ease-std);
   }
@@ -102,34 +104,39 @@
     background: var(--on-ink);
   }
 
-  /* Thumb stretches ~10% mid-travel and settles, no bounce (spec 06 §9.1). */
+  /* Liquid knob (the 1.3.3 switch in the HarmonyOS app): held or crossing it swells into a wide clear lens the track
+     shows through, then settles white. Width grows towards the middle, so the knob never leaves the track. */
+  .mac-switch:active:not(:disabled) .thumb {
+    width: 24px;
+    height: 19px;
+    top: 1px;
+    left: 1px;
+    background: rgba(255, 255, 255, 0.78);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22), inset 0 0 0 0.5px rgba(255, 255, 255, 0.95);
+  }
+  .mac-switch.on:active:not(:disabled) .thumb {
+    transform: translateX(9px);
+    background: color-mix(in srgb, var(--on-ink) 78%, transparent);
+  }
   .mac-switch.touched .thumb {
-    animation: thumbOff var(--dur-std) var(--ease-std);
+    animation: knobLens var(--dur-slow) var(--ease-out);
   }
   .mac-switch.touched.on .thumb {
-    animation: thumbOn var(--dur-std) var(--ease-std);
+    animation-name: knobLensOn;
   }
-
-  @keyframes thumbOn {
-    from {
-      transform: translateX(0) scaleX(1);
-    }
-    50% {
-      transform: translateX(7px) scaleX(1.12);
-    }
-    to {
-      transform: translateX(14px) scaleX(1);
+  @keyframes knobLens {
+    0%,
+    45% {
+      width: 24px;
+      background: rgba(255, 255, 255, 0.78);
     }
   }
-  @keyframes thumbOff {
-    from {
-      transform: translateX(14px) scaleX(1);
-    }
-    50% {
-      transform: translateX(7px) scaleX(1.12);
-    }
-    to {
-      transform: translateX(0) scaleX(1);
+  @keyframes knobLensOn {
+    0%,
+    45% {
+      width: 24px;
+      margin-left: -4px;
+      background: color-mix(in srgb, var(--on-ink) 78%, transparent);
     }
   }
 
@@ -137,6 +144,15 @@
     .mac-switch.touched .thumb,
     .mac-switch.touched.on .thumb {
       animation: none;
+    }
+    .mac-switch:active:not(:disabled) .thumb {
+      width: 17px;
+      height: 17px;
+      top: 2px;
+      left: 2px;
+    }
+    .mac-switch.on:active:not(:disabled) .thumb {
+      transform: translateX(14px);
     }
   }
 </style>

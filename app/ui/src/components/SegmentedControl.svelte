@@ -1,5 +1,6 @@
 <script lang="ts">
   import { pop } from '../lib/motion';
+  import { glassLens } from '../lib/liquid-glass/lens';
   import AnimatedNumber from './AnimatedNumber.svelte';
   export interface SegOption {
     value: string;
@@ -85,10 +86,11 @@
   tabindex="-1"
   aria-label={ariaLabel}
   bind:this={rootEl}
+  use:glassLens={options[activeIndex]?.value ?? ''}
   onkeydown={handleKeydown}
   style={`--count: ${options.length}; --idx: ${activeIndex};`}
 >
-  <span class="seg-thumb" class:moving aria-hidden="true"></span>
+  <span class="seg-thumb" class:moving data-glass-highlight aria-hidden="true"></span>
   {#each options as opt, i (opt.value)}
     <button
       type="button"
@@ -138,6 +140,17 @@
     translate: calc(var(--idx) * 100%) 0;
     transition: translate 320ms var(--ease-spring);
     pointer-events: none;
+  }
+  /* The WebGL lens (lib/liquid-glass) is drawn instead of the thumb while it travels or is held; a label it passes reads
+     as an unchosen one, because the lens paints it in the chosen colour itself. */
+  .seg:global([data-glass-moving]) .seg-thumb {
+    visibility: hidden;
+  }
+  .seg:global([data-glass-moving]) .seg-btn {
+    transition: none;
+  }
+  .seg:global([data-glass-traveling]) .seg-btn.active {
+    color: var(--text-2);
   }
   .seg-thumb.moving {
     animation: thumbStretch 320ms var(--ease-out);
