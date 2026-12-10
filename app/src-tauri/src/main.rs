@@ -50,7 +50,20 @@ static POPOVER_ALPHA_BITS: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
 static POPOVER_UI_READY: AtomicBool = AtomicBool::new(false);
 /// A reveal was requested before the page was ready; whoever clears it first shows the window.
 static POPOVER_REVEAL_PENDING: AtomicBool = AtomicBool::new(false);
+/// When the popover last started closing because it lost focus (ms since UNIX epoch). Clicking the
+/// menu-bar icon blurs the popover on mouse-down, before the tray `Click` (mouse-up) arrives; that
+/// click must count as "close", not reopen the popover that is fading out.
+static POPOVER_BLUR_HIDE_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// A tray click this soon after a blur-close belongs to the same gesture.
+const TRAY_CLICK_AFTER_BLUR_MS: u64 = 400;
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone)]
 struct PopoverLifecycle {
@@ -414,8 +427,10 @@ fn attach_popover_handlers(win: &WebviewWindow, life: &PopoverLifecycle) {
             if !life_clone.show_window_on_start
                 && !life_clone.window_fallback_mode
                 && !life_clone.in_modal_dialog.load(Ordering::SeqCst)
+                && popover_is_open(&win_clone)
+                && begin_hide_popover(&win_clone)
             {
-                begin_hide_popover(&win_clone);
+                POPOVER_BLUR_HIDE_AT_MS.store(now_epoch_ms(), Ordering::SeqCst);
             }
         }
         WindowEvent::CloseRequested { api, .. } if !life_clone.window_fallback_mode => {
@@ -642,6 +657,11 @@ fn toggle_popover(app: &AppHandle, life: &PopoverLifecycle, anchor: Option<(f64,
         && popover_is_open(&win)
     {
         begin_hide_popover(&win);
+        return;
+    }
+    // The click that just blurred the popover (mouse-down on the icon) already started closing it.
+    let blur_at = POPOVER_BLUR_HIDE_AT_MS.swap(0, Ordering::SeqCst);
+    if blur_at != 0 && now_epoch_ms().saturating_sub(blur_at) < TRAY_CLICK_AFTER_BLUR_MS {
         return;
     }
     // The WebView stays alive once created (see `ensure_popover_window`); recreate on demand only
