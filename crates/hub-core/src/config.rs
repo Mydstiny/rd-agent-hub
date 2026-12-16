@@ -17,6 +17,8 @@ pub struct HubConfig {
     pub default_mode: NormMode,
     pub default_worktree: bool,
     pub discovery_pairing: bool,
+    /// Local opt-in only. Never set through the network protocol.
+    pub skydive_enabled: bool,
     pub worktree_dir: String,
     pub log_level: String,
     pub language: String,
@@ -63,6 +65,7 @@ impl Default for HubConfig {
             default_mode: NormMode::AutoEdit,
             default_worktree: true,
             discovery_pairing: true,
+            skydive_enabled: false,
             worktree_dir: "~/.rd-agent-hub/worktrees".to_string(),
             log_level: "info".to_string(),
             language: "system".to_string(),

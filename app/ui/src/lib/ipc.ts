@@ -61,6 +61,7 @@ export const ipc = {
   denyTextBinding: (bindingId: string) => call<boolean>('deny_text_binding', { bindingId }),
   revokeTextBinding: (bindingId: string) => call<boolean>('revoke_text_binding', { bindingId }),
   setGlobalCap: (cap: string) => call<void>('set_global_cap', { cap }),
+  setSkydiveEnabled: (enabled: boolean) => call<void>('set_skydive_enabled', { enabled }),
   setDiscoveryPairing: (enabled: boolean) => call<void>('set_discovery_pairing', { enabled }),
   setQueueMode: (mode: string) => call<void>('set_queue_mode', { mode }),
   setHubPort: (port: number) => call<void>('set_hub_port', { port }),

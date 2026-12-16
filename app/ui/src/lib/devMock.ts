@@ -71,6 +71,7 @@ const snapshot: HubSnapshotDto = {
   rejectedConnections: 0,
   globalCap: 'auto_edit',
   discoveryPairing: true,
+  skydiveEnabled: false,
   queueMode: 'hub',
   worktreeDir: '~/.rd-agent-hub/worktrees',
   logLevel: 'info',
@@ -267,6 +268,9 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case 'set_global_cap':
       snapshot.globalCap = String(args.cap) as typeof snapshot.globalCap;
       return null;
+    case 'set_skydive_enabled':
+      snapshot.skydiveEnabled = Boolean(args.enabled);
+      return;
     case 'set_discovery_pairing':
       snapshot.discoveryPairing = Boolean(args.enabled);
       return null;

@@ -116,6 +116,7 @@ pub struct HubSnapshotDto {
     pub rejected_connections: u64,
     pub global_cap: NormMode,
     pub discovery_pairing: bool,
+    pub skydive_enabled: Option<bool>,
     pub queue_mode: QueueMode,
     pub worktree_dir: String,
     pub log_level: String,
@@ -444,6 +445,7 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
         rejected_connections: rt.rejected_connections.load(Ordering::Relaxed),
         global_cap: cfg.cap,
         discovery_pairing: cfg.discovery_pairing,
+        skydive_enabled: cfg!(target_os = "macos").then_some(cfg.skydive_enabled),
         queue_mode: cfg.queue_mode,
         worktree_dir: cfg.worktree_dir,
         log_level: cfg.log_level,
@@ -649,6 +651,20 @@ pub fn set_global_cap(
     state
         .runtime
         .set_global_cap(parsed)
+        .map_err(|e| e.to_string())?;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_skydive_enabled(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state
+        .runtime
+        .set_skydive_enabled(enabled)
         .map_err(|e| e.to_string())?;
     emit_state_changed(&app);
     Ok(())

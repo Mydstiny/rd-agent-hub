@@ -18,6 +18,7 @@ pub mod rpc_services;
 pub mod runtime;
 pub mod server;
 pub mod sessions;
+mod skydive;
 pub mod spectate;
 pub mod storage;
 pub mod usage_scanner;

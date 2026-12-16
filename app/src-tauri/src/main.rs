@@ -854,6 +854,7 @@ fn main() {
             commands::revoke_text_binding,
             commands::set_global_cap,
             commands::set_discovery_pairing,
+            commands::set_skydive_enabled,
             commands::set_queue_mode,
             commands::set_hub_port,
             commands::set_worktree_dir,

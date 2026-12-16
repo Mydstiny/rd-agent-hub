@@ -26,6 +26,7 @@
     onRemoveRoot,
     onToggleTextHelper,
     onOpenAxSettings,
+    onToggleSkydive,
     onToggleDiscovery,
     onSetQueueMode,
     onToggleAutostart,
@@ -53,6 +54,7 @@
     onRemoveRoot: (path: string) => void;
     onToggleTextHelper: (enabled: boolean) => void;
     onOpenAxSettings: () => void;
+    onToggleSkydive: (enabled: boolean) => void;
     onToggleDiscovery: (enabled: boolean) => void;
     onSetQueueMode: (mode: QueueMode) => void;
     onToggleAutostart: (enabled: boolean) => void;
@@ -366,6 +368,25 @@
       </div>
     </div>
   </section>
+
+  {#if typeof snapshot.skydiveEnabled === 'boolean'}
+    <section class="section">
+      <div class="group-card">
+        <div class="setting-row">
+          <div class="setting-text">
+            <div class="setting-label">{dict.skydiveTitle}</div>
+            <div class="setting-desc">{dict.skydiveDesc}</div>
+          </div>
+          <Toggle
+            checked={snapshot.skydiveEnabled}
+            disabled={busyAction !== null}
+            ariaLabel={dict.skydiveTitle}
+            onchange={onToggleSkydive}
+          />
+        </div>
+      </div>
+    </section>
+  {/if}
 
   <!-- 4. Connection, Startup & Queue -->
   <section class="section">

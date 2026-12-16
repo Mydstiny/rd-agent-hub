@@ -1817,3 +1817,107 @@ async fn e2e_hub_set_cap_operator_only_persisted_and_broadcast() {
 
     server.shutdown().await;
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn skydive_mtls_local_opt_in_and_live_full_scope() {
+    // No valid open/send/start request here: this test never invokes AX or an audio device.
+    let tmp = TempDir::new("sky");
+    let paths = HubPaths::from_root(tmp.path());
+    let tuning = RuntimeTuning {
+        skip_login_env_capture: true,
+        enable_maintenance_loop: false,
+        ..RuntimeTuning::default()
+    };
+    let rt =
+        HubRuntime::start_with_adapters(paths.clone(), tuning, vec![Arc::new(EchoAdapter::new())])
+            .await
+            .unwrap();
+    let server = start_server(
+        Arc::clone(&rt),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr;
+    let ca = rt.pki.ca_der().to_vec();
+    let sn = rt.pki.server_name().to_string();
+    let (key, dev) = pair_qr_over_https(&rt, addr, "Fixture", DeviceKind::Tablet).await;
+    let tls = build_client_tls_config(&ca, Some((&dev.certificate, &key)));
+    let post = |data| tls_http_request(addr, &sn, tls.clone(), "POST", "/v2/skydive", &[], data);
+    let inspect = |response: (u16, String, Vec<u8>)| {
+        assert_eq!(response.0, 200);
+        assert!(
+            response
+                .1
+                .to_lowercase()
+                .contains("cache-control: no-store")
+        );
+        let value: Value = serde_json::from_slice(&response.2).unwrap();
+        assert_eq!(value["ok"], false);
+        value["code"].as_str().unwrap().to_string()
+    };
+    let data = br#"{"op":"mic.stop","streamId":"fixture"}"#;
+    assert_eq!(inspect(post(data).await), "FULL_REQUIRED");
+    rt.set_global_cap(NormMode::Full).unwrap();
+    assert_eq!(inspect(post(data).await), "DISABLED");
+    rt.set_skydive_enabled(true).unwrap();
+    assert!(
+        hub_core::HubConfig::load_read_only(&paths)
+            .unwrap()
+            .skydive_enabled
+    );
+    assert_eq!(inspect(post(data).await), "FORBIDDEN");
+    let mut helper = TestWsClient::connect(addr, &sn, &ca, &dev.certificate, &key).await;
+    assert_eq!(
+        helper.hello(Some(ConnectionScope::Texthelper), None).await["ok"],
+        true
+    );
+    assert_eq!(inspect(post(data).await), "FORBIDDEN");
+    let mut client = TestWsClient::connect(addr, &sn, &ca, &dev.certificate, &key).await;
+    assert_eq!(client.hello(None, None).await["ok"], true);
+    assert_eq!(inspect(post(data).await), "EXPIRED");
+    assert_eq!(
+        inspect(post(br#"{"op":"mic.data","streamId":"fixture","seq":0,"pcm":"AAA="}"#).await),
+        "EXPIRED"
+    );
+    assert_eq!(
+        inspect(post(br#"{"op":"open","invalid":true}"#).await),
+        "BAD_REQUEST"
+    );
+    let oversized = [b' '; 32 * 1024 + 1];
+    assert_eq!(inspect(post(&oversized).await), "BAD_REQUEST");
+    rt.set_paused(true).unwrap();
+    // Paused hubs drop newly accepted sockets before TLS, including this optional route.
+    let socket = TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::try_from(sn.clone()).unwrap();
+    assert!(
+        TlsConnector::from(tls.clone())
+            .connect(name, socket)
+            .await
+            .is_err()
+    );
+    rt.set_paused(false).unwrap();
+    rt.db
+        .set_device_role_and_cap(&dev.device_id, DeviceRole::Viewer, None)
+        .unwrap();
+    assert_eq!(inspect(post(data).await), "FORBIDDEN");
+    rt.db
+        .set_device_role_and_cap(
+            &dev.device_id,
+            DeviceRole::Operator,
+            Some(NormMode::AutoEdit),
+        )
+        .unwrap();
+    assert_eq!(inspect(post(data).await), "FULL_REQUIRED");
+    rt.db
+        .set_device_role_and_cap(&dev.device_id, DeviceRole::Operator, None)
+        .unwrap();
+    rt.set_skydive_enabled(false).unwrap();
+    assert_eq!(inspect(post(data).await), "DISABLED");
+    rt.revoke_device(&dev.device_id).unwrap();
+    assert_eq!(post(data).await.0, 401);
+    drop(client);
+    drop(helper);
+    server.shutdown().await;
+}

@@ -640,6 +640,7 @@
               onToggleTextHelper={(enabled: boolean) =>
                 runAction('th', () => ipc.setTexthelperEnabled(enabled))}
               onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
+              onToggleSkydive={(enabled: boolean) => runAction('skydive', () => ipc.setSkydiveEnabled(enabled))}
               onToggleDiscovery={(enabled: boolean) =>
                 runAction('disc', () => ipc.setDiscoveryPairing(enabled))}
               onSetQueueMode={(mode: QueueMode) => runAction('queue', () => ipc.setQueueMode(mode))}

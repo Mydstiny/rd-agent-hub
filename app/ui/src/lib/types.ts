@@ -195,6 +195,7 @@ export interface HubSnapshotDto {
   rejectedConnections: number;
   globalCap: NormMode;
   discoveryPairing: boolean;
+  skydiveEnabled: boolean | null;
   queueMode: QueueMode;
   worktreeDir: string;
   logLevel: string;

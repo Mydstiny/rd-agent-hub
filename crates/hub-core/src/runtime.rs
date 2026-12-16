@@ -303,6 +303,8 @@ pub struct HubRuntime {
     pub(crate) inflight_ops: Mutex<HashMap<(String, String), watch::Sender<bool>>>,
     pub(crate) sessions: SessionManager,
     pub(crate) spectate: SpectateManager,
+    #[cfg(target_os = "macos")]
+    pub(crate) skydive: crate::skydive::Bridge,
     pub texthelper: Arc<hub_texthelper::TextHelperManager>,
     pub rejected_connections: AtomicU64,
     pub tuning: RuntimeTuning,
@@ -446,6 +448,8 @@ impl HubRuntime {
             inflight_ops: Mutex::new(HashMap::new()),
             sessions: SessionManager::new(),
             spectate: SpectateManager::new(spectate_grace),
+            #[cfg(target_os = "macos")]
+            skydive: crate::skydive::Bridge::default(),
             texthelper,
             rejected_connections: AtomicU64::new(0),
             tuning,
@@ -881,6 +885,10 @@ impl HubRuntime {
     ) -> HubResult<bool> {
         let updated = self.db.set_device_role_and_cap(device_id, role, cap)?;
         if updated {
+            #[cfg(target_os = "macos")]
+            if role != DeviceRole::Operator || self.effective_cap_for(cap) != NormMode::Full {
+                self.skydive.release(device_id, None);
+            }
             let _ = self.publish_hub_updated();
         }
         Ok(updated)
@@ -908,6 +916,10 @@ impl HubRuntime {
             guard.cap = cap;
             (guard.clone(), old)
         };
+        #[cfg(target_os = "macos")]
+        if cap != NormMode::Full {
+            self.skydive.disconnect();
+        }
         if let Err(err) = cfg.save(&self.paths) {
             // Keep memory and disk in agreement: a cap that could not be persisted is not applied.
             self.config.write().unwrap().cap = old;
@@ -992,6 +1004,10 @@ impl HubRuntime {
             guard.paused = paused;
             guard.clone()
         };
+        #[cfg(target_os = "macos")]
+        if paused {
+            self.skydive.disconnect();
+        }
         cfg.save(&self.paths)?;
         let _ = self.publish_hub_updated();
         Ok(())
@@ -1345,6 +1361,8 @@ impl HubRuntime {
     pub fn revoke_device(&self, device_id: &str) -> HubResult<bool> {
         let changed = self.db.revoke_device(device_id)?;
         self.texthelper.release_for_device(device_id);
+        #[cfg(target_os = "macos")]
+        self.skydive.release(device_id, None);
         let _ = self.db.delete_device_text_bindings(device_id);
         let ts = now_ms();
         let revoked_frame = ServerFrame::Event {
@@ -1426,12 +1444,20 @@ impl HubRuntime {
             old.outbound
                 .push_close(WS_CLOSE_REPLACED, "replaced by newer connection");
             let _ = old.cancel_tx.send(true);
+            #[cfg(target_os = "macos")]
+            if old.scope == ConnectionScope::Full {
+                self.skydive.release(&old.device_id, Some(&old.conn_id));
+            }
         }
         self.notify_ui_changed();
     }
 
     pub fn unregister_connection(&self, device_id: &str, scope: ConnectionScope, conn_id: &str) {
         self.texthelper.release_for_connection(conn_id);
+        #[cfg(target_os = "macos")]
+        if scope == ConnectionScope::Full {
+            self.skydive.release(device_id, Some(conn_id));
+        }
         let mut map = self.connections.write().unwrap();
         let key = ConnKey::new(device_id, scope);
         if map.get(&key).is_some_and(|c| c.conn_id == conn_id) {

@@ -349,6 +349,7 @@ fn build_router(rt: Arc<HubRuntime>) -> Router {
     let authed_routes = Router::new()
         .route("/v2/blob/{id}", get(route_blob_get).put(route_blob_put))
         .route("/v2/ws", get(route_ws))
+        .route("/v2/skydive", post(route_skydive))
         .layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&rt),
@@ -564,6 +565,34 @@ async fn route_ws(
                 socket,
             )
         })
+}
+
+async fn route_skydive(
+    State(rt): State<Arc<HubRuntime>>,
+    Extension(auth): Extension<AuthenticatedDevice>,
+    body: Body,
+) -> Response {
+    use crate::skydive::{Lease, failure};
+    let mut response = async {
+        let revoke = rt.subscribe_device_revocation(&auth.device.id);
+        let lease = match Lease::acquire(&rt, auth.device.id, auth.peer_fingerprint) {
+            Ok(lease) => lease,
+            Err(code) => return failure(code),
+        };
+        let bytes =
+            match read_body_bounded(body, 32 * 1024, Duration::from_secs(3), Some(revoke)).await {
+                Ok(bytes) => bytes,
+                Err(BodyReadError::Revoked) => return failure("FORBIDDEN"),
+                Err(_) => return failure("BAD_REQUEST"),
+            };
+        crate::skydive::dispatch(rt, lease, bytes).await
+    }
+    .await
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn route_blob_get(
