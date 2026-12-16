@@ -364,6 +364,18 @@ impl HubRuntime {
         let pki = PkiManager::load_or_init(&paths, &db)?;
         let compat = CompatMatrix::load_default();
         let blobs = BlobStore::new(&paths);
+        // Screenshots inside tool results are decoded by the adapters while they parse; hand each one to the blob
+        // store right then, so a history with hundreds of them keeps every reference alive (the adapters' own
+        // spool only holds the latest few). Best effort: a failed write leaves the spool and `adopt_tool_image`.
+        {
+            let sink_store = BlobStore::new(&paths);
+            let sink_db = db.clone();
+            hub_adapters::tool_results::set_tool_image_sink(Some(Box::new(
+                move |_id: &str, mime: &str, bytes: &[u8]| {
+                    let _ = crate::git::store_internal_blob(&sink_store, &sink_db, bytes, mime, None);
+                },
+            )));
+        }
         let login_env = if tuning.skip_login_env_capture {
             LoginEnv::from_current_process()
         } else {

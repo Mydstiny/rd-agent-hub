@@ -3546,6 +3546,27 @@ pub(crate) struct CodexRolloutParser {
     last_ts: i64,
     /// Tool calls without output yet, by `call_id` (B14).
     open_calls: HashMap<String, Item>,
+    /// Calls closed without output; a late output still lands on them.
+    settled_calls: HashMap<String, Item>,
+}
+
+/// Calls that were closed without a result are kept by id so a result that arrives later still updates them
+/// (a long build that writes nothing for a while, a parallel tool finishing after the next prompt). Bounded:
+/// the oldest are forgotten first.
+const SETTLED_CALLS_MAX: usize = 256;
+
+fn remember_settled(settled: &mut HashMap<String, Item>, id: String, item: Item) {
+    settled.insert(id, item);
+    while settled.len() > SETTLED_CALLS_MAX {
+        let Some(oldest) = settled
+            .iter()
+            .min_by_key(|(_, item)| item.seq)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        settled.remove(&oldest);
+    }
 }
 
 impl CodexRolloutParser {
@@ -3557,19 +3578,18 @@ impl CodexRolloutParser {
             turn_idx: 0,
             last_ts: 0,
             open_calls: HashMap::new(),
+            settled_calls: HashMap::new(),
         }
     }
 
     /// Ends every call still waiting for output and returns their final versions.
     pub(crate) fn close_open_calls(&mut self, status: ItemStatus) -> Vec<Item> {
-        let mut closed: Vec<Item> = self
-            .open_calls
-            .drain()
-            .map(|(_, mut item)| {
-                item.status = status;
-                item
-            })
-            .collect();
+        let mut closed: Vec<Item> = Vec::with_capacity(self.open_calls.len());
+        for (call_id, mut item) in self.open_calls.drain() {
+            item.status = status;
+            remember_settled(&mut self.settled_calls, call_id, item.clone());
+            closed.push(item);
+        }
         closed.sort_by_key(|i| i.seq);
         closed
     }
@@ -3755,11 +3775,11 @@ impl CodexRolloutParser {
                 changes.push(RolloutChange::New(item));
             }
             "function_call_output" | "custom_tool_call_output" => {
-                let Some(mut item) = p
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .and_then(|c| self.open_calls.remove(c))
-                else {
+                let Some(mut item) = p.get("call_id").and_then(Value::as_str).and_then(|c| {
+                    self.open_calls
+                        .remove(c)
+                        .or_else(|| self.settled_calls.remove(c))
+                }) else {
                     return;
                 };
                 let result = codex_call_result(p);
@@ -4925,6 +4945,39 @@ mod rollout_watch_tests {
         let again = watch.poll();
         assert!(matches!(&again[..], [AdapterEvent::ItemStarted { item }] if item.id == "c1"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_call_closed_while_quiet_still_takes_its_late_output() {
+        // A long build writes nothing for a while; a watcher that starts then closes the open call so it does
+        // not spin forever. When the command finally ends, its output must still reach the same item.
+        let mut parser = CodexRolloutParser::new("n");
+        let call = json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"exec_command","call_id":"slow","arguments":"{\"cmd\":\"cargo build\"}"}});
+        let started = parser.push(&call);
+        assert!(matches!(&started[..], [RolloutChange::New(item)] if item.status == ItemStatus::Running));
+        let closed = parser.close_open_calls(ItemStatus::Done);
+        assert_eq!(closed.len(), 1);
+        assert_eq!((closed[0].id.as_str(), closed[0].status), ("slow", ItemStatus::Done));
+
+        let out = json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"slow","output":"Process exited with code 101\nOutput:\nerror[E0425]"}});
+        let late = parser.push(&out);
+        let [RolloutChange::Updated(item)] = &late[..] else { panic!("late output was dropped") };
+        assert_eq!((item.id.as_str(), item.status), ("slow", ItemStatus::Failed));
+        let ItemPayload::Tool { output, .. } = &item.payload else { panic!() };
+        assert!(output.as_ref().unwrap().text.contains("E0425"));
+        // Only once: a duplicate output line finds nothing to update.
+        assert!(parser.push(&out).is_empty());
+
+        // The memory of closed calls is bounded.
+        for i in 0..(SETTLED_CALLS_MAX + 40) {
+            let call = json!({"type":"response_item","payload":{"type":"function_call",
+                "name":"exec_command","call_id":format!("c{i}"),"arguments":"{\"cmd\":\"true\"}"}});
+            parser.push(&call);
+            parser.close_open_calls(ItemStatus::Done);
+        }
+        assert_eq!(parser.settled_calls.len(), SETTLED_CALLS_MAX);
     }
 
     #[test]

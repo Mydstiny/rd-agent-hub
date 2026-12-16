@@ -12,7 +12,7 @@ use hub_proto::{BlobRef, ToolOutput};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// Text kept per tool result; the rest stays in the engine's own record.
 pub const TOOL_OUTPUT_MAX_BYTES: usize = 16 * 1024;
@@ -289,8 +289,27 @@ pub fn spool_base64_image(mime: &str, b64: &str) -> Option<BlobRef> {
     Some(spool_image_bytes(&base_mime(mime), bytes))
 }
 
+/// Where decoded tool images go for good. The Hub installs it at start-up (its blob store); without one — unit
+/// tests, a host that never installed it — images only wait in the bounded spool.
+pub type ToolImageSink = Box<dyn Fn(&str, &str, &[u8]) + Send + Sync>;
+
+fn image_sink() -> &'static RwLock<Option<ToolImageSink>> {
+    static SINK: OnceLock<RwLock<Option<ToolImageSink>>> = OnceLock::new();
+    SINK.get_or_init(|| RwLock::new(None))
+}
+
+/// Installs (or removes) the store every decoded tool image is handed to as it is parsed, under the same
+/// SHA-256 id its [`BlobRef`] carries. A whole-history parse can decode far more screenshots than the spool
+/// holds; with a sink none of their references go stale.
+pub fn set_tool_image_sink(sink: Option<ToolImageSink>) {
+    *image_sink().write().unwrap() = sink;
+}
+
 fn spool_image_bytes(mime: &str, bytes: Vec<u8>) -> BlobRef {
     let id = hex::encode(Sha256::digest(&bytes));
+    if let Some(sink) = image_sink().read().unwrap().as_ref() {
+        sink(&id, mime, &bytes);
+    }
     let (width, height) = image_dimensions(&bytes).unzip();
     let blob = BlobRef {
         id: id.clone(),

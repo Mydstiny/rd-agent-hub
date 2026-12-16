@@ -1529,9 +1529,9 @@ impl Database {
             params![parts.0.id, now_ms()],
         )?;
         tx.commit()?;
-        let mut row = finish_queue_row(parts)?;
-        row.state = hub_proto::QueueItemState::Dispatching;
-        Ok(Some(row))
+        // The row is returned as it was the instant before the claim (state and last error read in the same
+        // transaction), so a failed hand-over can put back exactly that — not what an earlier read saw.
+        Ok(Some(finish_queue_row(parts)?))
     }
 
     /// The engine accepted a claimed entry: it leaves the queue now, and only now.

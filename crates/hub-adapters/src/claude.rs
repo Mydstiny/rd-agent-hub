@@ -3301,6 +3301,25 @@ impl ClaudeChange {
     }
 }
 
+/// Calls that were closed without a result are kept by id so a result that arrives later still updates them
+/// (a long build that writes nothing for a while, a parallel tool finishing after the next prompt). Bounded:
+/// the oldest are forgotten first.
+const SETTLED_CALLS_MAX: usize = 256;
+
+fn remember_settled(settled: &mut HashMap<String, Item>, id: String, item: Item) {
+    settled.insert(id, item);
+    while settled.len() > SETTLED_CALLS_MAX {
+        let Some(oldest) = settled
+            .iter()
+            .min_by_key(|(_, item)| item.seq)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        settled.remove(&oldest);
+    }
+}
+
 /// Incremental Claude transcript parser (C04): keeps counters and the tool calls still waiting
 /// for a result, never the lines themselves. Any chunking of the same transcript yields the same
 /// items as a whole-file parse.
@@ -3314,6 +3333,8 @@ struct ClaudeEntriesParser {
     last_ts: i64,
     /// Tool calls without a result yet, by `tool_use_id` (B14).
     open_tools: HashMap<String, Item>,
+    /// Calls closed without a result; a late result still lands on them.
+    settled_tools: HashMap<String, Item>,
     /// Tool calls seen so far (for the subagent summary row).
     tool_count: u32,
     first_ts: Option<i64>,
@@ -3330,6 +3351,7 @@ impl ClaudeEntriesParser {
             turn_idx: 0,
             last_ts: 0,
             open_tools: HashMap::new(),
+            settled_tools: HashMap::new(),
             tool_count: 0,
             first_ts: None,
             first_prompt: None,
@@ -3338,14 +3360,12 @@ impl ClaudeEntriesParser {
 
     /// Ends every call still waiting for a result and returns their final versions.
     fn close_open_tools(&mut self, status: ItemStatus) -> Vec<Item> {
-        let mut closed: Vec<Item> = self
-            .open_tools
-            .drain()
-            .map(|(_, mut item)| {
-                item.status = status;
-                item
-            })
-            .collect();
+        let mut closed: Vec<Item> = Vec::with_capacity(self.open_tools.len());
+        for (use_id, mut item) in self.open_tools.drain() {
+            item.status = status;
+            remember_settled(&mut self.settled_tools, use_id, item.clone());
+            closed.push(item);
+        }
         closed.sort_by_key(|i| i.seq);
         closed
     }
@@ -3408,7 +3428,10 @@ impl ClaudeEntriesParser {
                     for block in arr {
                         if block.get("type").and_then(Value::as_str) == Some("tool_result")
                             && let Some(use_id) = block.get("tool_use_id").and_then(Value::as_str)
-                            && let Some(mut tool_item) = self.open_tools.remove(use_id)
+                            && let Some(mut tool_item) = self
+                                .open_tools
+                                .remove(use_id)
+                                .or_else(|| self.settled_tools.remove(use_id))
                         {
                             apply_claude_tool_result(&mut tool_item, block);
                             changes.push(ClaudeChange::Updated(tool_item));

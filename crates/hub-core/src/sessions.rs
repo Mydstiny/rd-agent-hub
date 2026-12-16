@@ -2577,12 +2577,14 @@ impl HubRuntime {
                 })
             }
             Err(err) => {
-                // Back exactly as it was: same place, same state; the caller shows the error.
+                // Back exactly as it was when it was claimed: same place, same state, same error. Not the
+                // state read before the awaits above — an automatic hand-over may have failed in between,
+                // and a `failed` entry put back as `queued` would be sent again without the user deciding.
                 let _ = self.db.release_queue_claim(
                     &params.sid,
                     &params.id,
-                    item.state,
-                    item.last_error.as_deref(),
+                    claimed.state,
+                    claimed.last_error.as_deref(),
                 );
                 let _ = self.refresh_bg_and_queue_count(&managed).await;
                 Err(err)
