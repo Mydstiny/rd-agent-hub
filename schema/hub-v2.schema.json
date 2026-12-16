@@ -7,6 +7,7 @@
     "approvalAnswerParams",
     "approvalPendingEvent",
     "approvalResolvedEvent",
+    "bgQueueMeta",
     "bgState",
     "bgUpdatedEvent",
     "blobBeginParams",
@@ -74,6 +75,7 @@
     "projectBrowseResult",
     "projectListResult",
     "questionAnswerParams",
+    "queuePromoteParams",
     "queueRemoveParams",
     "quota",
     "quotaReadParams",
@@ -115,6 +117,8 @@
     "textHelperSnapshotResult",
     "turn",
     "turnEvent",
+    "turnInterruptParams",
+    "turnInterruptResult",
     "turnSendParams",
     "turnSendResult",
     "usageUpdatedEvent",
@@ -129,6 +133,9 @@
     },
     "approvalResolvedEvent": {
       "$ref": "#/definitions/ApprovalResolvedEvent"
+    },
+    "bgQueueMeta": {
+      "$ref": "#/definitions/BgQueueMeta"
     },
     "bgState": {
       "$ref": "#/definitions/BgState"
@@ -331,6 +338,9 @@
     "questionAnswerParams": {
       "$ref": "#/definitions/QuestionAnswerParams"
     },
+    "queuePromoteParams": {
+      "$ref": "#/definitions/QueuePromoteParams"
+    },
     "queueRemoveParams": {
       "$ref": "#/definitions/QueueRemoveParams"
     },
@@ -453,6 +463,12 @@
     },
     "turnEvent": {
       "$ref": "#/definitions/TurnEvent"
+    },
+    "turnInterruptParams": {
+      "$ref": "#/definitions/TurnInterruptParams"
+    },
+    "turnInterruptResult": {
+      "$ref": "#/definitions/TurnInterruptResult"
     },
     "turnSendParams": {
       "$ref": "#/definitions/TurnSendParams"
@@ -628,6 +644,54 @@
         "ts": {
           "type": "integer",
           "format": "int64"
+        }
+      }
+    },
+    "BgQueueMeta": {
+      "description": "Extra facts about a Hub-queued message, keyed by queue id. Hubs with `HubFeatures.queueDispatchState` add them to the serialized `bg` object as `bg.queueMeta` (engine-native queue entries have none).",
+      "type": "object",
+      "required": [
+        "attachments",
+        "comments",
+        "id",
+        "refs",
+        "state"
+      ],
+      "properties": {
+        "attachments": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "comments": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "error": {
+          "description": "Error code of the last failed hand-over.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "op": {
+          "description": "`TurnSendParams.clientOp` of the send that queued it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "state": {
+          "$ref": "#/definitions/QueueItemState"
         }
       }
     },
@@ -2253,6 +2317,21 @@
         "gh": {
           "type": "boolean"
         },
+        "interruptByTurn": {
+          "description": "`turn.interrupt` takes the expected `turn` and answers with `TurnInterruptResult`; it fails with `CAPABILITY_UNAVAILABLE` instead of claiming a stop it cannot deliver.",
+          "default": false,
+          "type": "boolean"
+        },
+        "queueDispatchState": {
+          "description": "The Hub tracks dispatch state of its queue (`bg.queueMeta`: queued, dispatching, failed, unknown) and keeps a message until the engine accepted it.",
+          "default": false,
+          "type": "boolean"
+        },
+        "queuePromote": {
+          "description": "`queue.promote` is available: 「立即发送」 sends a queued message under its own id with its attachments, refs and comments. Older Hubs omit the field (= false).",
+          "default": false,
+          "type": "boolean"
+        },
         "textHelper": {
           "type": "boolean"
         }
@@ -2505,6 +2584,24 @@
           "type": "string"
         }
       }
+    },
+    "InterruptState": {
+      "oneOf": [
+        {
+          "description": "The engine was asked to stop. The real outcome is the turn's terminal status (`turn.completed`), or the session leaving `external` for a desktop session.",
+          "type": "string",
+          "enum": [
+            "requested"
+          ]
+        },
+        {
+          "description": "The targeted turn was already over (or another turn is running now); nothing was sent.",
+          "type": "string",
+          "enum": [
+            "ended"
+          ]
+        }
+      ]
     },
     "Item": {
       "type": "object",
@@ -3054,58 +3151,69 @@
     },
     "MethodName": {
       "description": "All RPC method names defined in Hub Protocol v2 (02-protocol.md section 8).",
-      "type": "string",
-      "enum": [
-        "hub.hello",
-        "blob.begin",
-        "hub.state",
-        "hub.setCap",
-        "op.read",
-        "device.renew",
-        "device.rename",
-        "harness.models",
-        "quota.read",
-        "project.list",
-        "project.browse",
-        "fs.list",
-        "fs.read",
-        "fs.search",
-        "session.list",
-        "session.read",
-        "session.watch",
-        "session.create",
-        "session.take",
-        "session.release",
-        "session.rename",
-        "session.archive",
-        "session.unarchive",
-        "session.fork",
-        "session.compact",
-        "session.config",
-        "session.handoff",
-        "session.agents",
-        "session.agentItems",
-        "session.artifacts",
-        "session.bg",
-        "session.bgStop",
-        "session.env",
-        "turn.send",
-        "turn.interrupt",
-        "queue.remove",
-        "approval.answer",
-        "question.answer",
-        "git.state",
-        "git.diff",
-        "git.draft",
-        "git.commit",
-        "git.push",
-        "git.pr",
-        "worktree.remove",
-        "checkpoint.list",
-        "checkpoint.restore",
-        "texthelper.bind",
-        "texthelper.snapshot",
-        "texthelper.release"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "hub.hello",
+            "blob.begin",
+            "hub.state",
+            "hub.setCap",
+            "op.read",
+            "device.renew",
+            "device.rename",
+            "harness.models",
+            "quota.read",
+            "project.list",
+            "project.browse",
+            "fs.list",
+            "fs.read",
+            "fs.search",
+            "session.list",
+            "session.read",
+            "session.watch",
+            "session.create",
+            "session.take",
+            "session.release",
+            "session.rename",
+            "session.archive",
+            "session.unarchive",
+            "session.fork",
+            "session.compact",
+            "session.config",
+            "session.handoff",
+            "session.agents",
+            "session.agentItems",
+            "session.artifacts",
+            "session.bg",
+            "session.bgStop",
+            "session.env",
+            "turn.send",
+            "turn.interrupt",
+            "queue.remove",
+            "approval.answer",
+            "question.answer",
+            "git.state",
+            "git.diff",
+            "git.draft",
+            "git.commit",
+            "git.push",
+            "git.pr",
+            "worktree.remove",
+            "checkpoint.list",
+            "checkpoint.restore",
+            "texthelper.bind",
+            "texthelper.snapshot",
+            "texthelper.release"
+          ]
+        },
+        {
+          "description": "Sends one Hub-queued message now under its original queue id, with its attachments, refs and comments. Optional: only Hubs whose `HubFeatures.queuePromote` is true accept it.",
+          "type": "string",
+          "enum": [
+            "queue.promote"
+          ]
+        }
       ]
     },
     "ModeInfo": {
@@ -3771,12 +3879,61 @@
         "cancelled"
       ]
     },
+    "QueueItemState": {
+      "description": "Dispatch state of one Hub-queued message.",
+      "oneOf": [
+        {
+          "description": "Waiting for the session to become idle.",
+          "type": "string",
+          "enum": [
+            "queued"
+          ]
+        },
+        {
+          "description": "Handed to the engine; removed once the engine accepted it.",
+          "type": "string",
+          "enum": [
+            "dispatching"
+          ]
+        },
+        {
+          "description": "The engine or the Hub refused it; it stays in place with `error` until the user sends or removes it.",
+          "type": "string",
+          "enum": [
+            "failed"
+          ]
+        },
+        {
+          "description": "The Hub restarted while it was being handed over, so whether the engine got it is unknown. It is never sent again on its own.",
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        }
+      ]
+    },
     "QueueMode": {
       "type": "string",
       "enum": [
         "hub",
         "native"
       ]
+    },
+    "QueuePromoteParams": {
+      "type": "object",
+      "required": [
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "id": {
+          "description": "Hub queue id from `bg.queue[].id`.",
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
     },
     "QueueRemoveParams": {
       "type": "object",
@@ -4806,6 +4963,15 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "maxBytes": {
+          "description": "Upper bound for the serialized items of one page. Older clients omit it and get the Hub's safe default, which keeps a page well under the 4 MiB WebSocket message limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
         "sid": {
           "type": "string"
         },
@@ -5610,6 +5776,41 @@
         }
       }
     },
+    "TurnInterruptParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        },
+        "turn": {
+          "description": "The turn the user meant to stop. When it is no longer the active turn the Hub interrupts nothing and answers `state: \"ended\"`. Older Hubs ignore it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TurnInterruptResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/InterruptState"
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "TurnSendParams": {
       "type": "object",
       "required": [
@@ -5618,6 +5819,13 @@
         "when"
       ],
       "properties": {
+        "clientOp": {
+          "description": "The client's operation id for this send. When the Hub queues the message it keeps this id next to the queue entry (`bg.queueMeta[].op`), so the client can match its pending row to the Hub entry even if `bg.updated` arrives before the RPC result. Older Hubs ignore it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "config": {
           "anyOf": [
             {

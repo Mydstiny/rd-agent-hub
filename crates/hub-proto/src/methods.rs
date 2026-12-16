@@ -104,6 +104,10 @@ pub enum MethodName {
     TurnInterrupt,
     #[serde(rename = "queue.remove")]
     QueueRemove,
+    /// Sends one Hub-queued message now under its original queue id, with its attachments, refs and
+    /// comments. Optional: only Hubs whose `HubFeatures.queuePromote` is true accept it.
+    #[serde(rename = "queue.promote")]
+    QueuePromote,
     #[serde(rename = "approval.answer")]
     ApprovalAnswer,
     #[serde(rename = "question.answer")]
@@ -172,6 +176,7 @@ impl MethodName {
         "turn.send",
         "turn.interrupt",
         "queue.remove",
+        "queue.promote",
         "approval.answer",
         "question.answer",
         "git.state",
@@ -209,6 +214,7 @@ impl MethodName {
                 | Self::TurnSend
                 | Self::TurnInterrupt
                 | Self::QueueRemove
+                | Self::QueuePromote
                 | Self::ApprovalAnswer
                 | Self::QuestionAnswer
                 | Self::GitDraft
@@ -626,6 +632,10 @@ pub struct SessionReadParams {
     pub limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<bool>,
+    /// Upper bound for the serialized items of one page. Older clients omit it and get the Hub's
+    /// safe default, which keeps a page well under the 4 MiB WebSocket message limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -814,6 +824,11 @@ pub struct TurnSendParams {
     pub when: SendWhen,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<SessionConfigPatch>,
+    /// The client's operation id for this send. When the Hub queues the message it keeps this id
+    /// next to the queue entry (`bg.queueMeta[].op`), so the client can match its pending row to the
+    /// Hub entry even if `bg.updated` arrives before the RPC result. Older Hubs ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -830,6 +845,42 @@ pub struct TurnSendResult {
 pub struct QueueRemoveParams {
     pub sid: String,
     pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuePromoteParams {
+    pub sid: String,
+    /// Hub queue id from `bg.queue[].id`.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnInterruptParams {
+    pub sid: String,
+    /// The turn the user meant to stop. When it is no longer the active turn the Hub interrupts
+    /// nothing and answers `state: "ended"`. Older Hubs ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InterruptState {
+    /// The engine was asked to stop. The real outcome is the turn's terminal status
+    /// (`turn.completed`), or the session leaving `external` for a desktop session.
+    Requested,
+    /// The targeted turn was already over (or another turn is running now); nothing was sent.
+    Ended,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnInterruptResult {
+    pub state: InterruptState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

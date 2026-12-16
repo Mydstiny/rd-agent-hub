@@ -50,14 +50,18 @@
 
   const flipParams = { duration: () => (reducedMotion() ? 0 : DUR.std), easing: EASE.out };
 
+  // "Running" rows come from the Hub, filtered over every session before paging and with the
+  // same predicate as `activeSessionsCount`, so the number on the pill matches the rows. The
+  // local filter is only a fallback for an older backend without `activeSessions`.
   let filteredSessions = $derived(
     sessionFilter === 'running'
-      ? snapshot.recentSessions.filter(
-          (s) =>
-            s.status === 'running' ||
-            s.status === 'awaiting_approval' ||
-            s.status === 'awaiting_input',
-        )
+      ? (snapshot.activeSessions ??
+          snapshot.recentSessions.filter(
+            (s) =>
+              s.status === 'running' ||
+              s.status === 'awaiting_approval' ||
+              s.status === 'awaiting_input',
+          ))
       : snapshot.recentSessions,
   );
 

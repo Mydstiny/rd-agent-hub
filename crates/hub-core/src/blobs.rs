@@ -4,8 +4,8 @@ use crate::pki::sha256_hex;
 use crate::storage::{BlobRow, Database, now_ms};
 use crate::worktree::dir_size_bytes;
 use hub_proto::{
-    BlobBeginParams, BlobBeginResult, BlobRef, ErrorCode, MAX_BLOB_DOWNLOAD_BYTES,
-    MAX_FILE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_BYTES,
+    BlobBeginParams, BlobBeginResult, BlobRef, ErrorCode, Item, ItemPayload,
+    MAX_BLOB_DOWNLOAD_BYTES, MAX_FILE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_BYTES,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -237,13 +237,45 @@ impl BlobStore {
         Ok(BlobRef::from(row))
     }
 
+    /// Images inside tool results (MCP screenshots, computer-use captures) are decoded by the adapters, which cannot
+    /// reach this store: they wait in a bounded in-process spool under their content hash, the same id a stored blob
+    /// gets. This moves one onto disk; `true` when the blob is in the store afterwards.
+    pub fn adopt_tool_image(&self, db: &Database, id: &str) -> bool {
+        if matches!(db.get_blob(id), Ok(Some(_))) {
+            return true;
+        }
+        let Some(spooled) = hub_adapters::tool_results::take_spooled_tool_image(id) else {
+            return false;
+        };
+        crate::git::store_internal_blob(self, db, &spooled.bytes, &spooled.mime, None).is_ok()
+    }
+
+    /// Persists the spooled images a timeline item refers to, so its references keep resolving after the spool
+    /// has moved on.
+    pub fn adopt_tool_images(&self, db: &Database, item: &Item) {
+        if let ItemPayload::Tool {
+            images: Some(images),
+            ..
+        } = &item.payload
+        {
+            for image in images {
+                self.adopt_tool_image(db, &image.id);
+            }
+        }
+    }
+
     pub fn get_blob(&self, db: &Database, id: &str) -> HubResult<(String, Vec<u8>)> {
         let sha = id.trim().to_ascii_lowercase();
         if !is_valid_sha256_hex(&sha) {
             return Err(HubError::protocol(ErrorCode::NotFound, "invalid blob id"));
         }
-        let Some(row) = db.get_blob(&sha)? else {
-            return Err(HubError::protocol(ErrorCode::NotFound, "blob not found"));
+        let row = match db.get_blob(&sha)? {
+            Some(row) => row,
+            // A screenshot a tool returned may still be waiting in the adapters' spool (see `adopt_tool_image`).
+            None if self.adopt_tool_image(db, &sha) => db
+                .get_blob(&sha)?
+                .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "blob not found"))?,
+            None => return Err(HubError::protocol(ErrorCode::NotFound, "blob not found")),
         };
         if row.size > MAX_BLOB_DOWNLOAD_BYTES as u64 {
             return Err(HubError::protocol(

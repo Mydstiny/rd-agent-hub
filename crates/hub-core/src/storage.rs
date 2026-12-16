@@ -75,6 +75,93 @@ pub struct QueueRow {
     pub device_id: String,
     pub input: SendInput,
     pub created_at: i64,
+    /// Dispatch state; a row leaves the table only after the engine accepted it (A04).
+    pub state: hub_proto::QueueItemState,
+    /// `TurnSendParams.clientOp` of the send that queued it.
+    pub client_op: Option<String>,
+    /// Error code of the last failed hand-over.
+    pub last_error: Option<String>,
+}
+
+/// Columns added to `queue` after v1 shipped. Added idempotently WITHOUT bumping `user_version`
+/// (like `SECONDARY_INDEXES_SQL`): an older Hub build still opens the database and ignores them.
+fn ensure_queue_dispatch_columns(conn: &Connection) -> HubResult<()> {
+    let mut have: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(queue)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for row in rows {
+            have.push(row?);
+        }
+    }
+    let wanted: [(&str, &str); 4] = [
+        (
+            "state",
+            "ALTER TABLE queue ADD COLUMN state TEXT NOT NULL DEFAULT 'queued'",
+        ),
+        ("client_op", "ALTER TABLE queue ADD COLUMN client_op TEXT"),
+        ("last_error", "ALTER TABLE queue ADD COLUMN last_error TEXT"),
+        (
+            "dispatch_started_at",
+            "ALTER TABLE queue ADD COLUMN dispatch_started_at INTEGER",
+        ),
+    ];
+    for (col, sql) in wanted {
+        if !have.iter().any(|c| c == col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    Ok(())
+}
+
+fn queue_state_from_db(s: &str) -> hub_proto::QueueItemState {
+    match s {
+        "dispatching" => hub_proto::QueueItemState::Dispatching,
+        "failed" => hub_proto::QueueItemState::Failed,
+        "unknown" => hub_proto::QueueItemState::Unknown,
+        _ => hub_proto::QueueItemState::Queued,
+    }
+}
+
+fn queue_state_to_db(s: hub_proto::QueueItemState) -> &'static str {
+    match s {
+        hub_proto::QueueItemState::Queued => "queued",
+        hub_proto::QueueItemState::Dispatching => "dispatching",
+        hub_proto::QueueItemState::Failed => "failed",
+        hub_proto::QueueItemState::Unknown => "unknown",
+    }
+}
+
+const QUEUE_ROW_COLUMNS: &str =
+    "id, sid, device_id, input_json, created_at, state, client_op, last_error";
+
+fn queue_row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<(QueueRow, String)> {
+    let input_json: String = r.get(3)?;
+    let state: String = r.get(5)?;
+    Ok((
+        QueueRow {
+            id: r.get(0)?,
+            sid: r.get(1)?,
+            device_id: r.get(2)?,
+            input: SendInput {
+                text: String::new(),
+                attachments: None,
+                refs: None,
+                comments: None,
+            },
+            created_at: r.get(4)?,
+            state: queue_state_from_db(&state),
+            client_op: r.get(6)?,
+            last_error: r.get(7)?,
+        },
+        input_json,
+    ))
+}
+
+fn finish_queue_row(parts: (QueueRow, String)) -> HubResult<QueueRow> {
+    let (mut row, input_json) = parts;
+    row.input = serde_json::from_str(&input_json)?;
+    Ok(row)
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +248,7 @@ impl Database {
             migrate_v1(&conn)?;
         }
         conn.execute_batch(SECONDARY_INDEXES_SQL)?;
+        ensure_queue_dispatch_columns(&conn)?;
 
         enforce_sqlite_sidecar_modes(path)?;
         let reader = open_reader_connection(path).map(|c| Arc::new(Mutex::new(c)));
@@ -804,45 +892,202 @@ impl Database {
 
     pub fn get_session(&self, sid: &str) -> HubResult<Option<SessionRow>> {
         let conn = self.conn.lock().unwrap();
-        let row = conn
-            .query_row(
-                "SELECT sid, harness, native_id, project_id, summary_json, archived
-                 FROM sessions WHERE sid = ?1",
-                [sid],
-                |r| {
-                    let harness_str: String = r.get(1)?;
-                    let summary_json: String = r.get(4)?;
-                    let archived = r.get::<_, i64>(5)? != 0;
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        harness_str,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        summary_json,
-                        archived,
-                    ))
-                },
-            )
-            .optional()?;
-        match row {
-            Some((sid, harness_str, native_id, project_id, summary_json, archived)) => {
-                let Some(harness) = decode_harness_id(&harness_str) else {
-                    return Ok(None);
-                };
-                let summary: SessionSummary = serde_json::from_str(&summary_json)?;
-                Ok(Some(SessionRow {
-                    sid,
-                    harness,
-                    native_id,
-                    project_id,
-                    summary,
-                    archived,
-                }))
-            }
-            None => Ok(None),
-        }
+        query_session_row(&conn, sid)
     }
 
+    /// One consistent `session.read` page: the session row, the page of items (bounded by both
+    /// `limit` and `max_item_bytes`), the turns the page refers to and the event high-water mark,
+    /// all read while holding the writer connection. Every item/turn write happens before the event
+    /// that announces it, so every event with `seq <= snapshot.seq` is already reflected here, and
+    /// every later event is strictly newer than this snapshot.
+    pub fn read_session_snapshot(
+        &self,
+        sid: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+        max_item_bytes: usize,
+        tail_only: bool,
+    ) -> HubResult<Option<SessionSnapshot>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let Some(row) = query_session_row(&tx, sid)? else {
+            return Ok(None);
+        };
+        let seq = tx
+            .query_row("SELECT value FROM meta WHERE key = 'event_seq'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+
+        let budget = max_item_bytes.max(1);
+        let mut raw_items: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let mut more = false;
+        {
+            let (sql, fetch) = if tail_only {
+                (
+                    "SELECT body_json FROM items WHERE sid = ?1 AND status = 'running' AND seq < ?2
+                     ORDER BY seq DESC LIMIT ?3",
+                    i64::MAX,
+                )
+            } else {
+                (
+                    "SELECT body_json FROM items WHERE sid = ?1 AND seq < ?2
+                     ORDER BY seq DESC LIMIT ?3",
+                    (limit.max(1) + 1) as i64,
+                )
+            };
+            let upper = before_seq
+                .filter(|_| !tail_only)
+                .map(|b| b.min(i64::MAX as u64) as i64)
+                .unwrap_or(i64::MAX);
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map(params![sid, upper, fetch], |r| r.get::<_, String>(0))?;
+            for raw in rows {
+                let raw = raw?;
+                let full_by_count = !tail_only && raw_items.len() >= limit.max(1);
+                // Always deliver at least one item so a single oversized item cannot stall paging.
+                let full_by_bytes = !raw_items.is_empty() && used + raw.len() > budget;
+                if full_by_count || full_by_bytes {
+                    more = !tail_only;
+                    break;
+                }
+                used += raw.len();
+                raw_items.push(raw);
+            }
+        }
+        raw_items.reverse();
+        let mut items: Vec<Item> = Vec::with_capacity(raw_items.len());
+        for raw in raw_items {
+            items.push(serde_json::from_str(&raw)?);
+        }
+
+        let all_turns = query_turns(&tx, sid)?;
+        let referenced: std::collections::HashSet<&str> =
+            items.iter().map(|i| i.turn.as_str()).collect();
+        let latest_page = before_seq.is_none() && !tail_only;
+        let turns: Vec<Turn> = if latest_page {
+            // The latest page also carries every newer turn (one may have started without items
+            // yet) and any running turn; older turns arrive with the page that refers to them.
+            let floor = all_turns
+                .iter()
+                .filter(|t| referenced.contains(t.id.as_str()))
+                .map(|t| t.index)
+                .min();
+            let tail_from = all_turns.len().saturating_sub(SNAPSHOT_TAIL_TURNS);
+            all_turns
+                .iter()
+                .enumerate()
+                .filter(|(pos, t)| {
+                    referenced.contains(t.id.as_str())
+                        || t.status == TurnStatus::Running
+                        || match floor {
+                            Some(f) => t.index >= f,
+                            None => *pos >= tail_from,
+                        }
+                })
+                .map(|(_, t)| t.clone())
+                .collect()
+        } else {
+            all_turns
+                .iter()
+                .filter(|t| {
+                    referenced.contains(t.id.as_str())
+                        || (tail_only && t.status == TurnStatus::Running)
+                })
+                .cloned()
+                .collect()
+        };
+        tx.commit()?;
+        Ok(Some(SessionSnapshot {
+            row,
+            turns,
+            items,
+            more,
+            seq,
+        }))
+    }
+}
+
+/// Turns returned with a latest page that has no items of its own.
+const SNAPSHOT_TAIL_TURNS: usize = 20;
+
+/// Result of [`Database::read_session_snapshot`].
+#[derive(Debug, Clone)]
+pub struct SessionSnapshot {
+    pub row: SessionRow,
+    pub turns: Vec<Turn>,
+    pub items: Vec<Item>,
+    pub more: bool,
+    pub seq: u64,
+}
+
+fn query_turns(conn: &Connection, sid: &str) -> HubResult<Vec<Turn>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, idx, started_at, ended_at, status, checkpoint
+         FROM turns WHERE sid = ?1 ORDER BY idx ASC",
+    )?;
+    let rows = stmt.query_map([sid], |r| {
+        let status_s: String = r.get(4)?;
+        Ok(Turn {
+            id: r.get(0)?,
+            index: r.get::<_, i64>(1)? as u32,
+            started_at: r.get(2)?,
+            ended_at: r.get(3)?,
+            status: decode_turn_status(&status_s),
+            checkpoint: r.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn query_session_row(conn: &Connection, sid: &str) -> HubResult<Option<SessionRow>> {
+    let row = conn
+        .query_row(
+            "SELECT sid, harness, native_id, project_id, summary_json, archived
+             FROM sessions WHERE sid = ?1",
+            [sid],
+            |r| {
+                let harness_str: String = r.get(1)?;
+                let summary_json: String = r.get(4)?;
+                let archived = r.get::<_, i64>(5)? != 0;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    harness_str,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    summary_json,
+                    archived,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((sid, harness_str, native_id, project_id, summary_json, archived)) => {
+            let Some(harness) = decode_harness_id(&harness_str) else {
+                return Ok(None);
+            };
+            let summary: SessionSummary = serde_json::from_str(&summary_json)?;
+            Ok(Some(SessionRow {
+                sid,
+                harness,
+                native_id,
+                project_id,
+                summary,
+                archived,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+impl Database {
     pub fn find_session_by_native(
         &self,
         harness: HarnessId,
@@ -1186,92 +1431,172 @@ impl Database {
         device_id: &str,
         input: &SendInput,
         created_at: i64,
+        client_op: Option<&str>,
     ) -> HubResult<()> {
         let conn = self.conn.lock().unwrap();
         let input_json = serde_json::to_string(input)?;
         conn.execute(
-            "INSERT INTO queue (id, sid, device_id, input_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, sid, device_id, input_json, created_at],
+            "INSERT INTO queue (id, sid, device_id, input_json, created_at, state, client_op)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6)",
+            params![id, sid, device_id, input_json, created_at, client_op],
         )?;
         Ok(())
     }
 
     pub fn list_queue(&self, sid: &str) -> HubResult<Vec<QueueRow>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, sid, device_id, input_json, created_at
-             FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map([sid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {QUEUE_ROW_COLUMNS}
+             FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC"
+        ))?;
+        let rows = stmt.query_map([sid], queue_row_from_sql)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, sid, device_id, input_json, created_at) = row?;
-            let input: SendInput = serde_json::from_str(&input_json)?;
-            out.push(QueueRow {
-                id,
-                sid,
-                device_id,
-                input,
-                created_at,
-            });
+            out.push(finish_queue_row(row?)?);
         }
         Ok(out)
     }
 
-    pub fn pop_oldest_queue(&self, sid: &str) -> HubResult<Option<QueueRow>> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let row = tx
+    pub fn get_queue_item(&self, sid: &str, id: &str) -> HubResult<Option<QueueRow>> {
+        let conn = self.conn.lock().unwrap();
+        let parts = conn
             .query_row(
-                "SELECT id, sid, device_id, input_json, created_at
-                 FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1",
-                [sid],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                },
+                &format!("SELECT {QUEUE_ROW_COLUMNS} FROM queue WHERE sid = ?1 AND id = ?2"),
+                params![sid, id],
+                queue_row_from_sql,
             )
             .optional()?;
-        match row {
-            Some((id, sid, device_id, input_json, created_at)) => {
-                tx.execute("DELETE FROM queue WHERE id = ?1", [&id])?;
-                tx.commit()?;
-                let input: SendInput = serde_json::from_str(&input_json)?;
-                Ok(Some(QueueRow {
-                    id,
-                    sid,
-                    device_id,
-                    input,
-                    created_at,
-                }))
-            }
-            None => {
-                tx.commit()?;
-                Ok(None)
-            }
-        }
+        parts.map(finish_queue_row).transpose()
     }
 
+    /// Claims the head of the session's queue for dispatch: marks it `dispatching` and returns it, keeping
+    /// the row (and its full input) in place until `settle_queue_dispatched` or `release_queue_claim`.
+    /// Returns `None` when the queue is empty or its head is not `queued` (being sent, failed or
+    /// unknown): the queue never skips ahead of a message the user still has to decide about.
+    pub fn claim_next_queue(&self, sid: &str) -> HubResult<Option<QueueRow>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parts = tx
+            .query_row(
+                &format!(
+                    "SELECT {QUEUE_ROW_COLUMNS}
+                     FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1"
+                ),
+                [sid],
+                queue_row_from_sql,
+            )
+            .optional()?;
+        let Some(parts) = parts else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if parts.0.state != hub_proto::QueueItemState::Queued {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE queue SET state = 'dispatching', dispatch_started_at = ?2 WHERE id = ?1",
+            params![parts.0.id, now_ms()],
+        )?;
+        tx.commit()?;
+        let mut row = finish_queue_row(parts)?;
+        row.state = hub_proto::QueueItemState::Dispatching;
+        Ok(Some(row))
+    }
+
+    /// Claims one specific queue entry (「立即发送」). Entries already being sent are refused (`None`);
+    /// failed and unknown ones can be claimed because the user asks for them explicitly.
+    pub fn claim_queue_item(&self, sid: &str, id: &str) -> HubResult<Option<QueueRow>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parts = tx
+            .query_row(
+                &format!("SELECT {QUEUE_ROW_COLUMNS} FROM queue WHERE sid = ?1 AND id = ?2"),
+                params![sid, id],
+                queue_row_from_sql,
+            )
+            .optional()?;
+        let Some(parts) = parts else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if parts.0.state == hub_proto::QueueItemState::Dispatching {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE queue SET state = 'dispatching', dispatch_started_at = ?2 WHERE id = ?1",
+            params![parts.0.id, now_ms()],
+        )?;
+        tx.commit()?;
+        let mut row = finish_queue_row(parts)?;
+        row.state = hub_proto::QueueItemState::Dispatching;
+        Ok(Some(row))
+    }
+
+    /// The engine accepted a claimed entry: it leaves the queue now, and only now.
+    pub fn settle_queue_dispatched(&self, sid: &str, id: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM queue WHERE sid = ?1 AND id = ?2 AND state = 'dispatching'",
+            params![sid, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Puts a claimed entry back where it was (its `created_at` / rowid order never changed), as
+    /// `queued` to be retried or `failed` with the error code until the user acts.
+    pub fn release_queue_claim(
+        &self,
+        sid: &str,
+        id: &str,
+        state: hub_proto::QueueItemState,
+        error: Option<&str>,
+    ) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE queue SET state = ?3, last_error = ?4, dispatch_started_at = NULL
+             WHERE sid = ?1 AND id = ?2 AND state = 'dispatching'",
+            params![sid, id, queue_state_to_db(state), error],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// After an unclean stop, entries still `dispatching` may or may not have reached the engine.
+    /// They become `unknown`: kept with their full input and never re-sent automatically, so a
+    /// message runs at most once. Call only from the daemon holding the instance lock.
+    pub fn recover_inflight_queue(&self) -> HubResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE queue SET state = 'unknown', last_error = 'QUEUE_DISPATCH_UNKNOWN',
+             dispatch_started_at = NULL WHERE state = 'dispatching'",
+            [],
+        )?;
+        Ok(n)
+    }
+
+    /// Removes a queue entry unless it is being handed to the engine right now (`Err(SessionBusy)`).
     pub fn remove_queue_item(&self, sid: &str, id: &str) -> HubResult<bool> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
-            "DELETE FROM queue WHERE sid = ?1 AND id = ?2",
+            "DELETE FROM queue WHERE sid = ?1 AND id = ?2 AND state != 'dispatching'",
             params![sid, id],
         )?;
+        if n == 0 {
+            let dispatching: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM queue WHERE sid = ?1 AND id = ?2 AND state = 'dispatching'",
+                    params![sid, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if dispatching.is_some() {
+                return Err(HubError::protocol(
+                    hub_proto::ErrorCode::SessionBusy,
+                    "queued message is being sent right now",
+                ));
+            }
+        }
         Ok(n > 0)
     }
 

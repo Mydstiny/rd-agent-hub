@@ -80,8 +80,9 @@ pub fn generate_typescript_defs() -> String {
   'session.bgStop': SessionBgStopParams;
   'session.env': SidParams;
   'turn.send': TurnSendParams;
-  'turn.interrupt': SidParams;
+  'turn.interrupt': TurnInterruptParams;
   'queue.remove': QueueRemoveParams;
+  'queue.promote': QueuePromoteParams;
   'approval.answer': ApprovalAnswerParams;
   'question.answer': QuestionAnswerParams;
   'git.state': SidParams;
@@ -133,8 +134,9 @@ export interface RpcResultMap {
   'session.bgStop': Record<string, never>;
   'session.env': SessionEnvResult;
   'turn.send': TurnSendResult;
-  'turn.interrupt': Record<string, never>;
+  'turn.interrupt': TurnInterruptResult;
   'queue.remove': Record<string, never>;
+  'queue.promote': TurnSendResult;
   'approval.answer': StateResult;
   'question.answer': StateResult;
   'git.state': GitStateResult;

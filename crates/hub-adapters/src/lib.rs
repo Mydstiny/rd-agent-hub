@@ -9,6 +9,8 @@ pub mod line_reader;
 pub mod pi;
 pub mod proc;
 pub mod testing;
+pub mod tool_results;
+pub mod watch;
 
 use async_trait::async_trait;
 use hub_proto::{

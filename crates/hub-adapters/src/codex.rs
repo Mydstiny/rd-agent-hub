@@ -7,6 +7,8 @@ use crate::common::{
     make_id, now_ms, probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head,
     run_cli_oneshot, stable_id, watch_path_changes,
 };
+use crate::tool_results::{SplitToolResult, bounded_tool_output, split_tool_result};
+use crate::watch::WatchEmitter;
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
     ConfigPatch, EnvSnapshot, EventSink, ExternalActivity, HarnessAdapter, HistoryPage, ItemRef,
@@ -1033,10 +1035,11 @@ impl HarnessAdapter for CodexAdapter {
         let (tx, mut rx) = oneshot::channel();
         tokio::spawn(async move {
             let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            let mut seen_ids = HashSet::new();
             let mut sig = None;
-            let mut cursor = IncrementalJsonlCursor::new(path.clone());
-            let mut all_lines: Vec<Value> = Vec::new();
+            // Compressed rollouts are archived and rarely change: re-parse on a new signature,
+            // but still push by content version so a later result is never dropped (B14).
+            let mut zst_emitter = WatchEmitter::new();
+            let mut watch = CodexRolloutWatch::new(path.clone(), &native_owned);
 
             loop {
                 if is_compressed {
@@ -1044,24 +1047,12 @@ impl HarnessAdapter for CodexAdapter {
                         && let Ok(items) = parse_codex_rollout_items(&path, &native_owned)
                     {
                         for item in items {
-                            if seen_ids.insert(item.id.clone()) {
-                                let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                            }
+                            zst_emitter.push(&sink, item);
                         }
                     }
-                } else if let Ok((new_vals, was_reset)) = cursor.poll_new_values() {
-                    if was_reset {
-                        all_lines.clear();
-                        seen_ids.clear();
-                    }
-                    if !new_vals.is_empty() || was_reset {
-                        all_lines.extend(new_vals);
-                        let items = parse_codex_rollout_entries(&all_lines, &native_owned);
-                        for item in items {
-                            if seen_ids.insert(item.id.clone()) {
-                                let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                            }
-                        }
+                } else {
+                    for ev in watch.poll() {
+                        let _ = sink.send(ev);
                     }
                 }
                 tokio::select! {
@@ -2648,11 +2639,29 @@ fn convert_codex_item(
                 format!("mcp__{server}__{tool}")
             };
             let class = classify_tool(&full_name, Some(server));
-            let output = raw.get("result").map(|r| ToolOutput {
-                text: r.to_string(),
-                truncated: false,
-                blob: None,
-            });
+            // B15: text parts joined and capped, screenshots split into `images` references,
+            // instead of the whole result (base64 included) as one JSON string.
+            let mut split = raw
+                .get("result")
+                .filter(|r| !r.is_null())
+                .map(split_tool_result)
+                .unwrap_or_default();
+            if split.output.is_none()
+                && let Some(msg) = raw.get("error").and_then(|e| {
+                    e.get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| e.as_str())
+                })
+            {
+                split.output = bounded_tool_output(msg);
+            }
+            let status = if split.is_error && status == ItemStatus::Done {
+                ItemStatus::Failed
+            } else {
+                status
+            };
+            let output = split.output;
+            let images = split.images;
             vec![Item {
                 id,
                 turn: turn_id.to_string(),
@@ -2673,7 +2682,7 @@ fn convert_codex_item(
                             duration_ms: Some(d),
                             ..ToolStats::default()
                         }),
-                    images: None,
+                    images,
                 },
             }]
         }
@@ -3422,20 +3431,180 @@ pub fn parse_codex_rollout_items(path: &Path, native_id: &str) -> AdapterResult<
 
 /// Parses Codex rollout JSONL entries into Items, preserving native `id`/`call_id` so spectated
 /// and managed timelines produce identical `item.id` values with zero duplicates (`P2-05`).
+///
+/// History view: a call whose output never arrived is shown as done, as before.
 pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item> {
-    let mut items = Vec::new();
-    let mut seq = 0u64;
-    let mut turn_idx = 0u32;
-    // 每行自带的时间；没有时沿用上一行，保证同一份记录每次解析出的条目完全一致。
-    let mut last_ts = 0i64;
-    let mut call_index: HashMap<String, usize> = HashMap::new();
+    let mut parser = CodexRolloutParser::new(native_id);
+    let mut items: Vec<Item> = Vec::new();
+    let mut pos_by_id: HashMap<String, usize> = HashMap::new();
+    let mut apply = |items: &mut Vec<Item>, change: RolloutChange| match change {
+        RolloutChange::New(item) => {
+            if matches!(item.payload, ItemPayload::Tool { .. }) {
+                pos_by_id.insert(item.id.clone(), items.len());
+            }
+            items.push(item);
+        }
+        RolloutChange::Updated(item) => {
+            if let Some(&i) = pos_by_id.get(&item.id) {
+                items[i] = item;
+            }
+        }
+    };
+    for v in lines {
+        for change in parser.push(v) {
+            apply(&mut items, change);
+        }
+    }
+    for item in parser.close_open_calls(ItemStatus::Done) {
+        apply(&mut items, RolloutChange::Updated(item));
+    }
+    items
+}
 
-    for (line_idx, v) in lines.iter().enumerate() {
+/// Spectate state for one plain rollout file (C04): the cursor keeps the byte offset and any
+/// incomplete trailing line, the parser keeps its counters and open calls, the emitter keeps the
+/// last pushed version per item. Only a replaced or truncated file starts over.
+pub(crate) struct CodexRolloutWatch {
+    path: PathBuf,
+    native_id: String,
+    cursor: IncrementalJsonlCursor,
+    parser: CodexRolloutParser,
+    emitter: WatchEmitter,
+    primed: bool,
+}
+
+impl CodexRolloutWatch {
+    pub(crate) fn new(path: PathBuf, native_id: &str) -> Self {
+        Self {
+            cursor: IncrementalJsonlCursor::new(path.clone()),
+            path,
+            native_id: native_id.to_string(),
+            parser: CodexRolloutParser::new(native_id),
+            emitter: WatchEmitter::new(),
+            primed: false,
+        }
+    }
+
+    /// Reads only what was appended since the last poll and returns the events to push.
+    pub(crate) fn poll(&mut self) -> Vec<AdapterEvent> {
+        let Ok((values, was_reset)) = self.cursor.poll_new_values() else {
+            return Vec::new();
+        };
+        if was_reset {
+            self.parser = CodexRolloutParser::new(&self.native_id);
+            self.emitter.clear();
+        }
+        // Coalesce per poll: a call and its result read together go out once, as the result.
+        let mut batch: Vec<Item> = Vec::new();
+        let mut pos: HashMap<String, usize> = HashMap::new();
+        let mut take = |item: Item, batch: &mut Vec<Item>| match pos.get(&item.id) {
+            Some(&i) => batch[i] = item,
+            None => {
+                pos.insert(item.id.clone(), batch.len());
+                batch.push(item);
+            }
+        };
+        for v in &values {
+            for change in self.parser.push(v) {
+                let (RolloutChange::New(item) | RolloutChange::Updated(item)) = change;
+                take(item, &mut batch);
+            }
+        }
+        if !self.primed {
+            self.primed = true;
+            // Opening an idle session: a call left without output is not still running.
+            if !is_file_recently_modified(&self.path, EXTERNAL_ACTIVITY_WINDOW) {
+                for item in self.parser.close_open_calls(ItemStatus::Done) {
+                    take(item, &mut batch);
+                }
+            }
+        }
+        batch
+            .into_iter()
+            .filter_map(|item| self.emitter.event_for(item))
+            .collect()
+    }
+}
+
+/// What one rollout line did to the timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RolloutChange {
+    New(Item),
+    /// A later version of an item already reported (a tool call's result or end).
+    Updated(Item),
+}
+
+/// Incremental Codex rollout parser: feed lines as they are appended, keep only the counters and
+/// the tool calls still waiting for output (C04). Produces exactly the items a whole-file parse
+/// produces, whatever the chunking.
+pub(crate) struct CodexRolloutParser {
+    native_id: String,
+    line_idx: usize,
+    seq: u64,
+    turn_idx: u32,
+    // 每行自带的时间；没有时沿用上一行，保证同一份记录每次解析出的条目完全一致。
+    last_ts: i64,
+    /// Tool calls without output yet, by `call_id` (B14).
+    open_calls: HashMap<String, Item>,
+}
+
+impl CodexRolloutParser {
+    pub(crate) fn new(native_id: &str) -> Self {
+        Self {
+            native_id: native_id.to_string(),
+            line_idx: 0,
+            seq: 0,
+            turn_idx: 0,
+            last_ts: 0,
+            open_calls: HashMap::new(),
+        }
+    }
+
+    /// Ends every call still waiting for output and returns their final versions.
+    pub(crate) fn close_open_calls(&mut self, status: ItemStatus) -> Vec<Item> {
+        let mut closed: Vec<Item> = self
+            .open_calls
+            .drain()
+            .map(|(_, mut item)| {
+                item.status = status;
+                item
+            })
+            .collect();
+        closed.sort_by_key(|i| i.seq);
+        closed
+    }
+
+    pub(crate) fn push(&mut self, v: &Value) -> Vec<RolloutChange> {
+        let line_idx = self.line_idx;
+        self.line_idx += 1;
+        let mut changes = Vec::new();
+        if v.get("type").and_then(Value::as_str) == Some("event_msg") {
+            // The turn ended: calls that never got output are over too.
+            let status = match v.pointer("/payload/type").and_then(Value::as_str) {
+                Some("task_complete") => Some(ItemStatus::Done),
+                Some("turn_aborted") => Some(ItemStatus::Cancelled),
+                _ => None,
+            };
+            if let Some(status) = status {
+                changes.extend(
+                    self.close_open_calls(status)
+                        .into_iter()
+                        .map(RolloutChange::Updated),
+                );
+            }
+            return changes;
+        }
+        self.push_response_item(v, line_idx, &mut changes);
+        changes
+    }
+
+    fn push_response_item(&mut self, v: &Value, line_idx: usize, changes: &mut Vec<RolloutChange>) {
+        let native_id = self.native_id.as_str();
         if v.get("type").and_then(Value::as_str) != Some("response_item") {
-            continue;
+            return;
         }
         let Some(p) = v.get("payload") else {
-            continue;
+            return;
         };
         let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
         if let Some(line_ts) = v
@@ -3443,9 +3612,9 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
             .and_then(Value::as_str)
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         {
-            last_ts = line_ts.timestamp_millis();
+            self.last_ts = line_ts.timestamp_millis();
         }
-        let ts = last_ts;
+        let ts = self.last_ts;
         let native_item_id = p
             .get("id")
             .or_else(|| p.get("call_id"))
@@ -3459,19 +3628,25 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                 let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                 let text = extract_codex_message_text(p).unwrap_or_default();
                 if text.is_empty() {
-                    continue;
+                    return;
                 }
                 if role == "user" {
                     // Codex 把 AGENTS.md、环境信息、目标提醒等上下文也写成 user 消息；它们不是用户说的话。
                     if is_codex_injected_user_message(p, &text) {
-                        continue;
+                        return;
                     }
-                    turn_idx += 1;
-                    seq += 1;
-                    items.push(Item {
+                    // A new turn: calls the previous one left without output are over.
+                    changes.extend(
+                        self.close_open_calls(ItemStatus::Done)
+                            .into_iter()
+                            .map(RolloutChange::Updated),
+                    );
+                    self.turn_idx += 1;
+                    self.seq += 1;
+                    changes.push(RolloutChange::New(Item {
                         id: native_item_id,
-                        turn: format!("turn_{turn_idx}"),
-                        seq,
+                        turn: format!("turn_{}", self.turn_idx),
+                        seq: self.seq,
                         ts,
                         status: ItemStatus::Done,
                         agent: None,
@@ -3482,18 +3657,18 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                             via: UserVia::Desktop,
                             device: None,
                         },
-                    });
+                    }));
                 } else if role == "assistant" {
-                    seq += 1;
-                    items.push(Item {
+                    self.seq += 1;
+                    changes.push(RolloutChange::New(Item {
                         id: native_item_id,
-                        turn: format!("turn_{}", turn_idx.max(1)),
-                        seq,
+                        turn: format!("turn_{}", self.turn_idx.max(1)),
+                        seq: self.seq,
                         ts,
                         status: ItemStatus::Done,
                         agent: None,
                         payload: ItemPayload::Assistant { text },
-                    });
+                    }));
                 }
             }
             "reasoning" => {
@@ -3510,16 +3685,16 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                     })
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    seq += 1;
-                    items.push(Item {
+                    self.seq += 1;
+                    changes.push(RolloutChange::New(Item {
                         id: native_item_id,
-                        turn: format!("turn_{}", turn_idx.max(1)),
-                        seq,
+                        turn: format!("turn_{}", self.turn_idx.max(1)),
+                        seq: self.seq,
                         ts,
                         status: ItemStatus::Done,
                         agent: None,
                         payload: ItemPayload::Reasoning { text },
-                    });
+                    }));
                 }
             }
             "function_call" | "custom_tool_call" => {
@@ -3546,16 +3721,23 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                     classify_tool(base_name, namespace)
                 };
                 let target = codex_call_target(p);
-                if let Some(call_id) = p.get("call_id").and_then(Value::as_str) {
-                    call_index.insert(call_id.to_string(), items.len());
-                }
-                seq += 1;
-                items.push(Item {
+                let call_id = p
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                self.seq += 1;
+                let item = Item {
                     id: native_item_id,
-                    turn: format!("turn_{}", turn_idx.max(1)),
-                    seq,
+                    turn: format!("turn_{}", self.turn_idx.max(1)),
+                    seq: self.seq,
                     ts,
-                    status: ItemStatus::Done,
+                    // Started, not finished: the output line (or the turn's end) settles it.
+                    // A call without a call_id can never get output, so it is final as written.
+                    status: if call_id.is_some() {
+                        ItemStatus::Running
+                    } else {
+                        ItemStatus::Done
+                    },
                     agent: None,
                     payload: ItemPayload::Tool {
                         category: class.category,
@@ -3566,30 +3748,48 @@ pub fn parse_codex_rollout_entries(lines: &[Value], native_id: &str) -> Vec<Item
                         stats: None,
                         images: None,
                     },
-                });
+                };
+                if let Some(call_id) = call_id {
+                    self.open_calls.insert(call_id.to_string(), item.clone());
+                }
+                changes.push(RolloutChange::New(item));
             }
             "function_call_output" | "custom_tool_call_output" => {
-                let Some(idx) = p
+                let Some(mut item) = p
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .and_then(|c| call_index.get(c).copied())
+                    .and_then(|c| self.open_calls.remove(c))
                 else {
-                    continue;
+                    return;
                 };
-                if let Some(text) = codex_call_output_text(p)
-                    && let Some(Item {
-                        payload: ItemPayload::Tool { output, .. },
-                        ..
-                    }) = items.get_mut(idx)
+                let result = codex_call_result(p);
+                let exit_code = codex_call_exit_code(p);
+                item.status = if result.is_error || exit_code.is_some_and(|c| c != 0) {
+                    ItemStatus::Failed
+                } else {
+                    ItemStatus::Done
+                };
+                if let ItemPayload::Tool {
+                    output,
+                    images,
+                    stats,
+                    ..
+                } = &mut item.payload
                 {
-                    *output = Some(text);
+                    *output = result.output;
+                    *images = result.images;
+                    if exit_code.is_some() {
+                        *stats = Some(ToolStats {
+                            exit_code,
+                            ..ToolStats::default()
+                        });
+                    }
                 }
+                changes.push(RolloutChange::Updated(item));
             }
             _ => {}
         }
     }
-
-    items
 }
 
 /// Newest `state_<n>.sqlite` in the Codex home (the thread index Codex Desktop and the CLI share).
@@ -3740,33 +3940,41 @@ fn codex_token_count_usage(p: &Value) -> Option<SessionUsage> {
     })
 }
 
-/// 工具输出：`output` 可能是字符串，也可能是 `[{type:"input_text", text}]` 片段数组。
-/// 只留前 16 KB，超出时标记截断（完整内容仍在电脑上的记录里）。
-fn codex_call_output_text(p: &Value) -> Option<ToolOutput> {
-    const MAX_BYTES: usize = 16 * 1024;
-    let text = match p.get("output")? {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|x| x.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => return None,
-    };
-    let text = text.trim_end();
-    if text.is_empty() {
-        return None;
+/// 工具输出：`output` 可能是字符串，也可能是 `[{type:"input_text", text}, {type:"input_image", …}]`
+/// 片段数组（截图类工具）。文字只留前 16 KB，超出时标记截断（完整内容仍在电脑上的记录里）；
+/// 图片拆成 `images` 引用，不再混进文字（B15）。
+fn codex_call_result(p: &Value) -> SplitToolResult {
+    match p.get("output") {
+        Some(Value::String(s)) => SplitToolResult {
+            output: bounded_tool_output(s),
+            ..SplitToolResult::default()
+        },
+        Some(v @ (Value::Array(_) | Value::Object(_))) => split_tool_result(v),
+        _ => SplitToolResult::default(),
     }
-    let truncated = text.len() > MAX_BYTES;
-    let mut end = text.len().min(MAX_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
+}
+
+/// Exit code a shell-style call reported in its output, when it says so:
+/// `Process exited with code N` / `Exit code: N` in the header lines, or the older JSON
+/// `{"output": "...", "metadata": {"exit_code": N}}` string.
+fn codex_call_exit_code(p: &Value) -> Option<i32> {
+    let s = p.get("output").and_then(Value::as_str)?;
+    if s.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(s)
+        && let Some(code) = v.pointer("/metadata/exit_code").and_then(Value::as_i64)
+    {
+        return Some(code as i32);
     }
-    Some(ToolOutput {
-        text: text[..end].to_string(),
-        truncated,
-        blob: None,
-    })
+    for line in s.lines().take(6) {
+        let line = line.trim();
+        let rest = line
+            .strip_prefix("Process exited with code ")
+            .or_else(|| line.strip_prefix("Exit code: "));
+        if let Some(code) = rest.and_then(|r| r.trim().parse::<i32>().ok()) {
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// 从记录里的一次工具调用取出给人看的目标：命令、路径或查询词。
@@ -4543,5 +4751,209 @@ mod account_switch_tests {
         let q = adapter.quota().await.unwrap().quota;
         assert!(q.windows.is_empty(), "stale quota of the previous account: {q:?}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod rollout_watch_tests {
+    //! B14 / C04 / B15: the watch path tails a rollout incrementally and pushes every new
+    //! version of a tool call (start, result, failure) under its one id.
+    use super::*;
+    use base64::Engine as _;
+    use std::io::Write;
+
+    fn line(v: Value) -> String {
+        format!("{v}\n")
+    }
+
+    fn png_data_url(tag: &str) -> String {
+        let mut b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        b.extend_from_slice(&4u32.to_be_bytes());
+        b.extend_from_slice(&2u32.to_be_bytes());
+        b.extend_from_slice(tag.as_bytes());
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(b)
+        )
+    }
+
+    /// A multi-turn rollout: commands that succeed and fail, a screenshot tool, an aborted turn.
+    fn history(rounds: usize) -> String {
+        let mut s = String::new();
+        for r in 0..rounds {
+            let ts = |sec: usize| format!("2026-12-16T10:{:02}:{:02}.000Z", r % 60, sec);
+            let ri = |payload: Value, sec: usize| {
+                line(json!({"timestamp": ts(sec), "type": "response_item", "payload": payload}))
+            };
+            s += &ri(json!({"type":"message","role":"user","id":format!("u{r}"),
+                "content":[{"type":"input_text","text":format!("第 {r} 轮：检查构建")}]}), 0);
+            s += &ri(json!({"type":"reasoning","id":format!("rs{r}"),
+                "summary":[{"type":"summary_text","text":"先看看目录"}]}), 1);
+            s += &ri(json!({"type":"function_call","name":"exec_command","call_id":format!("ok{r}"),
+                "arguments": json!({"cmd": format!("ls -la dir{r}")}).to_string()}), 2);
+            s += &ri(json!({"type":"function_call_output","call_id":format!("ok{r}"),
+                "output":"Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nfile.txt"}), 3);
+            s += &ri(json!({"type":"custom_tool_call","name":"js","namespace":"mcp__cua_repl",
+                "call_id":format!("shot{r}"),"input":"await tools.screenshot()"}), 4);
+            s += &ri(json!({"type":"custom_tool_call_output","call_id":format!("shot{r}"),
+                "output":[{"type":"input_text","text":"截图完成"},
+                          {"type":"input_image","image_url": png_data_url(&format!("r{r}"))}]}), 5);
+            s += &ri(json!({"type":"function_call","name":"exec_command","call_id":format!("bad{r}"),
+                "arguments": json!({"cmd":"cargo build"}).to_string()}), 6);
+            s += &ri(json!({"type":"function_call_output","call_id":format!("bad{r}"),
+                "output":"Process exited with code 101\nOutput:\nerror[E0425]"}), 7);
+            s += &ri(json!({"type":"message","role":"assistant","id":format!("a{r}"),
+                "content":[{"type":"output_text","text":"构建失败，原因如下"}]}), 8);
+            s += &line(json!({"timestamp": ts(9), "type":"event_msg","payload":{"type":"task_complete"}}));
+            s += &ri(json!({"type":"function_call","name":"exec_command","call_id":format!("cut{r}"),
+                "arguments": json!({"cmd":"sleep 100"}).to_string()}), 10);
+            s += &line(json!({"timestamp": ts(11), "type":"event_msg","payload":{"type":"turn_aborted"}}));
+        }
+        s
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rdhub-cdx-watch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("rollout-2026-12-16T10-00-00-n.jsonl")
+    }
+
+    /// Appends `text` in `chunks` byte slices (splitting lines and UTF-8 characters), polling
+    /// after each; returns the final timeline (first-seen order, latest version per id) and the
+    /// number of events pushed.
+    fn run_watch(text: &str, chunks: usize, tag: &str) -> (Vec<Item>, usize) {
+        let path = temp_path(tag);
+        std::fs::write(&path, "").unwrap();
+        let mut watch = CodexRolloutWatch::new(path.clone(), "n");
+        let bytes = text.as_bytes();
+        let step = bytes.len().div_ceil(chunks).max(1);
+        let mut order: Vec<String> = Vec::new();
+        let mut latest: HashMap<String, Item> = HashMap::new();
+        let mut events = 0usize;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for piece in bytes.chunks(step) {
+            file.write_all(piece).unwrap();
+            file.flush().unwrap();
+            for ev in watch.poll() {
+                events += 1;
+                let item = match ev {
+                    AdapterEvent::ItemStarted { item } | AdapterEvent::ItemCompleted { item } => item,
+                    other => panic!("unexpected {other:?}"),
+                };
+                if !latest.contains_key(&item.id) {
+                    order.push(item.id.clone());
+                }
+                latest.insert(item.id.clone(), item);
+            }
+        }
+        // A quiet poll pushes nothing new.
+        assert!(watch.poll().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        (
+            order.into_iter().map(|id| latest.remove(&id).unwrap()).collect(),
+            events,
+        )
+    }
+
+    fn tool_of(items: &[Item], id: &str) -> Item {
+        items.iter().find(|i| i.id == id).cloned().unwrap()
+    }
+
+    #[test]
+    fn chunked_appends_match_whole_file_parse() {
+        let text = history(12);
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let batch = parse_codex_rollout_entries(&lines, "n");
+        let (one, _) = run_watch(&text, 1, "1");
+        let (ten, _) = run_watch(&text, 10, "10");
+        let (thousand, _) = run_watch(&text, 1000, "1000");
+        assert_eq!(one, batch);
+        assert_eq!(ten, batch);
+        assert_eq!(thousand, batch);
+
+        // One item per call id, with its settled state.
+        let ok = tool_of(&batch, "ok3");
+        assert_eq!(ok.status, ItemStatus::Done);
+        let bad = tool_of(&batch, "bad3");
+        assert_eq!(bad.status, ItemStatus::Failed);
+        let ItemPayload::Tool { stats, output, .. } = &bad.payload else { panic!() };
+        assert_eq!(stats.as_ref().unwrap().exit_code, Some(101));
+        assert!(output.as_ref().unwrap().text.contains("E0425"));
+        assert_eq!(tool_of(&batch, "cut3").status, ItemStatus::Cancelled);
+        let shot = tool_of(&batch, "shot3");
+        let ItemPayload::Tool { output, images, .. } = &shot.payload else { panic!() };
+        assert_eq!(output.as_ref().unwrap().text, "截图完成");
+        let img = &images.as_ref().unwrap()[0];
+        assert_eq!((img.mime.as_str(), img.width, img.height), ("image/png", Some(4), Some(2)));
+        assert_eq!(batch.iter().filter(|i| i.id == "shot3").count(), 1);
+    }
+
+    #[test]
+    fn late_result_updates_the_same_call() {
+        let path = temp_path("late");
+        let call = line(json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"make\"}"}}));
+        let out = line(json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"c1","output":"Process exited with code 0\nOutput:\nbuilt"}}));
+        std::fs::write(&path, &call).unwrap();
+        let mut watch = CodexRolloutWatch::new(path.clone(), "n");
+
+        let first = watch.poll();
+        assert_eq!(first.len(), 1);
+        let AdapterEvent::ItemStarted { item } = &first[0] else { panic!("{first:?}") };
+        assert_eq!((item.id.as_str(), item.status), ("c1", ItemStatus::Running));
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // Half a line first: nothing until the newline arrives.
+        f.write_all(&out.as_bytes()[..20]).unwrap();
+        assert!(watch.poll().is_empty());
+        f.write_all(&out.as_bytes()[20..]).unwrap();
+        let second = watch.poll();
+        assert_eq!(second.len(), 1);
+        let AdapterEvent::ItemCompleted { item } = &second[0] else { panic!("{second:?}") };
+        assert_eq!((item.id.as_str(), item.status), ("c1", ItemStatus::Done));
+        let ItemPayload::Tool { output, .. } = &item.payload else { panic!() };
+        assert!(output.as_ref().unwrap().text.ends_with("built"));
+        assert!(watch.poll().is_empty());
+
+        // A replaced (shorter) file is parsed again from the start.
+        std::fs::write(&path, &call).unwrap();
+        let again = watch.poll();
+        assert!(matches!(&again[..], [AdapterEvent::ItemStarted { item }] if item.id == "c1"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn mcp_tool_call_splits_screenshot_and_caps_text() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let route = SessionRoute::new(tx);
+        let png = png_data_url("mcp");
+        let data = png.split_once(',').unwrap().1.to_string();
+        let raw = json!({
+            "type": "mcpToolCall", "id": "m1", "server": "browser", "tool": "screenshot",
+            "status": "completed",
+            "result": {"content": [
+                {"type": "text", "text": "x".repeat(40 * 1024)},
+                {"type": "image", "data": data, "mimeType": "image/png"}
+            ]}
+        });
+        let items = convert_codex_item(&raw, "t1", &route, ItemStatus::Done);
+        let ItemPayload::Tool { output, images, .. } = &items[0].payload else { panic!() };
+        let output = output.as_ref().unwrap();
+        assert!(output.truncated);
+        assert!(output.text.len() <= crate::tool_results::TOOL_OUTPUT_MAX_BYTES);
+        assert!(!output.text.contains("base64") && !output.text.contains("iVBOR"));
+        assert_eq!(images.as_ref().unwrap().len(), 1);
+
+        let failed = json!({"type": "mcpToolCall", "id": "m2", "server": "s", "tool": "t",
+            "status": "failed", "result": null, "error": {"message": "tool crashed"}});
+        let items = convert_codex_item(&failed, "t1", &route, ItemStatus::Done);
+        assert_eq!(items[0].status, ItemStatus::Failed);
+        let ItemPayload::Tool { output, .. } = &items[0].payload else { panic!() };
+        assert_eq!(output.as_ref().unwrap().text, "tool crashed");
     }
 }

@@ -8,6 +8,8 @@ use crate::common::{
     stable_id, watch_path_changes, write_ndjson_line,
 };
 use crate::line_reader::LineReader;
+use crate::tool_results::split_tool_result;
+use crate::watch::WatchEmitter;
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
     ConfigPatch, EnvSnapshot, EventSink, ExternalActivity, HarnessAdapter, HistoryPage, ItemRef,
@@ -24,7 +26,7 @@ use hub_proto::{
     ModelInfo, NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PlanState, QuestionOption,
     QuestionPrompt, QuestionState, Quota, QuotaLimited, QuotaState, QuotaWindow, QuotaWindowKind,
     ReadCap, RewindCap, SessionConfig, SessionUsage, StreamingCap, SubagentState, TodoEntry,
-    TodoItemState, ToolOutput, TurnStatus, UsageCap, UserVia,
+    TodoItemState, TurnStatus, UsageCap, UserVia,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -842,26 +844,10 @@ impl HarnessAdapter for ClaudeAdapter {
         let (tx, mut rx) = oneshot::channel();
         tokio::spawn(async move {
             let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            let mut cursor = IncrementalJsonlCursor::new(path.clone());
-            let mut all_entries: Vec<Value> = Vec::new();
-            let mut seen = HashSet::new();
+            let mut watch = ClaudeTranscriptWatch::new(path.clone(), &owned_id);
             loop {
-                if let Ok((new_vals, was_reset)) = cursor.poll_new_values() {
-                    if was_reset {
-                        all_entries.clear();
-                        seen.clear();
-                    }
-                    if !new_vals.is_empty() || was_reset {
-                        all_entries.extend(new_vals);
-                        let mut items =
-                            parse_claude_entries_to_items(&all_entries, &owned_id, None);
-                        items.extend(parse_claude_subagent_items(&path, &owned_id));
-                        for item in items {
-                            if seen.insert(item.id.clone()) {
-                                let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                            }
-                        }
-                    }
+                for ev in watch.poll() {
+                    let _ = sink.send(ev);
                 }
                 tokio::select! {
                     _ = &mut rx => break,
@@ -2066,23 +2052,7 @@ async fn run_claude_reader(
                             && let Some(use_id) = block.get("tool_use_id").and_then(Value::as_str)
                             && let Some(mut item) = tools_by_use_id.remove(use_id)
                         {
-                            let is_err = block
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            item.status = if is_err {
-                                ItemStatus::Failed
-                            } else {
-                                ItemStatus::Done
-                            };
-                            let text = extract_tool_result_text(block.get("content"));
-                            if let ItemPayload::Tool { ref mut output, .. } = item.payload {
-                                *output = Some(ToolOutput {
-                                    text,
-                                    truncated: false,
-                                    blob: None,
-                                });
-                            }
+                            apply_claude_tool_result(&mut item, block);
                             let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
                         }
                     }
@@ -2573,19 +2543,6 @@ fn merge_live_rate_limit(prev: Option<&Quota>, event: Quota) -> Quota {
     merged
 }
 
-fn extract_tool_result_text(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-        None => String::new(),
-    }
-}
-
 fn claude_entry_ts_ms(v: &Value) -> Option<i64> {
     let ty = v.get("type").and_then(Value::as_str)?;
     if ty != "user" && ty != "assistant" {
@@ -3042,28 +2999,8 @@ pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult
 }
 
 fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Item> {
-    let Some(parent) = session_jsonl.parent() else {
-        return Vec::new();
-    };
-    let sub_dir = parent.join(native_id).join("subagents");
-    let Ok(rd) = std::fs::read_dir(&sub_dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.starts_with("agent-"))
-        })
-        .collect();
-    files.sort();
-
     let mut out = Vec::new();
-    for file in files {
+    for file in claude_subagent_files(session_jsonl, native_id) {
         let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -3080,41 +3017,221 @@ fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Ite
             .iter()
             .filter(|it| matches!(it.payload, ItemPayload::Tool { .. }))
             .count() as u32;
-        let ts = file_mtime_ms(&file);
-        let started_at = sub_items.first().map(|it| it.ts).unwrap_or(ts);
-        let (name, agent_type) = claude_subagent_meta(&file.with_extension("meta.json"));
+        let first_ts = sub_items.first().map(|it| it.ts);
         let prompt = sub_items.iter().find_map(|it| match &it.payload {
             ItemPayload::User { text, .. } if !text.trim().is_empty() => {
                 Some(text.trim().chars().take(400).collect::<String>())
             }
             _ => None,
         });
-        out.push(Item {
-            id: stable_id("cld_sub", &format!("{native_id}:{agent_id}")),
-            turn: "turn_1".to_string(),
-            seq: 0,
-            ts,
-            status: ItemStatus::Done,
-            agent: None,
-            payload: ItemPayload::Subagent {
-                agent_id: agent_id.clone(),
-                name: match (name, agent_type) {
-                    (Some(n), Some(t)) => format!("{n} ({t})"),
-                    (Some(n), None) => n,
-                    (None, Some(t)) => format!("{t} {agent_id}"),
-                    (None, None) => agent_id,
-                },
-                parent: None,
-                state: SubagentState::Done,
-                summary: prompt,
-                tools: tool_count,
-                started_at,
-                ended_at: Some(ts),
-            },
-        });
+        out.push(claude_subagent_summary_item(
+            native_id, &agent_id, &file, tool_count, first_ts, prompt,
+        ));
         out.extend(sub_items);
     }
     out
+}
+
+/// The summary row for one subagent transcript (`agent-<id>.jsonl`).
+fn claude_subagent_summary_item(
+    native_id: &str,
+    agent_id: &str,
+    file: &Path,
+    tool_count: u32,
+    first_ts: Option<i64>,
+    prompt: Option<String>,
+) -> Item {
+    let ts = file_mtime_ms(file);
+    let started_at = first_ts.unwrap_or(ts);
+    let (name, agent_type) = claude_subagent_meta(&file.with_extension("meta.json"));
+    Item {
+        id: stable_id("cld_sub", &format!("{native_id}:{agent_id}")),
+        turn: "turn_1".to_string(),
+        seq: 0,
+        ts,
+        status: ItemStatus::Done,
+        agent: None,
+        payload: ItemPayload::Subagent {
+            agent_id: agent_id.to_string(),
+            name: match (name, agent_type) {
+                (Some(n), Some(t)) => format!("{n} ({t})"),
+                (Some(n), None) => n,
+                (None, Some(t)) => format!("{t} {agent_id}"),
+                (None, None) => agent_id.to_string(),
+            },
+            parent: None,
+            state: SubagentState::Done,
+            summary: prompt,
+            tools: tool_count,
+            started_at,
+            ended_at: Some(ts),
+        },
+    }
+}
+
+/// `agent-*.jsonl` files under `<project>/<native_id>/subagents/`, sorted.
+fn claude_subagent_files(session_jsonl: &Path, native_id: &str) -> Vec<PathBuf> {
+    let Some(parent) = session_jsonl.parent() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(parent.join(native_id).join("subagents")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("agent-"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Collects item versions read in one poll, keeping one (the latest) per id in first-seen order.
+#[derive(Default)]
+struct PollBatch {
+    items: Vec<Item>,
+    pos: HashMap<String, usize>,
+}
+
+impl PollBatch {
+    fn take(&mut self, item: Item) {
+        match self.pos.get(&item.id) {
+            Some(&i) => self.items[i] = item,
+            None => {
+                self.pos.insert(item.id.clone(), self.items.len());
+                self.items.push(item);
+            }
+        }
+    }
+}
+
+/// Incremental tail of one subagent transcript.
+struct ClaudeSubagentTail {
+    agent_id: String,
+    file: PathBuf,
+    cursor: IncrementalJsonlCursor,
+    parser: ClaudeEntriesParser,
+}
+
+/// Spectate state for one Claude transcript and its subagents (C04). Each file keeps its own
+/// byte offset and incomplete trailing line (in the cursor) and parser state; only a replaced or
+/// truncated file is parsed again from the start. Subagent files are tailed the same way rather
+/// than re-read in full whenever the main transcript changes.
+pub(crate) struct ClaudeTranscriptWatch {
+    path: PathBuf,
+    native_id: String,
+    cursor: IncrementalJsonlCursor,
+    parser: ClaudeEntriesParser,
+    subagents: BTreeMap<PathBuf, ClaudeSubagentTail>,
+    emitter: WatchEmitter,
+    primed: bool,
+}
+
+impl ClaudeTranscriptWatch {
+    pub(crate) fn new(path: PathBuf, native_id: &str) -> Self {
+        Self {
+            cursor: IncrementalJsonlCursor::new(path.clone()),
+            path,
+            native_id: native_id.to_string(),
+            parser: ClaudeEntriesParser::new(native_id, None),
+            subagents: BTreeMap::new(),
+            emitter: WatchEmitter::new(),
+            primed: false,
+        }
+    }
+
+    /// Reads only what was appended since the last poll and returns the events to push.
+    pub(crate) fn poll(&mut self) -> Vec<AdapterEvent> {
+        let mut batch = PollBatch::default();
+        let first = !self.primed;
+        self.primed = true;
+        // Opening an idle session: a call left without a result is not still running.
+        let idle = first && !is_file_recently_modified(&self.path, EXTERNAL_ACTIVITY_WINDOW);
+
+        if let Ok((values, was_reset)) = self.cursor.poll_new_values() {
+            if was_reset {
+                self.parser = ClaudeEntriesParser::new(&self.native_id, None);
+                self.subagents.clear();
+                self.emitter.clear();
+            }
+            for v in &values {
+                for change in self.parser.push(v) {
+                    batch.take(change.into_item());
+                }
+            }
+        }
+        if idle {
+            for item in self.parser.close_open_tools(ItemStatus::Done) {
+                batch.take(item);
+            }
+        }
+
+        for file in claude_subagent_files(&self.path, &self.native_id) {
+            if !self.subagents.contains_key(&file) {
+                let Some(agent_id) = file.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let agent_id = agent_id.to_string();
+                let scope = format!("{}:{agent_id}", self.native_id);
+                self.subagents.insert(
+                    file.clone(),
+                    ClaudeSubagentTail {
+                        parser: ClaudeEntriesParser::new(&scope, Some(&agent_id)),
+                        cursor: IncrementalJsonlCursor::new(file.clone()),
+                        agent_id,
+                        file: file.clone(),
+                    },
+                );
+            }
+            let Some(tail) = self.subagents.get_mut(&file) else {
+                continue;
+            };
+            let Ok((values, was_reset)) = tail.cursor.poll_new_values() else {
+                continue;
+            };
+            if was_reset {
+                let scope = format!("{}:{}", self.native_id, tail.agent_id);
+                tail.parser = ClaudeEntriesParser::new(&scope, Some(&tail.agent_id));
+            }
+            let mut sub = PollBatch::default();
+            for v in &values {
+                for change in tail.parser.push(v) {
+                    sub.take(change.into_item());
+                }
+            }
+            if first && !is_file_recently_modified(&tail.file, EXTERNAL_ACTIVITY_WINDOW) {
+                for item in tail.parser.close_open_tools(ItemStatus::Done) {
+                    sub.take(item);
+                }
+            }
+            if values.is_empty() && !was_reset && sub.items.is_empty() {
+                continue;
+            }
+            batch.take(claude_subagent_summary_item(
+                &self.native_id,
+                &tail.agent_id,
+                &tail.file,
+                tail.parser.tool_count,
+                tail.parser.first_ts,
+                tail.parser.first_prompt.clone(),
+            ));
+            for item in sub.items {
+                batch.take(item);
+            }
+        }
+
+        batch
+            .items
+            .into_iter()
+            .filter_map(|item| self.emitter.event_for(item))
+            .collect()
+    }
 }
 
 /// `(description, agentType)` from a subagent's `agent-<id>.meta.json`, when present.
@@ -3135,22 +3252,135 @@ fn claude_subagent_meta(path: &Path) -> (Option<String>, Option<String>) {
     (get("description"), get("agentType"))
 }
 
+/// History view of a Claude transcript. A tool call whose result never arrived is shown as done.
 fn parse_claude_entries_to_items(
     entries: &[Value],
     native_id: &str,
     agent_scope: Option<&str>,
 ) -> Vec<Item> {
+    let mut parser = ClaudeEntriesParser::new(native_id, agent_scope);
     let mut items: Vec<Item> = Vec::new();
-    let mut tool_index_by_use_id: HashMap<String, usize> = HashMap::new();
-    let mut seq = 0u64;
-    let mut turn_idx = 0u32;
-    // 条目时间取记录行自带的 timestamp（缺失时沿用上一行），同一份记录每次解析结果一致。
-    let mut last_ts = 0i64;
+    let mut pos_by_id: HashMap<String, usize> = HashMap::new();
+    let mut apply = |items: &mut Vec<Item>, change: ClaudeChange| match change {
+        ClaudeChange::New(item) => {
+            if matches!(item.payload, ItemPayload::Tool { .. }) {
+                pos_by_id.insert(item.id.clone(), items.len());
+            }
+            items.push(item);
+        }
+        ClaudeChange::Updated(item) => {
+            if let Some(&i) = pos_by_id.get(&item.id) {
+                items[i] = item;
+            }
+        }
+    };
+    for v in entries {
+        for change in parser.push(v) {
+            apply(&mut items, change);
+        }
+    }
+    for item in parser.close_open_tools(ItemStatus::Done) {
+        apply(&mut items, ClaudeChange::Updated(item));
+    }
+    items
+}
 
-    for (idx, v) in entries.iter().enumerate() {
+/// What one transcript line did to the timeline.
+#[derive(Debug, Clone, PartialEq)]
+enum ClaudeChange {
+    New(Item),
+    /// A later version of a tool call already reported (its result, failure or end).
+    Updated(Item),
+}
+
+impl ClaudeChange {
+    fn into_item(self) -> Item {
+        match self {
+            ClaudeChange::New(i) | ClaudeChange::Updated(i) => i,
+        }
+    }
+}
+
+/// Incremental Claude transcript parser (C04): keeps counters and the tool calls still waiting
+/// for a result, never the lines themselves. Any chunking of the same transcript yields the same
+/// items as a whole-file parse.
+struct ClaudeEntriesParser {
+    native_id: String,
+    agent_scope: Option<String>,
+    idx: usize,
+    seq: u64,
+    turn_idx: u32,
+    // 条目时间取记录行自带的 timestamp（缺失时沿用上一行），同一份记录每次解析结果一致。
+    last_ts: i64,
+    /// Tool calls without a result yet, by `tool_use_id` (B14).
+    open_tools: HashMap<String, Item>,
+    /// Tool calls seen so far (for the subagent summary row).
+    tool_count: u32,
+    first_ts: Option<i64>,
+    first_prompt: Option<String>,
+}
+
+impl ClaudeEntriesParser {
+    fn new(native_id: &str, agent_scope: Option<&str>) -> Self {
+        Self {
+            native_id: native_id.to_string(),
+            agent_scope: agent_scope.map(ToString::to_string),
+            idx: 0,
+            seq: 0,
+            turn_idx: 0,
+            last_ts: 0,
+            open_tools: HashMap::new(),
+            tool_count: 0,
+            first_ts: None,
+            first_prompt: None,
+        }
+    }
+
+    /// Ends every call still waiting for a result and returns their final versions.
+    fn close_open_tools(&mut self, status: ItemStatus) -> Vec<Item> {
+        let mut closed: Vec<Item> = self
+            .open_tools
+            .drain()
+            .map(|(_, mut item)| {
+                item.status = status;
+                item
+            })
+            .collect();
+        closed.sort_by_key(|i| i.seq);
+        closed
+    }
+
+    fn note(&mut self, change: &ClaudeChange) {
+        if let ClaudeChange::New(item) = change {
+            self.first_ts.get_or_insert(item.ts);
+            match &item.payload {
+                ItemPayload::Tool { .. } => self.tool_count += 1,
+                ItemPayload::User { text, .. }
+                    if self.first_prompt.is_none() && !text.trim().is_empty() =>
+                {
+                    self.first_prompt = Some(text.trim().chars().take(400).collect());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn push(&mut self, v: &Value) -> Vec<ClaudeChange> {
+        let mut changes = Vec::new();
+        self.push_entry(v, &mut changes);
+        for c in &changes {
+            self.note(c);
+        }
+        changes
+    }
+
+    fn push_entry(&mut self, v: &Value, changes: &mut Vec<ClaudeChange>) {
+        let idx = self.idx;
+        self.idx += 1;
+        let native_id = self.native_id.clone();
         // Skip internal Claude meta entries (`isMeta: true`, P3-04)
         if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
-            continue;
+            return;
         }
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         if let Some(line_ts) = v
@@ -3158,10 +3388,10 @@ fn parse_claude_entries_to_items(
             .and_then(Value::as_str)
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         {
-            last_ts = line_ts.timestamp_millis();
+            self.last_ts = line_ts.timestamp_millis();
         }
-        let ts = last_ts;
-        let parent_agent = agent_scope.map(ToString::to_string).or_else(|| {
+        let ts = self.last_ts;
+        let parent_agent = self.agent_scope.clone().or_else(|| {
             v.get("parent_tool_use_id")
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
@@ -3178,36 +3408,28 @@ fn parse_claude_entries_to_items(
                     for block in arr {
                         if block.get("type").and_then(Value::as_str) == Some("tool_result")
                             && let Some(use_id) = block.get("tool_use_id").and_then(Value::as_str)
-                            && let Some(&pos) = tool_index_by_use_id.get(use_id)
-                            && let Some(tool_item) = items.get_mut(pos)
+                            && let Some(mut tool_item) = self.open_tools.remove(use_id)
                         {
-                            let is_err = block
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            if is_err {
-                                tool_item.status = ItemStatus::Failed;
-                            }
-                            let text = extract_tool_result_text(block.get("content"));
-                            if let ItemPayload::Tool { ref mut output, .. } = tool_item.payload {
-                                *output = Some(ToolOutput {
-                                    text,
-                                    truncated: false,
-                                    blob: None,
-                                });
-                            }
+                            apply_claude_tool_result(&mut tool_item, block);
+                            changes.push(ClaudeChange::Updated(tool_item));
                         }
                     }
                 }
                 if let Some(text) = extract_claude_user_text(v)
                     && !text.is_empty()
                 {
-                    turn_idx += 1;
-                    seq += 1;
-                    items.push(Item {
+                    // A new prompt: calls the previous turn left without a result are over.
+                    changes.extend(
+                        self.close_open_tools(ItemStatus::Done)
+                            .into_iter()
+                            .map(ClaudeChange::Updated),
+                    );
+                    self.turn_idx += 1;
+                    self.seq += 1;
+                    changes.push(ClaudeChange::New(Item {
                         id: stable_id("cld", &format!("{native_id}:{idx}:u")),
-                        turn: format!("turn_{turn_idx}"),
-                        seq,
+                        turn: format!("turn_{}", self.turn_idx),
+                        seq: self.seq,
                         ts,
                         status: ItemStatus::Done,
                         agent: parent_agent,
@@ -3218,7 +3440,7 @@ fn parse_claude_entries_to_items(
                             via: UserVia::Desktop,
                             device: None,
                         },
-                    });
+                    }));
                 }
             }
             "assistant" => {
@@ -3233,36 +3455,36 @@ fn parse_claude_entries_to_items(
                             "text" => {
                                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                                 if !text.is_empty() {
-                                    seq += 1;
-                                    items.push(Item {
+                                    self.seq += 1;
+                                    changes.push(ClaudeChange::New(Item {
                                         id: stable_id("cld", &format!("{native_id}:{idx}:{bidx}")),
-                                        turn: format!("turn_{}", turn_idx.max(1)),
-                                        seq,
+                                        turn: format!("turn_{}", self.turn_idx.max(1)),
+                                        seq: self.seq,
                                         ts,
                                         status: ItemStatus::Done,
                                         agent: parent_agent.clone(),
                                         payload: ItemPayload::Assistant {
                                             text: text.to_string(),
                                         },
-                                    });
+                                    }));
                                 }
                             }
                             "thinking" => {
                                 let text =
                                     block.get("thinking").and_then(Value::as_str).unwrap_or("");
                                 if !text.is_empty() {
-                                    seq += 1;
-                                    items.push(Item {
+                                    self.seq += 1;
+                                    changes.push(ClaudeChange::New(Item {
                                         id: stable_id("cld", &format!("{native_id}:{idx}:{bidx}")),
-                                        turn: format!("turn_{}", turn_idx.max(1)),
-                                        seq,
+                                        turn: format!("turn_{}", self.turn_idx.max(1)),
+                                        seq: self.seq,
                                         ts,
                                         status: ItemStatus::Done,
                                         agent: parent_agent.clone(),
                                         payload: ItemPayload::Reasoning {
                                             text: text.to_string(),
                                         },
-                                    });
+                                    }));
                                 }
                             }
                             "tool_use" => {
@@ -3285,16 +3507,20 @@ fn parse_claude_entries_to_items(
                                     })
                                     .unwrap_or("")
                                     .to_string();
-                                seq += 1;
-                                let pos = items.len();
-                                items.push(Item {
+                                self.seq += 1;
+                                let item = Item {
                                     id: use_id.clone().unwrap_or_else(|| {
                                         stable_id("cld", &format!("{native_id}:{idx}:{bidx}"))
                                     }),
-                                    turn: format!("turn_{}", turn_idx.max(1)),
-                                    seq,
+                                    turn: format!("turn_{}", self.turn_idx.max(1)),
+                                    seq: self.seq,
                                     ts,
-                                    status: ItemStatus::Done,
+                                    // Started; its `tool_result` (or the turn's end) settles it.
+                                    status: if use_id.is_some() {
+                                        ItemStatus::Running
+                                    } else {
+                                        ItemStatus::Done
+                                    },
                                     agent: parent_agent.clone(),
                                     payload: ItemPayload::Tool {
                                         category: class.category,
@@ -3305,10 +3531,11 @@ fn parse_claude_entries_to_items(
                                         stats: None,
                                         images: None,
                                     },
-                                });
+                                };
                                 if let Some(uid) = use_id {
-                                    tool_index_by_use_id.insert(uid, pos);
+                                    self.open_tools.insert(uid, item.clone());
                                 }
+                                changes.push(ClaudeChange::New(item));
                             }
                             _ => {}
                         }
@@ -3318,8 +3545,27 @@ fn parse_claude_entries_to_items(
             _ => {}
         }
     }
+}
 
-    items
+/// Settles a tool call from its `tool_result` block: failed when `is_error`, text capped,
+/// screenshots split into `images` references (B15).
+fn apply_claude_tool_result(item: &mut Item, block: &Value) {
+    let mut split = block
+        .get("content")
+        .map(split_tool_result)
+        .unwrap_or_default();
+    if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+        split.is_error = true;
+    }
+    item.status = if split.is_error {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Done
+    };
+    if let ItemPayload::Tool { output, images, .. } = &mut item.payload {
+        *output = split.output;
+        *images = split.images;
+    }
 }
 
 fn extract_claude_user_text(entry: &Value) -> Option<String> {
@@ -3459,5 +3705,217 @@ mod usage_probe_tests {
         assert_eq!(merged.windows.len(), 2);
         assert_eq!(merged.windows[0].used_percent, 50.0);
         assert_eq!(merged.windows[1].used_percent, 20.0);
+    }
+}
+
+#[cfg(test)]
+mod transcript_watch_tests {
+    //! B14 / C04 / B15 for Claude: incremental tail of the transcript and its subagents, tool
+    //! calls pushed again when their result lands.
+    use super::*;
+    use std::io::Write;
+
+    fn line(v: Value) -> String {
+        format!("{v}\n")
+    }
+
+    fn png_b64(tag: &str) -> String {
+        let mut b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        b.extend_from_slice(&7u32.to_be_bytes());
+        b.extend_from_slice(&5u32.to_be_bytes());
+        b.extend_from_slice(tag.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    fn transcript(rounds: usize, prefix: &str) -> String {
+        let mut s = String::new();
+        for r in 0..rounds {
+            let ts = |sec: usize| format!("2026-12-16T11:{:02}:{:02}.000Z", r % 60, sec);
+            let id = |k: &str| format!("{prefix}{k}{r}");
+            s += &line(json!({"type":"user","timestamp":ts(0),
+                "message":{"role":"user","content":format!("第 {r} 轮：看一下页面")}}));
+            s += &line(
+                json!({"type":"assistant","timestamp":ts(1),"message":{"content":[
+                    {"type":"thinking","thinking":"先截图"},
+                    {"type":"text","text":"好的"},
+                    {"type":"tool_use","id":id("ok"),"name":"Bash","input":{"command":"ls"}},
+                    {"type":"tool_use","id":id("shot"),"name":"mcp__browser__screenshot","input":{}}
+                ]}}),
+            );
+            s += &line(
+                json!({"type":"user","timestamp":ts(2),"message":{"content":[
+                {"type":"tool_result","tool_use_id":id("ok"),"content":"a.txt\nb.txt"}]}}),
+            );
+            s += &line(
+                json!({"type":"user","timestamp":ts(3),"message":{"content":[
+                {"type":"tool_result","tool_use_id":id("shot"),"content":[
+                    {"type":"text","text":"截图完成"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":png_b64(&id("img"))}}
+                ]}]}}),
+            );
+            s += &line(
+                json!({"type":"assistant","timestamp":ts(4),"message":{"content":[
+                {"type":"tool_use","id":id("bad"),"name":"Bash","input":{"command":"rm -rf /"}}]}}),
+            );
+            s += &line(
+                json!({"type":"user","timestamp":ts(5),"message":{"content":[
+                {"type":"tool_result","tool_use_id":id("bad"),"is_error":true,"content":"denied"}]}}),
+            );
+            s += &line(
+                json!({"type":"user","timestamp":ts(6),"isMeta":true,"message":{"content":"meta"}}),
+            );
+        }
+        s
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        main: PathBuf,
+        sub: PathBuf,
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let dir =
+            std::env::temp_dir().join(format!("rdhub-cld-watch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub_dir = dir.join("sess").join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let main = dir.join("sess.jsonl");
+        let sub = sub_dir.join("agent-a1.jsonl");
+        std::fs::write(&main, "").unwrap();
+        std::fs::write(&sub, "").unwrap();
+        Fixture { dir, main, sub }
+    }
+
+    type Timeline = BTreeMap<String, Item>;
+
+    fn normalized(items: Vec<Item>) -> Timeline {
+        items
+            .into_iter()
+            .map(|mut i| {
+                // The Hub assigns seq; history renumbers subagent rows.
+                i.seq = 0;
+                (i.id.clone(), i)
+            })
+            .collect()
+    }
+
+    /// Appends both files in `chunks` slices, polling after each; returns the final timeline.
+    fn run_watch(main_text: &str, sub_text: &str, chunks: usize, tag: &str) -> (Timeline, Fixture) {
+        let fx = fixture(tag);
+        let mut watch = ClaudeTranscriptWatch::new(fx.main.clone(), "sess");
+        let mut latest: Vec<Item> = Vec::new();
+        let mut mf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&fx.main)
+            .unwrap();
+        let mut sf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&fx.sub)
+            .unwrap();
+        let (m, s) = (main_text.as_bytes(), sub_text.as_bytes());
+        let (ms, ss) = (
+            m.len().div_ceil(chunks).max(1),
+            s.len().div_ceil(chunks).max(1),
+        );
+        for k in 0..chunks {
+            if let Some(piece) = m.chunks(ms).nth(k) {
+                mf.write_all(piece).unwrap();
+            }
+            if let Some(piece) = s.chunks(ss).nth(k) {
+                sf.write_all(piece).unwrap();
+            }
+            for ev in watch.poll() {
+                match ev {
+                    AdapterEvent::ItemStarted { item } | AdapterEvent::ItemCompleted { item } => {
+                        latest.push(item)
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        // Later versions overwrite earlier ones when collected into the map.
+        (normalized(latest), fx)
+    }
+
+    #[test]
+    fn chunked_appends_match_history_parse_including_subagents() {
+        let main = transcript(8, "m");
+        let sub = transcript(3, "s");
+        let mut results = Vec::new();
+        for chunks in [1usize, 10, 1000] {
+            let (timeline, fx) = run_watch(&main, &sub, chunks, &chunks.to_string());
+            let batch = normalized(parse_claude_history_items(&fx.main, "sess").unwrap());
+            // Summary row timestamps come from the file's mtime: compare the rest.
+            let strip = |t: &Timeline| -> Timeline {
+                t.iter()
+                    .map(|(k, v)| {
+                        let mut v = v.clone();
+                        if let ItemPayload::Subagent { ended_at, .. } = &mut v.payload {
+                            *ended_at = None;
+                            v.ts = 0;
+                        }
+                        (k.clone(), v)
+                    })
+                    .collect()
+            };
+            assert_eq!(strip(&timeline), strip(&batch), "chunks={chunks}");
+            results.push(strip(&timeline));
+            let _ = std::fs::remove_dir_all(&fx.dir);
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+
+        let t = &results[2];
+        assert_eq!(t["mok3"].status, ItemStatus::Done);
+        assert_eq!(t["mbad3"].status, ItemStatus::Failed);
+        let ItemPayload::Tool { output, images, .. } = &t["mshot3"].payload else {
+            panic!()
+        };
+        assert_eq!(output.as_ref().unwrap().text, "截图完成");
+        let img = &images.as_ref().unwrap()[0];
+        assert_eq!((img.width, img.height), (Some(7), Some(5)));
+        // Subagent rows carry their own scope.
+        assert_eq!(t["sok1"].agent.as_deref(), Some("agent-a1"));
+        let summary = t
+            .values()
+            .find(|i| matches!(i.payload, ItemPayload::Subagent { .. }))
+            .unwrap();
+        let ItemPayload::Subagent { tools, .. } = &summary.payload else {
+            panic!()
+        };
+        assert_eq!(*tools, 9);
+    }
+
+    #[test]
+    fn late_tool_result_is_pushed_for_the_same_id() {
+        let fx = fixture("late");
+        let call = line(json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"make"}}]}}));
+        let result = line(json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"tu1","content":"built"}]}}));
+        std::fs::write(&fx.main, &call).unwrap();
+        let mut watch = ClaudeTranscriptWatch::new(fx.main.clone(), "sess");
+        let first = watch.poll();
+        assert!(
+            matches!(&first[..], [AdapterEvent::ItemStarted { item }] if item.id == "tu1" && item.status == ItemStatus::Running),
+            "{first:?}"
+        );
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&fx.main)
+            .unwrap();
+        f.write_all(result.as_bytes()).unwrap();
+        let second = watch.poll();
+        let [AdapterEvent::ItemCompleted { item }] = &second[..] else {
+            panic!("{second:?}")
+        };
+        assert_eq!((item.id.as_str(), item.status), ("tu1", ItemStatus::Done));
+        let ItemPayload::Tool { output, .. } = &item.payload else {
+            panic!()
+        };
+        assert_eq!(output.as_ref().unwrap().text, "built");
+        assert!(watch.poll().is_empty());
+        let _ = std::fs::remove_dir_all(&fx.dir);
     }
 }

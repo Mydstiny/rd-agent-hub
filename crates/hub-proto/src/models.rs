@@ -182,6 +182,18 @@ pub struct HubDefaults {
 pub struct HubFeatures {
     pub text_helper: bool,
     pub gh: bool,
+    /// `queue.promote` is available: 「立即发送」 sends a queued message under its own id with its
+    /// attachments, refs and comments. Older Hubs omit the field (= false).
+    #[serde(default)]
+    pub queue_promote: bool,
+    /// The Hub tracks dispatch state of its queue (`bg.queueMeta`: queued, dispatching, failed,
+    /// unknown) and keeps a message until the engine accepted it.
+    #[serde(default)]
+    pub queue_dispatch_state: bool,
+    /// `turn.interrupt` takes the expected `turn` and answers with `TurnInterruptResult`; it fails
+    /// with `CAPABILITY_UNAVAILABLE` instead of claiming a stop it cannot deliver.
+    #[serde(default)]
+    pub interrupt_by_turn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1166,6 +1178,40 @@ pub struct BgQueueItem {
     pub id: String,
     pub text: String,
     pub ts: i64,
+}
+
+/// Dispatch state of one Hub-queued message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueItemState {
+    /// Waiting for the session to become idle.
+    Queued,
+    /// Handed to the engine; removed once the engine accepted it.
+    Dispatching,
+    /// The engine or the Hub refused it; it stays in place with `error` until the user sends or removes it.
+    Failed,
+    /// The Hub restarted while it was being handed over, so whether the engine got it is unknown.
+    /// It is never sent again on its own.
+    Unknown,
+}
+
+/// Extra facts about a Hub-queued message, keyed by queue id. Hubs with
+/// `HubFeatures.queueDispatchState` add them to the serialized `bg` object as `bg.queueMeta`
+/// (engine-native queue entries have none).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BgQueueMeta {
+    pub id: String,
+    pub state: QueueItemState,
+    /// Error code of the last failed hand-over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// `TurnSendParams.clientOp` of the send that queued it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    pub attachments: u32,
+    pub refs: u32,
+    pub comments: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

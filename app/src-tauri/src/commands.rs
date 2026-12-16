@@ -125,8 +125,13 @@ pub struct HubSnapshotDto {
     pub roots: Vec<String>,
     pub suggested_roots: Vec<String>,
     pub engines: Vec<EngineRowDto>,
+    /// Sessions that are running or waiting on the user, over the whole table.
     pub active_sessions_count: usize,
+    /// Newest sessions regardless of state (the "All" filter).
     pub recent_sessions: Vec<ActiveSessionDto>,
+    /// Running / awaiting sessions, filtered before paging (the "Running" filter).
+    /// Same predicate as `active_sessions_count`; capped at `OVERVIEW_ACTIVE_LIMIT`.
+    pub active_sessions: Vec<ActiveSessionDto>,
     pub devices: Vec<PairedDeviceDto>,
     pub texthelper: TextHelperUiStateDto,
     pub pending_sas: Option<PendingSasDto>,
@@ -323,6 +328,53 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
     ))
 }
 
+/// Rows shown under the overview's "All" filter.
+pub(crate) const OVERVIEW_RECENT_LIMIT: usize = 10;
+/// Rows shown under the overview's "Running" filter.
+pub(crate) const OVERVIEW_ACTIVE_LIMIT: usize = 50;
+
+/// Running or waiting on the user: what the overview counts and lists as "running".
+pub(crate) fn overview_session_is_active(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Running | SessionStatus::AwaitingApproval | SessionStatus::AwaitingInput
+    )
+}
+
+pub(crate) struct OverviewSessions<T> {
+    pub active_count: usize,
+    pub recent: Vec<T>,
+    pub active: Vec<T>,
+}
+
+/// Splits the (newest-first) session table into the overview's two lists. The active list
+/// is filtered over the whole table and only then truncated, and `active_count` uses the
+/// same predicate, so the number on the filter pill always matches the rows behind it
+/// (up to the cap).
+pub(crate) fn split_overview_sessions<T: Clone>(
+    sessions: Vec<T>,
+    status: impl Fn(&T) -> SessionStatus,
+    recent_limit: usize,
+    active_limit: usize,
+) -> OverviewSessions<T> {
+    let mut active_count = 0usize;
+    let mut active = Vec::new();
+    for s in &sessions {
+        if overview_session_is_active(status(s)) {
+            active_count += 1;
+            if active.len() < active_limit {
+                active.push(s.clone());
+            }
+        }
+    }
+    let recent = sessions.into_iter().take(recent_limit).collect();
+    OverviewSessions {
+        active_count,
+        recent,
+        active,
+    }
+}
+
 pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, String> {
     let rt = &state.runtime;
     let cfg = rt.get_config();
@@ -373,37 +425,33 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
         })
         .collect();
 
-    let active_sessions_count = sessions
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.status,
-                SessionStatus::Running
-                    | SessionStatus::AwaitingApproval
-                    | SessionStatus::AwaitingInput
-            )
-        })
-        .count();
-
-    let recent_sessions: Vec<ActiveSessionDto> = sessions
-        .into_iter()
-        .take(10)
-        .map(|s| {
-            let last_device_name = session_devices.get(&s.sid).cloned();
-            ActiveSessionDto {
-                sid: s.sid,
-                engine_id: engine_id_str(s.harness).to_string(),
-                engine_name: engine_display_name(s.harness).to_string(),
-                title: s.title,
-                project_name: s.project.name,
-                status: s.status,
-                pending_approvals: s.pending.approvals,
-                pending_questions: s.pending.questions,
-                updated_at: s.updated_at,
-                last_device_name,
-            }
-        })
-        .collect();
+    // The "running / needs you" count and the list it opens share one predicate and are
+    // filtered over the whole table before paging, so an older running session that falls
+    // outside the newest ten still shows up when the user taps the number.
+    let overview = split_overview_sessions(
+        sessions,
+        |s| s.status,
+        OVERVIEW_RECENT_LIMIT,
+        OVERVIEW_ACTIVE_LIMIT,
+    );
+    let active_sessions_count = overview.active_count;
+    let to_dto = |s: hub_proto::SessionSummary| {
+        let last_device_name = session_devices.get(&s.sid).cloned();
+        ActiveSessionDto {
+            sid: s.sid,
+            engine_id: engine_id_str(s.harness).to_string(),
+            engine_name: engine_display_name(s.harness).to_string(),
+            title: s.title,
+            project_name: s.project.name,
+            status: s.status,
+            pending_approvals: s.pending.approvals,
+            pending_questions: s.pending.questions,
+            updated_at: s.updated_at,
+            last_device_name,
+        }
+    };
+    let recent_sessions: Vec<ActiveSessionDto> = overview.recent.into_iter().map(to_dto).collect();
+    let active_sessions: Vec<ActiveSessionDto> = overview.active.into_iter().map(to_dto).collect();
 
     let devices: Vec<PairedDeviceDto> = devices_raw
         .into_iter()
@@ -456,6 +504,7 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
         engines,
         active_sessions_count,
         recent_sessions,
+        active_sessions,
         devices,
         texthelper: TextHelperUiStateDto {
             enabled: cfg.modules.text_helper,
@@ -1183,6 +1232,35 @@ mod tests {
         assert_eq!(parse_cap("auto_edit").unwrap(), NormMode::AutoEdit);
         assert_eq!(parse_cap("full").unwrap(), NormMode::Full);
         assert_eq!(parse_cap("bypass").unwrap(), NormMode::Full);
+    }
+
+    #[test]
+    fn overview_running_filter_reaches_older_active_sessions() {
+        // Ten newer finished sessions, then one older running session (newest first).
+        let mut table: Vec<(String, SessionStatus)> = (0..10)
+            .map(|i| (format!("done-{i}"), SessionStatus::Idle))
+            .collect();
+        table.push(("old-running".to_string(), SessionStatus::Running));
+        table.push(("old-error".to_string(), SessionStatus::Error));
+        table.push(("old-approval".to_string(), SessionStatus::AwaitingApproval));
+
+        let out =
+            split_overview_sessions(table, |s| s.1, OVERVIEW_RECENT_LIMIT, OVERVIEW_ACTIVE_LIMIT);
+        assert_eq!(out.recent.len(), 10);
+        assert!(out.recent.iter().all(|s| s.0.starts_with("done-")));
+        // The pill's number and the rows behind it come from the same predicate.
+        assert_eq!(out.active_count, 2);
+        let sids: Vec<&str> = out.active.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(sids, vec!["old-running", "old-approval"]);
+    }
+
+    #[test]
+    fn overview_active_list_is_capped_but_count_is_not() {
+        let table: Vec<SessionStatus> = (0..7).map(|_| SessionStatus::AwaitingInput).collect();
+        let out = split_overview_sessions(table, |s| *s, 3, 4);
+        assert_eq!(out.active_count, 7);
+        assert_eq!(out.active.len(), 4);
+        assert_eq!(out.recent.len(), 3);
     }
 
     #[test]

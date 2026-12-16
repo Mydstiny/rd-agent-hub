@@ -44,6 +44,16 @@ export interface BgQueueItem {
   ts: number;
 }
 
+export interface BgQueueMeta {
+  attachments: number;
+  comments: number;
+  error?: string;
+  id: string;
+  op?: string;
+  refs: number;
+  state: QueueItemState;
+}
+
 export interface BgSchedule {
   id: string;
   next?: number;
@@ -452,6 +462,9 @@ export interface HubDefaults {
 
 export interface HubFeatures {
   gh: boolean;
+  interruptByTurn?: boolean;
+  queueDispatchState?: boolean;
+  queuePromote?: boolean;
   textHelper: boolean;
 }
 
@@ -513,6 +526,8 @@ export interface InlineComment {
   side: CommentSide;
   text: string;
 }
+
+export type InterruptState = 'requested' | 'ended';
 
 export type ItemKind = 'user' | 'assistant' | 'reasoning' | 'tool' | 'change' | 'plan' | 'todo' | 'subagent' | 'approval' | 'question' | 'artifact' | 'notice' | 'checkpoint';
 
@@ -661,7 +676,7 @@ export interface ItemUpdatedEvent {
   patch: unknown;
 }
 
-export type MethodName = 'hub.hello' | 'blob.begin' | 'hub.state' | 'hub.setCap' | 'op.read' | 'device.renew' | 'device.rename' | 'harness.models' | 'quota.read' | 'project.list' | 'project.browse' | 'fs.list' | 'fs.read' | 'fs.search' | 'session.list' | 'session.read' | 'session.watch' | 'session.create' | 'session.take' | 'session.release' | 'session.rename' | 'session.archive' | 'session.unarchive' | 'session.fork' | 'session.compact' | 'session.config' | 'session.handoff' | 'session.agents' | 'session.agentItems' | 'session.artifacts' | 'session.bg' | 'session.bgStop' | 'session.env' | 'turn.send' | 'turn.interrupt' | 'queue.remove' | 'approval.answer' | 'question.answer' | 'git.state' | 'git.diff' | 'git.draft' | 'git.commit' | 'git.push' | 'git.pr' | 'worktree.remove' | 'checkpoint.list' | 'checkpoint.restore' | 'texthelper.bind' | 'texthelper.snapshot' | 'texthelper.release';
+export type MethodName = 'hub.hello' | 'blob.begin' | 'hub.state' | 'hub.setCap' | 'op.read' | 'device.renew' | 'device.rename' | 'harness.models' | 'quota.read' | 'project.list' | 'project.browse' | 'fs.list' | 'fs.read' | 'fs.search' | 'session.list' | 'session.read' | 'session.watch' | 'session.create' | 'session.take' | 'session.release' | 'session.rename' | 'session.archive' | 'session.unarchive' | 'session.fork' | 'session.compact' | 'session.config' | 'session.handoff' | 'session.agents' | 'session.agentItems' | 'session.artifacts' | 'session.bg' | 'session.bgStop' | 'session.env' | 'turn.send' | 'turn.interrupt' | 'queue.remove' | 'approval.answer' | 'question.answer' | 'git.state' | 'git.diff' | 'git.draft' | 'git.commit' | 'git.push' | 'git.pr' | 'worktree.remove' | 'checkpoint.list' | 'checkpoint.restore' | 'texthelper.bind' | 'texthelper.snapshot' | 'texthelper.release' | 'queue.promote';
 
 export interface ModeInfo {
   id: string;
@@ -837,7 +852,14 @@ export interface QuestionPrompt {
 
 export type QuestionState = 'pending' | 'answered' | 'expired' | 'cancelled';
 
+export type QueueItemState = 'queued' | 'dispatching' | 'failed' | 'unknown';
+
 export type QueueMode = 'hub' | 'native';
+
+export interface QueuePromoteParams {
+  id: string;
+  sid: string;
+}
 
 export interface QueueRemoveParams {
   id: string;
@@ -1075,6 +1097,7 @@ export interface SessionProjectRef {
 export interface SessionReadParams {
   before?: number;
   limit?: number;
+  maxBytes?: number;
   sid: string;
   tail?: boolean;
 }
@@ -1270,7 +1293,18 @@ export interface TurnEvent {
   turn: Turn;
 }
 
+export interface TurnInterruptParams {
+  sid: string;
+  turn?: string;
+}
+
+export interface TurnInterruptResult {
+  state: InterruptState;
+  turn?: string;
+}
+
 export interface TurnSendParams {
+  clientOp?: string;
   config?: SessionConfigPatch;
   input: SendInput;
   sid: string;
@@ -1338,8 +1372,9 @@ export interface RpcParamsMap {
   'session.bgStop': SessionBgStopParams;
   'session.env': SidParams;
   'turn.send': TurnSendParams;
-  'turn.interrupt': SidParams;
+  'turn.interrupt': TurnInterruptParams;
   'queue.remove': QueueRemoveParams;
+  'queue.promote': QueuePromoteParams;
   'approval.answer': ApprovalAnswerParams;
   'question.answer': QuestionAnswerParams;
   'git.state': SidParams;
@@ -1391,8 +1426,9 @@ export interface RpcResultMap {
   'session.bgStop': Record<string, never>;
   'session.env': SessionEnvResult;
   'turn.send': TurnSendResult;
-  'turn.interrupt': Record<string, never>;
+  'turn.interrupt': TurnInterruptResult;
   'queue.remove': Record<string, never>;
+  'queue.promote': TurnSendResult;
   'approval.answer': StateResult;
   'question.answer': StateResult;
   'git.state': GitStateResult;

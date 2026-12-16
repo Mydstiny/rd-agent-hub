@@ -358,6 +358,8 @@ impl HubRuntime {
         // Only the primary daemon holding the exclusive InstanceLock recovers orphaned in-flight receipts
         // and resets zombie managed/running sessions from prior unclean termination (P1-05).
         let _ = db.recover_inflight_receipts()?;
+        // Queue entries caught mid-hand-over become `unknown`: kept for the user, never re-sent on their own.
+        let _ = db.recover_inflight_queue()?;
         let _ = db.reset_zombie_sessions()?;
         let pki = PkiManager::load_or_init(&paths, &db)?;
         let compat = CompatMatrix::load_default();
@@ -1276,6 +1278,9 @@ impl HubRuntime {
             features: HubFeatures {
                 text_helper: cfg.modules.text_helper,
                 gh,
+                queue_promote: true,
+                queue_dispatch_state: true,
+                interrupt_by_turn: true,
             },
             queue_mode: cfg.queue_mode,
         }
@@ -2534,12 +2539,18 @@ impl HubRuntime {
                 Ok(serde_json::to_value(self.handle_turn_send(ctx, p).await?)?)
             }
             MethodName::TurnInterrupt => {
-                let p: hub_proto::SidParams = parse_params(params)?;
-                self.handle_turn_interrupt(p).await
+                let p: hub_proto::TurnInterruptParams = parse_params(params)?;
+                Ok(serde_json::to_value(self.handle_turn_interrupt(p).await?)?)
             }
             MethodName::QueueRemove => {
                 let p: hub_proto::QueueRemoveParams = parse_params(params)?;
                 self.handle_queue_remove(p).await
+            }
+            MethodName::QueuePromote => {
+                let p: hub_proto::QueuePromoteParams = parse_params(params)?;
+                Ok(serde_json::to_value(
+                    self.handle_queue_promote(ctx, p).await?,
+                )?)
             }
             MethodName::ApprovalAnswer => {
                 let p: hub_proto::ApprovalAnswerParams = parse_params(params)?;

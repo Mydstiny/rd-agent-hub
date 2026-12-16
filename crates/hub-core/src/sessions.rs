@@ -11,14 +11,14 @@ use hub_adapters::{
 };
 use hub_proto::{
     ApprovalAnswerParams, ApprovalKind, ApprovalOption, ApprovalPendingEvent,
-    ApprovalResolvedEvent, ApprovalState, BgQueueItem, BgState, BgUpdatedEvent, EnvUpdatedEvent,
-    ErrorCode, EventKind, HarnessId, HarnessInfo, HarnessState, Item, ItemDeltaEvent, ItemEvent,
-    ItemPayload, ItemStatus, ItemUpdatedEvent, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_TEXT_BYTES,
-    ModeInfo, NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PendingResolutionKind, PlanState,
+    ApprovalResolvedEvent, ApprovalState, BgQueueItem, BgState, EnvUpdatedEvent, ErrorCode,
+    EventKind, HarnessId, HarnessInfo, HarnessState, Item, ItemDeltaEvent, ItemEvent, ItemPayload,
+    ItemStatus, ItemUpdatedEvent, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_TEXT_BYTES, ModeInfo,
+    NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PendingResolutionKind, PlanState,
     QuestionAnswerParams, QuestionState, QueueMode, QueueRemoveParams, SendInput, SendWhen,
     SessionAgentItemsParams, SessionAgentItemsResult, SessionAgentsResult, SessionArtifactsResult,
-    SessionBgResult, SessionBgStopParams, SessionConfig, SessionConfigParams, SessionConfigResult,
-    SessionControl, SessionCreateParams, SessionEnvResult, SessionForkParams, SessionHandoffParams,
+    SessionBgStopParams, SessionConfig, SessionConfigParams, SessionConfigResult, SessionControl,
+    SessionCreateParams, SessionEnvResult, SessionForkParams, SessionHandoffParams,
     SessionListParams, SessionListResult, SessionLive, SessionOrigin, SessionPending,
     SessionProjectRef, SessionReadParams, SessionReadResult, SessionRenameParams, SessionStatus,
     SessionSummary, SessionTakeParams, SidParams, SidResult, StateResult, Turn, TurnEvent,
@@ -39,6 +39,11 @@ const PLAN_PROCEED_PROMPT_ZH: &str = include_str!("plan/proceed_prompt.zh-CN.txt
 const PLAN_PROCEED_PROMPT_EN: &str = include_str!("plan/proceed_prompt.en-US.txt");
 const HANDOFF_SUMMARY_PROMPT: &str = include_str!("handoff/summary_prompt.txt");
 const MAX_HANDOFF_TRANSCRIPT_BYTES: usize = 80 * 1024;
+/// `session.read` item budget when the client sends no `maxBytes` (older apps). The app's
+/// WebSocket layer rejects messages over 4 MiB, so a page stays well below that.
+const SESSION_READ_DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
+const SESSION_READ_MIN_MAX_BYTES: usize = 64 * 1024;
+const SESSION_READ_MAX_MAX_BYTES: usize = 3 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingApprovalRecord {
@@ -644,16 +649,25 @@ impl HubRuntime {
             .db
             .get_session(&params.sid)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
-        let turns = self.db.list_turns(&params.sid)?;
+        let has_turns = !self.db.list_turns(&params.sid)?.is_empty();
         let limit = params.limit.unwrap_or(80).clamp(1, 500) as usize;
+        let max_bytes = params
+            .max_bytes
+            .map(|b| b as usize)
+            .unwrap_or(SESSION_READ_DEFAULT_MAX_BYTES)
+            .clamp(SESSION_READ_MIN_MAX_BYTES, SESSION_READ_MAX_MAX_BYTES);
         let tail = params.tail.unwrap_or(false);
         let managed = self.sessions.contains(&params.sid).await;
+
+        // Everything below that awaits an adapter only rewrites the item cache. The page, its turns
+        // and the event high-water mark are read afterwards in one snapshot, so an event published
+        // while an adapter read was in flight is either inside the page or newer than `seq`.
 
         // 从没被 Hub 接管过的会话（没有 turn 记录）里，除提示条目外的所有条目都来自 harness 自己的记录。
         // 这类会话按源记录整份同步进缓存：先到的「电脑端开始了新操作」等提示不会再挡住历史，
         // 「加载更早」也直接从缓存分页，不必每页重读一遍源文件。
         let mut before = params.before;
-        let synced = !managed && turns.is_empty() && {
+        let synced = !managed && !has_turns && {
             match self.sync_external_history(&params.sid, &row).await {
                 Some(remap) => {
                     before = before.map(|b| remap.map_before(b));
@@ -662,47 +676,53 @@ impl HubRuntime {
                 None => false,
             }
         };
-        let (mut items, mut more) = self.db.list_items(&params.sid, before, limit, tail)?;
 
         // For non-managed desktop/resumable/external sessions with 0 persisted items,
         // lazily fall back to adapter.read_history and persist them into SQLite (P1-03).
-        if !synced
-            && items.is_empty()
-            && params.before.is_none()
-            && !managed
-            && let Ok(adapter) = self.get_adapter(row.harness)
-            && let Ok(page) = adapter
-                .read_history(
-                    &row.native_id,
-                    PageReq {
-                        before: None,
-                        limit,
-                    },
-                )
-                .await
-            && !page.items.is_empty()
-        {
-            let start_seq = self.db.next_item_seq(&params.sid)?;
-            let mut hydrated = Vec::with_capacity(page.items.len());
-            for (next_seq, mut item) in (start_seq..).zip(page.items) {
-                item.seq = next_seq;
-                let _ = self.db.upsert_item(&params.sid, &item);
-                hydrated.push(item);
-            }
-            items = hydrated;
-            more = page.more;
-        } else if !synced
-            && params.before.is_none()
-            && !items.is_empty()
-            && !managed
-            && self
-                .refresh_stale_items(&params.sid, row.harness, &row.native_id)
-                .await
-        {
-            (items, more) = self
+        let mut hydrated_more = false;
+        if !synced && params.before.is_none() && !managed {
+            let cache_empty = self
                 .db
-                .list_items(&params.sid, params.before, limit, tail)?;
+                .list_items(&params.sid, None, 1, false)?
+                .0
+                .is_empty();
+            if cache_empty {
+                if let Ok(adapter) = self.get_adapter(row.harness)
+                    && let Ok(page) = adapter
+                        .read_history(
+                            &row.native_id,
+                            PageReq {
+                                before: None,
+                                limit,
+                            },
+                        )
+                        .await
+                    && !page.items.is_empty()
+                {
+                    let start_seq = self.db.next_item_seq(&params.sid)?;
+                    for (next_seq, mut item) in (start_seq..).zip(page.items) {
+                        item.seq = next_seq;
+                        self.blobs.adopt_tool_images(&self.db, &item);
+                        let _ = self.db.upsert_item(&params.sid, &item);
+                    }
+                    hydrated_more = page.more;
+                }
+            } else {
+                let _ = self
+                    .refresh_stale_items(&params.sid, row.harness, &row.native_id)
+                    .await;
+            }
         }
+
+        let snapshot = self
+            .db
+            .read_session_snapshot(&params.sid, before, limit, max_bytes, tail)?
+            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        let seq = snapshot.seq;
+        let turns = snapshot.turns;
+        let mut items = snapshot.items;
+        let more = snapshot.more || hydrated_more;
+        let row = snapshot.row;
 
         // Overlay latest in-memory streaming text for any running items.
         if let Some(managed) = self.sessions.get(&params.sid).await {
@@ -771,7 +791,8 @@ impl HubRuntime {
             }
         }
 
-        let seq = self.db.current_event_seq()?;
+        // `seq` is the snapshot's high-water mark. Summary changes read from the adapter just above
+        // were published as `session.upserted` events after it, so clients replay them in order.
         Ok(SessionReadResult {
             session,
             turns,
@@ -1097,6 +1118,7 @@ impl HubRuntime {
                         input: first,
                         when: SendWhen::Now,
                         config: None,
+                        client_op: None,
                     },
                 )
                 .await?;
@@ -1859,7 +1881,8 @@ impl HubRuntime {
         Ok(SessionArtifactsResult { artifacts })
     }
 
-    pub(crate) async fn handle_session_bg(&self, params: SidParams) -> HubResult<SessionBgResult> {
+    /// `SessionBgResult`, with `bg.queueMeta` for the Hub-queued entries (see `bg_json_with_queue_meta`).
+    pub(crate) async fn handle_session_bg(&self, params: SidParams) -> HubResult<Value> {
         let _ = self.resolve_session_paths(&params.sid)?;
         let mut bg = BgState::default();
         if let Some(managed) = self.sessions.get(&params.sid).await {
@@ -1884,17 +1907,8 @@ impl HubRuntime {
                 }
             }
         }
-        let mut seen: HashSet<String> = bg.queue.iter().map(|q| q.id.clone()).collect();
-        for q in self.db.list_queue(&params.sid)? {
-            if seen.insert(q.id.clone()) {
-                bg.queue.push(BgQueueItem {
-                    id: q.id,
-                    text: q.input.text,
-                    ts: q.created_at,
-                });
-            }
-        }
-        Ok(SessionBgResult { bg })
+        let meta = merge_hub_queue_into_bg(&mut bg, self.db.list_queue(&params.sid)?);
+        Ok(json!({ "bg": bg_json_with_queue_meta(&bg, &meta)? }))
     }
 
     pub(crate) async fn handle_session_bg_stop(
@@ -1971,6 +1985,7 @@ impl HubRuntime {
                     &ctx.device.id,
                     &params.input,
                     now_ms(),
+                    params.client_op.as_deref(),
                 )?;
                 self.publish_unmanaged_queue_state(
                     &params.sid,
@@ -2011,6 +2026,7 @@ impl HubRuntime {
                         &ctx.device.id,
                         &params.input,
                         now_ms(),
+                        params.client_op.as_deref(),
                     )?;
                     self.publish_unmanaged_queue_state(
                         &params.sid,
@@ -2218,6 +2234,7 @@ impl HubRuntime {
                     &ctx.device.id,
                     &params.input,
                     now_ms(),
+                    params.client_op.as_deref(),
                 )?;
                 self.refresh_bg_and_queue_count(&managed).await?;
 
@@ -2245,10 +2262,16 @@ impl HubRuntime {
         }
     }
 
+    /// Stops the running turn (A03). The answer only says whether a stop was delivered
+    /// (`requested`) or there was nothing to stop (`ended`); the real outcome is the engine's
+    /// terminal status. With `params.turn` set, a turn that already ended — or a newer turn that
+    /// started meanwhile, e.g. when a request is retried after a reconnect — is never stopped.
+    /// Engines that cannot interrupt, and desktop sessions without an exact process, get
+    /// `CAPABILITY_UNAVAILABLE` (`data.hint = "origin"`): the user has to stop it where it runs.
     pub(crate) async fn handle_turn_interrupt(
         self: &Arc<Self>,
-        params: SidParams,
-    ) -> HubResult<Value> {
+        params: hub_proto::TurnInterruptParams,
+    ) -> HubResult<hub_proto::TurnInterruptResult> {
         let _ = self.resolve_session_paths(&params.sid)?;
         let managed_opt = self.sessions.managed.lock().await.get(&params.sid).cloned();
         let Some(managed) = managed_opt else {
@@ -2261,14 +2284,49 @@ impl HubRuntime {
             {
                 self.ensure_harness_writable(row.harness)?;
                 self.interrupt_external_session(&params.sid).await?;
-                return Ok(json!({}));
+                return Ok(hub_proto::TurnInterruptResult {
+                    state: hub_proto::InterruptState::Requested,
+                    turn: params.turn.clone(),
+                });
             }
-            return Err(HubError::protocol(
-                ErrorCode::SessionNotManaged,
-                "session is not managed",
-            ));
+            return Ok(hub_proto::TurnInterruptResult {
+                state: hub_proto::InterruptState::Ended,
+                turn: params.turn.clone(),
+            });
         };
         self.ensure_harness_writable(managed.harness)?;
+        let harness_info = self.get_harness_info(managed.harness).await?;
+        if !harness_info.caps.interrupt {
+            return Err(HubError::protocol_with_data(
+                ErrorCode::CapabilityUnavailable,
+                "harness cannot interrupt a running turn",
+                json!({ "cap": "interrupt", "hint": "origin" }),
+            ));
+        }
+
+        // Nothing to stop, or the turn the user saw is not the one running now.
+        {
+            let st = managed.state.lock().unwrap();
+            let active = st.current_turn_id.is_some()
+                || st.dispatching
+                || matches!(
+                    st.summary.status,
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingInput
+                );
+            let stale_target = match (&params.turn, &st.current_turn_id) {
+                (Some(expected), Some(current)) => expected != current,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !active || stale_target {
+                return Ok(hub_proto::TurnInterruptResult {
+                    state: hub_proto::InterruptState::Ended,
+                    turn: params.turn.clone(),
+                });
+            }
+        }
 
         // Mark so queued messages are preserved rather than auto-drained when this turn interrupts.
         let (interrupt_gen, active_turn_id) = {
@@ -2278,18 +2336,30 @@ impl HubRuntime {
             st.last_activity = Instant::now();
             (st.interrupt_gen, st.current_turn_id.clone())
         };
-        {
+        let sent = {
             let mut live_guard = managed.live.lock().await;
-            let live = live_guard.as_mut().ok_or_else(|| {
-                HubError::protocol(ErrorCode::SessionNotManaged, "session is not managed")
-            })?;
-            live.interrupt().await.map_err(map_adapter_error)?;
+            match live_guard.as_mut() {
+                Some(live) => live.interrupt().await.map_err(map_adapter_error),
+                None => Err(HubError::protocol(
+                    ErrorCode::SessionNotManaged,
+                    "session is not managed",
+                )),
+            }
+        };
+        if let Err(err) = sent {
+            // Nothing was stopped: the queue keeps draining as before.
+            let mut st = managed.state.lock().unwrap();
+            if st.interrupt_gen == interrupt_gen {
+                st.interrupted_preserves_queue = false;
+            }
+            return Err(err);
         }
 
         // Emit `NoticeCode::InterruptTimeout` if the turn is still active after 5s (P1-05).
         let rt_timeout = Arc::clone(self);
         let managed_timeout = Arc::clone(&managed);
         let timeout_dur = self.tuning.interrupt_timeout;
+        let requested_turn = active_turn_id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(timeout_dur).await;
             let still_stuck = {
@@ -2307,10 +2377,16 @@ impl HubRuntime {
                 );
             }
         });
-        Ok(json!({}))
+        Ok(hub_proto::TurnInterruptResult {
+            state: hub_proto::InterruptState::Requested,
+            turn: requested_turn,
+        })
     }
 
-    pub(crate) async fn handle_queue_remove(&self, params: QueueRemoveParams) -> HubResult<Value> {
+    pub(crate) async fn handle_queue_remove(
+        self: &Arc<Self>,
+        params: QueueRemoveParams,
+    ) -> HubResult<Value> {
         let _ = self.resolve_session_paths(&params.sid)?;
         let row = self
             .db
@@ -2321,6 +2397,20 @@ impl HubRuntime {
         if self.db.remove_queue_item(&params.sid, &params.id)? {
             if let Some(managed) = self.sessions.get(&params.sid).await {
                 self.refresh_bg_and_queue_count(&managed).await?;
+                // Removing a failed / unknown head unblocks the messages behind it.
+                let should_drain = {
+                    let st = managed.state.lock().unwrap();
+                    (st.summary.status == SessionStatus::Idle
+                        || st.summary.status == SessionStatus::Error)
+                        && !st.dispatching
+                        && !st.interrupted_preserves_queue
+                };
+                if should_drain {
+                    let rt_drain = Arc::clone(self);
+                    tokio::spawn(async move {
+                        rt_drain.try_drain_next_queued(&managed).await;
+                    });
+                }
             } else {
                 self.publish_unmanaged_queue_state(
                     &params.sid,
@@ -2357,6 +2447,147 @@ impl HubRuntime {
             ErrorCode::NotFound,
             "queued item not found",
         ))
+    }
+
+    /// 「立即发送」 for one Hub-queued message (A05). The entry is claimed under its own id and
+    /// steered into the running turn — or started as a new turn when the session is idle — with
+    /// its stored attachments, refs and comments. It leaves the queue only after the engine
+    /// accepted it; on any failure it stays where it was. Engine-native queue entries cannot be
+    /// promoted (`CAPABILITY_UNAVAILABLE`, `cap = "queuePromote"`).
+    pub(crate) async fn handle_queue_promote(
+        self: &Arc<Self>,
+        ctx: &RequestContext,
+        params: hub_proto::QueuePromoteParams,
+    ) -> HubResult<TurnSendResult> {
+        let _ = self.resolve_session_paths(&params.sid)?;
+        let row = self
+            .db
+            .get_session(&params.sid)?
+            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        self.ensure_harness_writable(row.harness)?;
+
+        let Some(item) = self.db.get_queue_item(&params.sid, &params.id)? else {
+            if let Some(managed) = self.sessions.get(&params.sid).await {
+                let mut live_guard = managed.live.lock().await;
+                if let Some(live) = live_guard.as_mut()
+                    && let Ok(native) = live.native_queue().await
+                    && native.iter().any(|q| q.id == params.id)
+                {
+                    return Err(HubError::protocol_with_data(
+                        ErrorCode::CapabilityUnavailable,
+                        "engine-native queue entries cannot be sent ahead",
+                        json!({ "cap": "queuePromote" }),
+                    ));
+                }
+            }
+            return Err(HubError::protocol(
+                ErrorCode::NotFound,
+                "queued item not found",
+            ));
+        };
+        if item.state == hub_proto::QueueItemState::Dispatching {
+            return Err(HubError::protocol(
+                ErrorCode::SessionBusy,
+                "queued message is being sent right now",
+            ));
+        }
+
+        // Same rules as `turn.send`: a desktop session is taken over (or refused while the desktop
+        // holds it, leaving the message queued), and the caller's permission cap applies.
+        let managed = match self.sessions.get(&params.sid).await {
+            Some(m) => m,
+            None => {
+                self.handle_session_take_inner(
+                    ctx,
+                    SessionTakeParams {
+                        sid: params.sid.clone(),
+                        fork: Some(false),
+                        config: None,
+                    },
+                    true,
+                )
+                .await?;
+                self.sessions
+                    .get(&params.sid)
+                    .await
+                    .ok_or_else(|| HubError::Internal("session missing after take".into()))?
+            }
+        };
+        let harness_info = self.get_harness_info(managed.harness).await?;
+        let effective_cap = self.effective_cap_for(ctx.device.cap);
+        let (status, dispatching, current_mode) = {
+            let st = managed.state.lock().unwrap();
+            (
+                st.summary.status,
+                st.dispatching,
+                st.summary.config.mode.clone(),
+            )
+        };
+        validate_mode_against_cap(&harness_info, &current_mode, effective_cap)?;
+        let idle =
+            (status == SessionStatus::Idle || status == SessionStatus::Error) && !dispatching;
+        let (mode, via) = if idle {
+            let has_comments = item.input.comments.as_ref().is_some_and(|c| !c.is_empty());
+            (
+                SendMode::New,
+                if has_comments {
+                    UserVia::Comments
+                } else {
+                    UserVia::Device
+                },
+            )
+        } else {
+            if !harness_info.caps.steer {
+                return Err(HubError::protocol_with_data(
+                    ErrorCode::CapabilityUnavailable,
+                    "harness does not support steering",
+                    json!({ "cap": "steer" }),
+                ));
+            }
+            (SendMode::Steer, UserVia::Steer)
+        };
+
+        let Some(claimed) = self.db.claim_queue_item(&params.sid, &params.id)? else {
+            return Err(HubError::protocol(
+                ErrorCode::SessionBusy,
+                "queued message is being sent right now",
+            ));
+        };
+        let _ = self.refresh_bg_and_queue_count(&managed).await;
+        let outcome = match self.build_adapter_user_input(&managed.cwd, &claimed.input) {
+            Ok(input) => {
+                self.dispatch_turn_to_managed(
+                    &managed,
+                    input,
+                    mode,
+                    via,
+                    Some(ctx.device.name.clone()),
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(turn_id) => {
+                let _ = self.db.settle_queue_dispatched(&params.sid, &params.id);
+                let _ = self.refresh_bg_and_queue_count(&managed).await;
+                Ok(TurnSendResult {
+                    turn: Some(turn_id),
+                    queued: None,
+                })
+            }
+            Err(err) => {
+                // Back exactly as it was: same place, same state; the caller shows the error.
+                let _ = self.db.release_queue_claim(
+                    &params.sid,
+                    &params.id,
+                    item.state,
+                    item.last_error.as_deref(),
+                );
+                let _ = self.refresh_bg_and_queue_count(&managed).await;
+                Err(err)
+            }
+        }
     }
 
     pub(crate) async fn handle_approval_answer(
@@ -2865,8 +3096,13 @@ impl HubRuntime {
         }
     }
 
+    /// Sends the head of the Hub queue (A04). The entry is only marked `dispatching` while it is
+    /// handed over and leaves the queue once the engine accepted it. A refusal because the session
+    /// is busy puts it back as `queued` (it drains after the running turn); any other failure
+    /// (unreadable attachment, engine error) keeps it in place as `failed` with the error code and
+    /// holds the queue until the user sends or removes it.
     async fn try_drain_next_queued(&self, managed: &Arc<ManagedSession>) {
-        let Ok(Some(next_row)) = self.db.pop_oldest_queue(&managed.sid) else {
+        let Ok(Some(next_row)) = self.db.claim_next_queue(&managed.sid) else {
             return;
         };
         let _ = self.refresh_bg_and_queue_count(managed).await;
@@ -2876,17 +3112,31 @@ impl HubRuntime {
             .ok()
             .flatten()
             .map(|d| d.name);
-        if let Ok(user_input) = self.build_adapter_user_input(&managed.cwd, &next_row.input) {
-            let _ = self
-                .dispatch_turn_to_managed(
+        let outcome = match self.build_adapter_user_input(&managed.cwd, &next_row.input) {
+            Ok(user_input) => {
+                self.dispatch_turn_to_managed(
                     managed,
                     user_input,
                     SendMode::New,
                     UserVia::Queue,
                     device_name,
                 )
-                .await;
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(_) => {
+                let _ = self.db.settle_queue_dispatched(&managed.sid, &next_row.id);
+            }
+            Err(err) => {
+                let (state, code) = queue_state_after_dispatch_error(err);
+                let _ =
+                    self.db
+                        .release_queue_claim(&managed.sid, &next_row.id, state, code.as_deref());
+            }
         }
+        let _ = self.refresh_bg_and_queue_count(managed).await;
     }
 
     pub(crate) fn publish_unmanaged_queue_state(
@@ -2896,40 +3146,32 @@ impl HubRuntime {
         mut summary: SessionSummary,
     ) -> HubResult<()> {
         let hub_q = self.db.list_queue(sid)?;
-        let bg = BgState {
-            terminals: Vec::new(),
-            goals: Vec::new(),
-            schedules: Vec::new(),
-            queue: hub_q
-                .into_iter()
-                .map(|q| BgQueueItem {
-                    id: q.id,
-                    text: q.input.text,
-                    ts: q.created_at,
-                })
-                .collect(),
-        };
+        let mut bg = BgState::default();
+        let meta = merge_hub_queue_into_bg(&mut bg, hub_q);
         summary.queued = bg.queue.len() as u32;
         summary.updated_at = now_ms();
         self.db.upsert_session(native_id, &summary, false)?;
         self.publish_event(
             EventKind::BgUpdated,
             Some(sid),
-            serde_json::to_value(BgUpdatedEvent { bg })?,
+            json!({ "bg": bg_json_with_queue_meta(&bg, &meta)? }),
         )?;
         self.publish_session_upserted(&summary)?;
         Ok(())
     }
 
+    /// Stops a turn running in a desktop CLI (A03). Only when the adapter names the exact process
+    /// of this session does the Hub send it SIGINT (Ctrl+C in that terminal). The session state is
+    /// NOT changed here: spectating continues and `poll_external_activity` reports the end once the
+    /// engine really stopped. Without an exact process the Hub refuses with `CAPABILITY_UNAVAILABLE`
+    /// (`hint = "origin"`) instead of claiming a stop, so the client can send the user to the desktop.
     pub(crate) async fn interrupt_external_session(self: &Arc<Self>, sid: &str) -> HubResult<()> {
-        let mut row = self
+        let row = self
             .db
             .get_session(sid)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
-        self.spectate.stop(sid).await;
 
-        // If the adapter exposes the exact external desktop PID for this session, send a gentle SIGINT
-        // (equivalent to pressing Ctrl+C / Esc in desktop terminal) to interrupt the running turn cleanly.
+        let mut target_pid: Option<u32> = None;
         if let Ok(adapter) = self.get_adapter(row.harness)
             && let Ok(acts) = adapter.external_activity().await
         {
@@ -2939,27 +3181,39 @@ impl HubRuntime {
                     && pid > 1
                     && pid != std::process::id()
                 {
-                    #[cfg(unix)]
-                    {
-                        let _ = tokio::process::Command::new("kill")
-                            .args(["-INT", &pid.to_string()])
-                            .status()
-                            .await;
-                    }
+                    target_pid = Some(pid);
                     break;
                 }
             }
         }
-
-        row.summary.control = SessionControl::Resumable;
-        row.summary.status = SessionStatus::Idle;
-        row.summary.live = None;
-        row.summary.updated_at = now_ms();
-        self.db
-            .upsert_session(&row.native_id, &row.summary, false)?;
-        self.publish_session_upserted(&row.summary)?;
-        let _ = self.emit_notice_item(sid, "", NoticeLevel::Info, NoticeCode::Interrupted, None);
-        Ok(())
+        let unavailable = || {
+            HubError::protocol_with_data(
+                ErrorCode::CapabilityUnavailable,
+                "the desktop process running this session is unknown; stop it on the computer",
+                json!({ "cap": "interrupt", "reason": "external_process_unknown", "hint": "origin" }),
+            )
+        };
+        let Some(pid) = target_pid else {
+            return Err(unavailable());
+        };
+        #[cfg(unix)]
+        {
+            let delivered = tokio::process::Command::new("kill")
+                .args(["-INT", &pid.to_string()])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !delivered {
+                return Err(unavailable());
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Err(unavailable())
+        }
     }
 
     pub(crate) async fn try_auto_drain_external_queue(self: &Arc<Self>, sid: &str) {
@@ -2969,6 +3223,10 @@ impl HubRuntime {
         let Some(first) = queue.first() else {
             return;
         };
+        // A failed or unknown head waits for the user; don't take the session over for nothing.
+        if first.state != hub_proto::QueueItemState::Queued {
+            return;
+        }
         let Ok(Some(device)) = self.db.get_device(&first.device_id) else {
             return;
         };
@@ -3024,16 +3282,7 @@ impl HubRuntime {
                 }
             }
         }
-        let mut seen: HashSet<String> = bg.queue.iter().map(|q| q.id.clone()).collect();
-        for q in hub_q {
-            if seen.insert(q.id.clone()) {
-                bg.queue.push(BgQueueItem {
-                    id: q.id,
-                    text: q.input.text,
-                    ts: q.created_at,
-                });
-            }
-        }
+        let meta = merge_hub_queue_into_bg(&mut bg, hub_q);
         let total_queued = bg.queue.len() as u32;
 
         let summary = {
@@ -3048,7 +3297,7 @@ impl HubRuntime {
         self.publish_event(
             EventKind::BgUpdated,
             Some(&managed.sid),
-            serde_json::to_value(BgUpdatedEvent { bg })?,
+            json!({ "bg": bg_json_with_queue_meta(&bg, &meta)? }),
         )?;
         self.publish_session_upserted(&summary)?;
         Ok(())
@@ -3489,6 +3738,7 @@ impl HubRuntime {
             AdapterEvent::ItemStarted { mut item } => {
                 apply_item_overrides(managed, &mut item, false);
                 item.seq = self.allocate_managed_item_seq(managed, &item.id);
+                self.blobs.adopt_tool_images(&self.db, &item);
                 let _ = self.db.upsert_item(&sid, &item);
                 let maybe_summary = update_live_from_item(managed, &item);
                 if let Ok(val) = serde_json::to_value(ItemEvent { item }) {
@@ -3522,6 +3772,7 @@ impl HubRuntime {
                     }
                     st.last_activity = Instant::now();
                 }
+                self.blobs.adopt_tool_images(&self.db, &item);
                 let _ = self.db.upsert_item(&sid, &item);
                 if let Ok(val) = serde_json::to_value(ItemEvent { item }) {
                     let _ = self.publish_event(EventKind::ItemCompleted, Some(&sid), val);
@@ -3836,18 +4087,10 @@ impl HubRuntime {
             }
             AdapterEvent::BgChanged { mut bg } => {
                 // Merge Hub SQLite queue into adapter BgState and keep summary.queued synced (P2-03).
-                let mut seen: HashSet<String> = bg.queue.iter().map(|q| q.id.clone()).collect();
-                if let Ok(hub_q) = self.db.list_queue(&sid) {
-                    for q in hub_q {
-                        if seen.insert(q.id.clone()) {
-                            bg.queue.push(BgQueueItem {
-                                id: q.id,
-                                text: q.input.text,
-                                ts: q.created_at,
-                            });
-                        }
-                    }
-                }
+                let meta = match self.db.list_queue(&sid) {
+                    Ok(hub_q) => merge_hub_queue_into_bg(&mut bg, hub_q),
+                    Err(_) => Vec::new(),
+                };
                 let total_queued = bg.queue.len() as u32;
                 let summary = {
                     let mut st = managed.state.lock().unwrap();
@@ -3857,8 +4100,9 @@ impl HubRuntime {
                     st.summary.clone()
                 };
                 let _ = self.db.upsert_session(&managed.native_id, &summary, false);
-                if let Ok(val) = serde_json::to_value(BgUpdatedEvent { bg }) {
-                    let _ = self.publish_event(EventKind::BgUpdated, Some(&sid), val);
+                if let Ok(val) = bg_json_with_queue_meta(&bg, &meta) {
+                    let _ =
+                        self.publish_event(EventKind::BgUpdated, Some(&sid), json!({ "bg": val }));
                 }
                 let _ = self.publish_session_upserted(&summary);
             }
@@ -4392,6 +4636,65 @@ fn merge_subagent_items(cached: &mut Vec<Item>, native: Vec<Item>, prefer_native
             }
             Some(_) => {}
             None => cached.push(item),
+        }
+    }
+}
+
+/// Appends Hub-queued rows not already listed (engine-native entries come first) to `bg.queue` and
+/// returns their dispatch facts for `bg.queueMeta`.
+fn merge_hub_queue_into_bg(
+    bg: &mut BgState,
+    rows: Vec<crate::storage::QueueRow>,
+) -> Vec<hub_proto::BgQueueMeta> {
+    let mut seen: HashSet<String> = bg.queue.iter().map(|q| q.id.clone()).collect();
+    let mut meta = Vec::new();
+    for q in rows {
+        if !seen.insert(q.id.clone()) {
+            continue;
+        }
+        meta.push(hub_proto::BgQueueMeta {
+            id: q.id.clone(),
+            state: q.state,
+            error: q.last_error.clone(),
+            op: q.client_op.clone(),
+            attachments: q.input.attachments.as_ref().map_or(0, |a| a.len() as u32),
+            refs: q.input.refs.as_ref().map_or(0, |r| r.len() as u32),
+            comments: q.input.comments.as_ref().map_or(0, |c| c.len() as u32),
+        });
+        bg.queue.push(BgQueueItem {
+            id: q.id,
+            text: q.input.text,
+            ts: q.created_at,
+        });
+    }
+    meta
+}
+
+/// Serialized `BgState` plus `queueMeta` (Hub queue dispatch state, `HubFeatures.queueDispatchState`).
+/// The field rides on the JSON object rather than on `BgState` itself because adapters build
+/// `BgState` literals; clients that do not know it ignore it.
+fn bg_json_with_queue_meta(bg: &BgState, meta: &[hub_proto::BgQueueMeta]) -> HubResult<Value> {
+    let mut val = serde_json::to_value(bg)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("queueMeta".to_string(), serde_json::to_value(meta)?);
+    }
+    Ok(val)
+}
+
+/// Where a queue entry goes after a failed hand-over: back to `queued` when the session was only
+/// busy or not running here (it drains later), otherwise `failed` with the error code.
+fn queue_state_after_dispatch_error(err: HubError) -> (hub_proto::QueueItemState, Option<String>) {
+    let body = err.into_error_body();
+    match body.code {
+        ErrorCode::SessionBusy | ErrorCode::SessionBusyElsewhere | ErrorCode::SessionNotManaged => {
+            (hub_proto::QueueItemState::Queued, None)
+        }
+        code => {
+            let name = serde_json::to_value(code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "INTERNAL".to_string());
+            (hub_proto::QueueItemState::Failed, Some(name))
         }
     }
 }

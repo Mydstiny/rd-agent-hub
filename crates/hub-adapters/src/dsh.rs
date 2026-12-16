@@ -838,7 +838,9 @@ impl HarnessAdapter for DshAdapter {
         let (tx, mut rx) = oneshot::channel();
         tokio::spawn(async move {
             let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            let mut seen = HashSet::new();
+            // Push by content version, not first sight of an id: a later tool result under the
+            // same id must reach the timeline (B14).
+            let mut seen = crate::watch::WatchEmitter::new();
             let mut sig = None;
             let mut cursor = IncrementalJsonlCursor::new(path.clone());
             let mut all_entries: Vec<Value> = Vec::new();
@@ -848,9 +850,7 @@ impl HarnessAdapter for DshAdapter {
                     if file_signature_changed(&path, &mut sig) {
                         if let Ok(items) = parse_dsh_history_items(&path, &owned_id) {
                             for item in items {
-                                if seen.insert(item.id.clone()) {
-                                    let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                                }
+                                seen.push(&sink, item);
                             }
                         }
                         true
@@ -868,9 +868,7 @@ impl HarnessAdapter for DshAdapter {
                                 all_entries.extend(new_vals);
                                 let items = parse_dsh_entries_to_items(&all_entries, &owned_id);
                                 for item in items {
-                                    if seen.insert(item.id.clone()) {
-                                        let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                                    }
+                                    seen.push(&sink, item);
                                 }
                                 true
                             } else {

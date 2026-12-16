@@ -289,6 +289,7 @@ impl HubRuntime {
                     .flatten()
                     .map(|existing| existing.seq)
                     .unwrap_or_else(|| self.db.next_item_seq(sid).unwrap_or(1));
+                self.blobs.adopt_tool_images(&self.db, &item);
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
                     let _ = self.publish_event(EventKind::ItemStarted, Some(sid), val);
@@ -313,6 +314,7 @@ impl HubRuntime {
                 {
                     return;
                 }
+                self.blobs.adopt_tool_images(&self.db, &item);
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
                     let _ = self.publish_event(EventKind::ItemCompleted, Some(sid), val);

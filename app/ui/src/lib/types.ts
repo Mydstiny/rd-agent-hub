@@ -206,6 +206,8 @@ export interface HubSnapshotDto {
   engines: EngineRowDto[];
   activeSessionsCount: number;
   recentSessions: ActiveSessionDto[];
+  /** Running / awaiting sessions filtered over the whole table (same predicate as the count). */
+  activeSessions?: ActiveSessionDto[];
   devices: PairedDeviceDto[];
   texthelper: TextHelperUiStateDto;
   pendingSas?: PendingSasDto | null;

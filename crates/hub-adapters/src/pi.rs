@@ -754,16 +754,16 @@ impl HarnessAdapter for PiAdapter {
         let (tx, mut rx) = oneshot::channel();
         tokio::spawn(async move {
             let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            let mut seen = HashSet::new();
+            // Push by content version, not first sight of an id: a later tool result under the
+            // same id must reach the timeline (B14).
+            let mut seen = crate::watch::WatchEmitter::new();
             let mut sig = None;
             loop {
                 if file_signature_changed(&path, &mut sig)
                     && let Ok(items) = parse_pi_history_items(&path, &owned_id)
                 {
                     for item in items {
-                        if seen.insert(item.id.clone()) {
-                            let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                        }
+                        seen.push(&sink, item);
                     }
                 }
                 tokio::select! {
