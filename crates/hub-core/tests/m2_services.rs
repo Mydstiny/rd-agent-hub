@@ -65,6 +65,8 @@ fn git_cmd(dir: &Path, args: &[&str]) -> String {
 fn init_temp_git_repo(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     git_cmd(dir, &["init", "-b", "main"]);
+    // Git for Windows turns autocrlf on system-wide; these tests compare file bytes.
+    git_cmd(dir, &["config", "core.autocrlf", "false"]);
     git_cmd(dir, &["config", "user.name", "RD Test"]);
     git_cmd(dir, &["config", "user.email", "rd-test@example.com"]);
     git_cmd(dir, &["config", "commit.gpgsign", "false"]);

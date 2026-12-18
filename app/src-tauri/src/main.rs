@@ -28,6 +28,7 @@ const TRAY_ID: &str = "rd-agent-hub-tray";
 const POPOVER_LABEL: &str = "popover";
 const POPOVER_WIDTH_LOGICAL: f64 = 388.0;
 const POPOVER_HEIGHT_LOGICAL: f64 = 600.0;
+#[cfg(target_os = "macos")]
 const POPOVER_CORNER_RADIUS: f64 = 18.0;
 /// After the popover WebView is created, wait at most this long for the page's `popover_ui_ready`
 /// before showing the window anyway, so a slow first paint never leaves the panel hidden.
@@ -821,6 +822,7 @@ fn main() {
 
     let single_instance_life = Arc::new(Mutex::new(None::<PopoverLifecycle>));
     let single_instance_life_cb = Arc::clone(&single_instance_life);
+    #[cfg(target_os = "macos")]
     let reopen_life_cb = Arc::clone(&single_instance_life);
 
     let app = tauri::Builder::default()
@@ -948,6 +950,7 @@ fn main() {
 
             let life_menu = life.clone();
             let life_tray = life.clone();
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(build_tray_image_ex(initial_state, false))
                 .tooltip("RD Agent Hub")
@@ -1205,6 +1208,7 @@ fn main() {
         .expect("error building RD Agent Hub app");
 
     let mut log_guard_for_exit = _log_guard;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     app.run(move |handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {

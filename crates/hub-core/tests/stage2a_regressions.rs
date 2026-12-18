@@ -96,6 +96,8 @@ fn init_git_repo(dir: &Path) {
         );
     };
     run(&["init", "-b", "main"]);
+    // Git for Windows turns autocrlf on system-wide; these tests compare file bytes.
+    run(&["config", "core.autocrlf", "false"]);
     run(&["config", "user.email", "test@example.com"]);
     run(&["config", "user.name", "Test"]);
     fs::write(dir.join("README.md"), "hello\n").unwrap();
@@ -644,14 +646,23 @@ async fn p1_02_monotonic_seq_item_patch_approval_rollback_and_per_device_cap() {
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     let before_close = mock.close_calls.load(Ordering::SeqCst);
-    rt.dispatch_rpc(
-        &ctx,
-        MethodName::SessionRelease,
-        json!({ "sid": sid }),
-        Some("op_rel1".into()),
-    )
-    .await
-    .unwrap();
+    // The interrupted turn ends a moment later; under load (Windows, the whole file in parallel) 60 ms was not
+    // always enough, so the release is retried while the session still reports a running turn.
+    let mut released = None;
+    for attempt in 0..40 {
+        let op = format!("op_rel1_{attempt}");
+        match rt
+            .dispatch_rpc(&ctx, MethodName::SessionRelease, json!({ "sid": sid }), Some(op))
+            .await
+        {
+            Ok(v) => {
+                released = Some(v);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    released.expect("session released once the interrupted turn ended");
     assert_eq!(mock.close_calls.load(Ordering::SeqCst), before_close + 1);
 
     rt.dispatch_rpc(
