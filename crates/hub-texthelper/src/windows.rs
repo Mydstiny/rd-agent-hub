@@ -26,9 +26,9 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
     GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME,
 };
-use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, ProcessIdToSessionId,
-};
+// In `windows` 0.62 this one lives with the Remote Desktop APIs, not with Threading.
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,

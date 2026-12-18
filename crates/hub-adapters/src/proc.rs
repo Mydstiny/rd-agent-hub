@@ -127,7 +127,7 @@ impl ManagedChild {
 
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
+            // tokio's Command has creation_flags itself on Windows.
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -232,7 +232,8 @@ impl Drop for ManagedChild {
     }
 }
 
-#[cfg(test)]
+// Every test here is Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
