@@ -7,7 +7,9 @@ use hub_adapters::{
     QueuedMessage, QuotaSnapshot, RewindOutcome, SendMode, SpectateHandle, TurnRef, UserInput,
 };
 use hub_core::diagnostics::{collect_redacted_log_excerpts, sanitize_log_text};
-use hub_core::paths::{HubPaths, resolve_within_roots, write_private_file};
+#[cfg(unix)]
+use hub_core::paths::resolve_within_roots;
+use hub_core::paths::{HubPaths, write_private_file};
 use hub_core::pki::{PkiManager, sha256_hex};
 use hub_core::runtime::{HubRuntime, RequestContext, RuntimeTuning};
 use hub_core::storage::{DeviceRecord, now_ms};

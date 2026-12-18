@@ -1198,8 +1198,16 @@ async fn m2_handoff_quota_spectate_host_controls_and_diagnostics() {
         ws.rpc("session.watch", json!({ "sids": [] }), None).await["ok"],
         true
     );
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    assert!(!rt.is_spectating(&sid1).await);
+    // Polled, not one fixed sleep: under load the 80 ms grace can end later than 160 ms after the request.
+    let mut spectating = true;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spectating = rt.is_spectating(&sid1).await;
+        if !spectating {
+            break;
+        }
+    }
+    assert!(!spectating);
 
     // 4. Host-local config cap, harness toggle, storage stats, and redacted diagnostics export
     rt.set_global_cap(NormMode::Ask).unwrap();
