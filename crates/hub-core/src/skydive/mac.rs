@@ -44,6 +44,38 @@ struct Status {
     y: u32,
     width: u32,
     height: u32,
+    focus_kind: u32,
+    focus_display_id: u32,
+    focus_x: u32,
+    focus_y: u32,
+    focus_width: u32,
+    focus_height: u32,
+    focus_display_width: u32,
+    focus_display_height: u32,
+}
+
+/// Where the keyboard is in the frontmost app, for a viewer that follows it: a rectangle in the pixels of the
+/// display it is on. `kind` says how exact it is (the caret, the focused control, or only its window).
+fn focus_json(status: &Status) -> Option<Value> {
+    let kind = match status.focus_kind {
+        1 => "caret",
+        2 => "control",
+        3 => "window",
+        _ => return None,
+    };
+    if status.focus_display_width == 0 || status.focus_display_height == 0 {
+        return None;
+    }
+    Some(json!({
+        "kind": kind,
+        "x": status.focus_x,
+        "y": status.focus_y,
+        "width": status.focus_width,
+        "height": status.focus_height,
+        "displayId": status.focus_display_id.to_string(),
+        "displayWidth": status.focus_display_width,
+        "displayHeight": status.focus_display_height,
+    }))
 }
 
 type Check = extern "C" fn(*const c_void) -> bool;
@@ -251,6 +283,9 @@ impl Bridge {
                     body["height"] = json!(status.height);
                     body["displayId"] = json!(status.display_id.to_string());
                 }
+                if let Some(focus) = focus_json(&status) {
+                    body["focus"] = focus;
+                }
                 Ok(body)
             }
             Request::Open {} => self.command(rt, lease, "", ""),
@@ -391,6 +426,32 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Request>(bad).is_err());
         }
+    }
+
+    #[test]
+    fn skydive_focus_is_a_rectangle_with_its_display_or_absent() {
+        let mut status = Status::default();
+        assert!(focus_json(&status).is_none());
+        status.focus_kind = 1;
+        // A kind without a display is not reported: the viewer could not place it.
+        assert!(focus_json(&status).is_none());
+        status.focus_display_id = 7;
+        status.focus_display_width = 3024;
+        status.focus_display_height = 1964;
+        status.focus_x = 1200;
+        status.focus_y = 800;
+        status.focus_width = 1;
+        status.focus_height = 36;
+        let focus = focus_json(&status).unwrap();
+        assert_eq!(focus["kind"], "caret");
+        assert_eq!(focus["x"], 1200);
+        assert_eq!(focus["height"], 36);
+        assert_eq!(focus["displayId"], "7");
+        assert_eq!(focus["displayWidth"], 3024);
+        status.focus_kind = 3;
+        assert_eq!(focus_json(&status).unwrap()["kind"], "window");
+        status.focus_kind = 9;
+        assert!(focus_json(&status).is_none());
     }
 
     #[test]

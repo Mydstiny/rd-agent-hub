@@ -78,7 +78,88 @@ static AudioDeviceID blackHole(void) {
 typedef struct {
     bool installed, running, accessibility, blackHole;
     uint32_t displayCount, displayId, x, y, width, height;
+    // Where the keyboard is in the frontmost app: 1 the caret, 2 the focused control, 3 its window; 0 unknown.
+    // A rectangle in the pixels of the display it is on, never text or the app's name.
+    uint32_t focusKind, focusDisplayId, focusX, focusY, focusWidth, focusHeight, focusDisplayWidth, focusDisplayHeight;
 } RDStatus;
+
+static id attr(id element, CFStringRef key);
+
+static bool isElement(id value) {
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID();
+}
+
+static bool frameOf(id element, CGRect *out) {
+    id position = attr(element, kAXPositionAttribute);
+    id size = attr(element, kAXSizeAttribute);
+    if (!position || !size || CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID()
+        || CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID()) return false;
+    CGPoint p = CGPointZero;
+    CGSize s = CGSizeZero;
+    if (!AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &p)
+        || !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &s)) return false;
+    if (!(s.width >= 1) || !(s.height >= 1)) return false;
+    *out = CGRectMake(p.x, p.y, s.width, s.height);
+    return true;
+}
+
+static bool caretOf(id element, CGRect *out) {
+    id range = attr(element, kAXSelectedTextRangeAttribute);
+    if (!range || CFGetTypeID((__bridge CFTypeRef)range) != AXValueGetTypeID()) return false;
+    CFTypeRef bounds = NULL;
+    if (AXUIElementCopyParameterizedAttributeValue((__bridge AXUIElementRef)element,
+            kAXBoundsForRangeParameterizedAttribute, (__bridge CFTypeRef)range, &bounds) != kAXErrorSuccess || !bounds)
+        return false;
+    CGRect r = CGRectZero;
+    bool ok = CFGetTypeID(bounds) == AXValueGetTypeID() && AXValueGetValue((AXValueRef)bounds, kAXValueCGRectType, &r);
+    CFRelease(bounds);
+    // An empty selection has a caret of no width; a field that reports no geometry answers with a zero rect.
+    if (!ok || !(r.size.height >= 1) || (r.origin.x == 0 && r.origin.y == 0)) return false;
+    if (r.size.width < 1) r.size.width = 1;
+    *out = r;
+    return true;
+}
+
+// Read-only, with a short timeout: a status poll must not hang on an app that does not answer Accessibility.
+static void readFocus(RDStatus *out) {
+    if (!out->accessibility) return;
+    id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+    if (!system) return;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)system, 0.12);
+    id app = attr(system, kAXFocusedApplicationAttribute);
+    if (!isElement(app)) return;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.12);
+    CGRect rect = CGRectZero;
+    uint32_t kind = 0;
+    id element = attr(app, kAXFocusedUIElementAttribute);
+    if (isElement(element)) {
+        if (caretOf(element, &rect)) kind = 1;
+        else if (frameOf(element, &rect)) kind = 2;
+    }
+    if (!kind) {
+        id window = attr(app, kAXFocusedWindowAttribute);
+        if (isElement(window) && frameOf(window, &rect)) kind = 3;
+    }
+    if (!kind) return;
+    CGDirectDisplayID display = 0;
+    uint32_t found = 0;
+    CGPoint centre = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    if (CGGetDisplaysWithPoint(centre, 1, &display, &found) != kCGErrorSuccess || !found) return;
+    CGRect bounds = CGDisplayBounds(display);
+    uint32_t width = (uint32_t)CGDisplayPixelsWide(display);
+    uint32_t height = (uint32_t)CGDisplayPixelsHigh(display);
+    CGRect shown = CGRectIntersection(rect, bounds);
+    if (CGRectIsEmpty(bounds) || !width || !height || CGRectIsNull(shown) || !(shown.size.height >= 1)) return;
+    double sx = width / bounds.size.width, sy = height / bounds.size.height;
+    out->focusKind = kind;
+    out->focusDisplayId = display;
+    out->focusDisplayWidth = width;
+    out->focusDisplayHeight = height;
+    out->focusX = MIN(width - 1, (uint32_t)((shown.origin.x - bounds.origin.x) * sx));
+    out->focusY = MIN(height - 1, (uint32_t)((shown.origin.y - bounds.origin.y) * sy));
+    out->focusWidth = MAX(1u, MIN(width - out->focusX, (uint32_t)(shown.size.width * sx)));
+    out->focusHeight = MAX(1u, MIN(height - out->focusY, (uint32_t)(shown.size.height * sy)));
+}
 
 bool rd_sky_status(RDStatus *out) {
     @autoreleasepool {
@@ -87,6 +168,7 @@ bool rd_sky_status(RDStatus *out) {
         out->running = running() != nil;
         out->accessibility = AXIsProcessTrusted();
         out->blackHole = blackHole() != kAudioObjectUnknown;
+        readFocus(out);
         CGEventRef event = CGEventCreate(NULL);
         if (event == NULL) return true;
         CGPoint point = CGEventGetLocation(event);
@@ -125,6 +207,42 @@ static bool focused(id app, id field, pid_t pid) {
     return unlocked() && running().processIdentifier == pid && running().active
         && owned(field, pid) && [attr(app, kAXFocusedUIElementAttribute) isEqual:field]
         && [attr(field, kAXEnabledAttribute) boolValue] && [attr(field, kAXFocusedAttribute) boolValue];
+}
+
+// Skydive is running but another app is in front: bring it forward, as opening it would. Nothing is typed here.
+static void bringForward(pid_t pid) {
+    NSRunningApplication *app = running();
+    if (!app || app.processIdentifier != pid || app.active) return;
+    [app activateWithOptions:NSApplicationActivateAllWindows];
+    for (int i = 0; i < 12; i++) {
+        usleep(50000);
+        NSRunningApplication *now = running();
+        if (!now || now.processIdentifier != pid || now.active) return;
+    }
+}
+
+// The one text area of the focused window, if there is exactly one: bounded, inside the verified process only.
+static void collectTextAreas(id element, pid_t pid, int depth, int *visited, NSMutableArray *found) {
+    if (depth > 7 || *visited > 240 || found.count > 1 || !owned(element, pid)) return;
+    *visited += 1;
+    NSString *role = attr(element, kAXRoleAttribute);
+    if ([role isEqual:@"AXTextArea"]) { [found addObject:element]; return; }
+    NSArray *children = attr(element, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class] || children.count > 48) return;
+    for (id child in children) collectTextAreas(child, pid, depth + 1, visited, found);
+}
+
+static void focusComposer(id app, pid_t pid) {
+    id window = attr(app, kAXFocusedWindowAttribute);
+    if (!owned(window, pid)) return;
+    NSMutableArray *found = [NSMutableArray array];
+    int visited = 0;
+    collectTextAreas(window, pid, 0, &visited, found);
+    if (found.count != 1) return;
+    id field = found.firstObject;
+    if (![attr(field, kAXEnabledAttribute) boolValue]) return;
+    AXUIElementSetAttributeValue((__bridge AXUIElementRef)field, kAXFocusedAttribute, kCFBooleanTrue);
+    usleep(60000);
 }
 
 static bool isSendLabel(NSString *s) {
@@ -176,6 +294,18 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
         if (!app) return "FOCUS_REQUIRED";
         AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.35);
         id field = attr(app, kAXFocusedUIElementAttribute);
+        if (!focused(app, field, pid)) {
+            // The instruction comes from a phone: nobody is at the Mac to click Skydive's field first. Bring the
+            // app forward and, if its window has exactly one text area, put the keyboard there; every check below
+            // still has to pass on the field that ends up focused.
+            if (!check(ctx)) return "FORBIDDEN";
+            bringForward(pid);
+            field = attr(app, kAXFocusedUIElementAttribute);
+            if (!focused(app, field, pid)) {
+                focusComposer(app, pid);
+                field = attr(app, kAXFocusedUIElementAttribute);
+            }
+        }
         if (!focused(app, field, pid)) return "FOCUS_REQUIRED";
         NSString *role = attr(field, kAXRoleAttribute);
         NSString *subrole = attr(field, kAXSubroleAttribute);

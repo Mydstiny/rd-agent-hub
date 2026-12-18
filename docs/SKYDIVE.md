@@ -37,3 +37,31 @@ target/sky-fixture
 ```
 
 Device acceptance still requires checking the installed Skydive version's actual Accessibility tree, input selection and audio delivery, focus changes, lock and disconnect, multiple display layouts and a real remote session. Verify that existing drafts, other apps and unsupported fields remain untouched.
+
+## Focus and bringing Skydive forward (2026-12-18)
+
+- `status` also answers `focus` when Accessibility is granted and the frontmost app tells where its keyboard is:
+  `{kind, x, y, width, height, displayId, displayWidth, displayHeight}`, a rectangle in the pixels of the display it
+  is on. `kind` is `caret` (the insertion point), `control` (the focused element) or `window` (only the focused
+  window is known). No text and no app name are read. Each Accessibility call has a 0.12 s timeout, so a status poll
+  cannot hang on an app that does not answer.
+- `send` no longer needs someone at the Mac to click Skydive's field first. When Skydive is running but not in
+  front, it is brought forward; when its focused window has exactly one text area (bounded search: depth 7, 240
+  nodes, inside the verified process), the keyboard is put there. Every earlier check then still has to pass on the
+  field that ends up focused (empty, settable, focused, same process), and anything else is `FOCUS_REQUIRED`.
+- Not verified against the real Skydive build: its Accessibility tree, the send-button labels, and whether its
+  window has a single text area.
+
+## What the real Skydive looks like on the development Mac (2026-12-18)
+
+Checked after the Hub with this endpoint was installed:
+
+- `open` of `/Applications/ChatGPT.app/Contents/Resources/Skydive.app` returns success, but no process with bundle
+  id `com.openai.sky.dive` stays: the only Skydive process is `Skydive Helper` (`com.openai.sky.dive.agent`), run
+  from `~/.codex/skydive/Skydive.app/Contents/SharedSupport/SkydiveHelper.app`, started days earlier.
+- So `running()` (exactly one `com.openai.sky.dive` at the ChatGPT path) is never true here, `status.running` stays
+  false, and the client never enables `send` or the microphone.
+- Not known yet, and needed before `send` can work: which process owns the window the user types into (the helper,
+  or a short-lived front end), how that window is brought up (the client text mentions a custom hotkey), and its
+  Accessibility tree. This has to be looked at on the Mac with Skydive on screen.
+
