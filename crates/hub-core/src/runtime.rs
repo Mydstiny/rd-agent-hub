@@ -22,14 +22,13 @@ use hub_adapters::{HarnessAdapter, LoginEnv};
 use hub_proto::{
     BlobBeginParams, ConnectionScope, DEVICE_CERT_RENEW_WINDOW_DAYS, DeviceAuthErrorCode,
     DeviceRenameParams, DeviceRenewParams, DeviceRenewResult, DeviceRole, ErrorBody, ErrorCode,
-    EventKind, EventTag, HarnessError, HarnessErrorCode, HarnessId, HarnessInfo,
-    HarnessModelsParams, HarnessModelsResult, HarnessState, HarnessUpdatedEvent,
-    HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures, HubHelloParams,
-    HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult, HubStateResult, HubUpdatedEvent,
-    MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams, OpReadResult, OpState,
-    PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams, ProjectBrowseResult,
-    ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag, ServerFrame,
-    SessionRemovedEvent, SessionSummary, SessionUpsertedEvent, SessionWatchParams,
+    EventKind, EventTag, HarnessErrorCode, HarnessId, HarnessInfo, HarnessModelsParams,
+    HarnessModelsResult, HarnessUpdatedEvent, HelloDeviceSummary, HelloResumeResult, HubDefaults,
+    HubFeatures, HubHelloParams, HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult,
+    HubStateResult, HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams,
+    OpReadResult, OpState, PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams,
+    ProjectBrowseResult, ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag,
+    ServerFrame, SessionRemovedEvent, SessionSummary, SessionUpsertedEvent, SessionWatchParams,
     WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS,
     WS_PING_INTERVAL_SECS,
 };
@@ -311,6 +310,8 @@ pub struct HubRuntime {
     pub tuning: RuntimeTuning,
     pub(crate) bound_port: AtomicU64,
     pub(crate) quota_refresh_at: Mutex<HashMap<HarnessId, std::time::Instant>>,
+    auth_recheck: Mutex<HashSet<HarnessId>>,
+    auth_recheck_wake: Arc<Notify>,
     pub(crate) usage_scanner: Arc<crate::usage_scanner::UsageScanner>,
     pub(crate) ui_notify_tx: broadcast::Sender<()>,
     server_status: RwLock<(bool, Option<String>)>,
@@ -472,6 +473,8 @@ impl HubRuntime {
             tuning,
             bound_port: AtomicU64::new(u64::from(bound_port)),
             quota_refresh_at: Mutex::new(HashMap::new()),
+            auth_recheck: Mutex::new(HashSet::new()),
+            auth_recheck_wake: Arc::new(Notify::new()),
             usage_scanner: Arc::new(crate::usage_scanner::UsageScanner::default_os()),
             ui_notify_tx,
             server_status: RwLock::new((false, None)),
@@ -516,6 +519,8 @@ impl HubRuntime {
         let mut shutdown_rx = self.maintenance_shutdown.subscribe();
         let defer_probes = self.tuning.defer_initial_probes;
         let idle_timeout = self.tuning.idle_session_timeout;
+        // Its own handle: waiting on it must not keep the runtime alive.
+        let auth_wake = Arc::clone(&self.auth_recheck_wake);
 
         let handle = tokio::spawn(async move {
             if !defer_probes && let Some(rt) = rt_weak.upgrade() {
@@ -542,7 +547,7 @@ impl HubRuntime {
             quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             quota_tick.tick().await;
 
-            // A signed-out harness blocks sending on every client: look again soon after the user signs in.
+            // Clients warn about a signed-out harness: look again soon after the user signs in.
             let mut signin_tick = tokio::time::interval(SIGNED_OUT_REPROBE_INTERVAL);
             signin_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             signin_tick.tick().await;
@@ -616,6 +621,14 @@ impl HubRuntime {
                                     }
                                 }
                             } => {}
+                        }
+                    }
+                    _ = auth_wake.notified() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        let ids: Vec<HarnessId> =
+                            rt.auth_recheck.lock().unwrap().drain().collect();
+                        for id in ids {
+                            rt.reprobe_harness(id).await;
                         }
                     }
                     _ = signin_tick.tick() => {
@@ -765,23 +778,11 @@ impl HubRuntime {
         self.store_harness_info(fresh);
     }
 
-    /// Marks a harness as signed out as soon as one of its turns says so. The re-probe loop clears it
-    /// once the user has signed in again.
-    pub(crate) fn mark_harness_signed_out(&self, id: HarnessId) {
-        let current = self
-            .harness_cache
-            .read()
-            .unwrap()
-            .iter()
-            .find(|h| h.id == id)
-            .cloned();
-        if let Some(mut info) = current {
-            info.state = HarnessState::Error;
-            info.error = Some(HarnessError {
-                code: HarnessErrorCode::HarnessNotLoggedIn,
-            });
-            self.store_harness_info(info);
-        }
+    /// A turn failed on its login: ask the harness itself again now instead of trusting the error text (a
+    /// wrong key in one project's settings says nothing about the others).
+    pub(crate) fn request_auth_recheck(&self, id: HarnessId) {
+        self.auth_recheck.lock().unwrap().insert(id);
+        self.auth_recheck_wake.notify_one();
     }
 
     fn store_harness_info(&self, fresh: HarnessInfo) {

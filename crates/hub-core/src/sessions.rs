@@ -4127,7 +4127,7 @@ impl HubRuntime {
                         == Some("HARNESS_NOT_LOGGED_IN");
                 if signed_out {
                     let harness = managed.state.lock().unwrap().summary.harness;
-                    self.mark_harness_signed_out(harness);
+                    self.request_auth_recheck(harness);
                 }
                 let _ = self.emit_notice_item(&sid, &turn_id, level, code, data);
             }
