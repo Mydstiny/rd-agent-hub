@@ -198,12 +198,12 @@ pub fn is_accessibility_trusted(prompt: bool) -> bool {
     }
 }
 
-/// Forgets this app's Accessibility entry and asks macOS for it again. After an update the old entry can still look
-/// switched on although it belongs to the previous build; only a new one works. Never grants anything by itself.
-pub fn renew_accessibility_request() -> Result<(), String> {
+/// Opens the Accessibility settings, ready for this app to be added. After an update the old entry can still look
+/// switched on although it belongs to the previous build, so a void one is dropped first. Never grants anything.
+pub fn request_accessibility() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::renew_accessibility_request()
+        macos::request_accessibility()
     }
     #[cfg(not(target_os = "macos"))]
     {

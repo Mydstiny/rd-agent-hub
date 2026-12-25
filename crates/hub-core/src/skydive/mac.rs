@@ -17,7 +17,7 @@ pub(super) enum Request {
     Status {},
     #[serde(rename = "open")]
     Open {},
-    /// Opens the Accessibility settings and the Hub's guide on this Mac. The person there switches it on.
+    /// Opens the Accessibility settings on this Mac, with the Hub to drag into the list. The person there does it.
     #[serde(rename = "authorize")]
     Authorize {},
     #[serde(rename = "send")]
@@ -300,8 +300,7 @@ impl Bridge {
                 }
                 lease.check(rt)?;
                 if !status.accessibility {
-                    rt.open_accessibility_settings()
-                        .map_err(|_| "OPEN_FAILED")?;
+                    rt.request_accessibility().map_err(|_| "OPEN_FAILED")?;
                     rt.ask_access_guide();
                 }
                 Ok(json!({"ok":true,"code":"OPENED"}))

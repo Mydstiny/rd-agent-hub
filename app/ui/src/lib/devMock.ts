@@ -284,13 +284,6 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case 'set_paused':
       snapshot.paused = Boolean(args.paused);
       return null;
-    case 'accessibility_granted':
-      return params.get('ax') === 'granted';
-    case 'access_guide_open':
-      return params.has('ax');
-    case 'renew_accessibility_request':
-    case 'set_access_guide_open':
-      return null;
     case 'set_texthelper_enabled':
       snapshot.texthelper.enabled = Boolean(args.enabled);
       return null;

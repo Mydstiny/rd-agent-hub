@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod access_panel;
 mod commands;
 mod tray_icon;
 mod updater;
@@ -55,8 +57,6 @@ static POPOVER_REVEAL_PENDING: AtomicBool = AtomicBool::new(false);
 /// menu-bar icon blurs the popover on mouse-down, before the tray `Click` (mouse-up) arrives; that
 /// click must count as "close", not reopen the popover that is fading out.
 static POPOVER_BLUR_HIDE_AT_MS: AtomicU64 = AtomicU64::new(0);
-/// The Accessibility guide is on screen: the popover stays while the user works in System Settings.
-pub(crate) static ACCESS_GUIDE_OPEN: AtomicBool = AtomicBool::new(false);
 /// A tray click this soon after a blur-close belongs to the same gesture.
 const TRAY_CLICK_AFTER_BLUR_MS: u64 = 400;
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
@@ -188,7 +188,7 @@ fn apply_tray_icon(tray: &TrayIcon, state: TrayVisualState, running_dim: bool, i
     let _ = tray.set_tooltip(Some(tip));
 }
 
-fn detect_is_zh(lang_pref: &str) -> bool {
+pub(crate) fn detect_is_zh(lang_pref: &str) -> bool {
     if lang_pref == "zh-CN" {
         return true;
     }
@@ -412,7 +412,6 @@ fn begin_hide_popover(win: &WebviewWindow) -> bool {
     if POPOVER_HIDING.swap(true, Ordering::SeqCst) {
         return true;
     }
-    ACCESS_GUIDE_OPEN.store(false, Ordering::SeqCst);
     let _ = win.emit("hub-popover-hiding", ());
     animate_popover_alpha(win, 0.0, POPOVER_FADE_OUT_MS, true, true);
     true
@@ -431,7 +430,6 @@ fn attach_popover_handlers(win: &WebviewWindow, life: &PopoverLifecycle) {
             if !life_clone.show_window_on_start
                 && !life_clone.window_fallback_mode
                 && !life_clone.in_modal_dialog.load(Ordering::SeqCst)
-                && !ACCESS_GUIDE_OPEN.load(Ordering::SeqCst)
                 && popover_is_open(&win_clone)
                 && begin_hide_popover(&win_clone)
             {
@@ -882,10 +880,6 @@ fn main() {
             commands::revoke_device,
             commands::set_texthelper_enabled,
             commands::open_accessibility_settings,
-            commands::accessibility_granted,
-            commands::renew_accessibility_request,
-            commands::set_access_guide_open,
-            commands::access_guide_open,
             commands::set_paused,
             commands::export_diagnostics,
             commands::hide_popover,
@@ -1103,6 +1097,11 @@ fn main() {
             let app_handle = app.handle().clone();
             let rt_events = Arc::clone(&monitor_rt);
             let life_events = final_life.clone();
+            #[cfg(target_os = "macos")]
+            {
+                let life = final_life.clone();
+                access_panel::on_return(move |app| show_popover(app, &life, None));
+            }
             monitor_tokio_bg.spawn(async move {
                 let mut ui_rx = rt_events.subscribe_ui_updates();
                 let mut prev_tray = initial_state;
@@ -1162,9 +1161,8 @@ fn main() {
                         show_popover(&app_handle, &life_events, None);
                     }
                     if rt_events.take_access_guide_request() {
-                        ACCESS_GUIDE_OPEN.store(true, Ordering::SeqCst);
-                        show_popover(&app_handle, &life_events, None);
-                        let _ = app_handle.emit("hub-access-guide", ());
+                        #[cfg(target_os = "macos")]
+                        access_panel::show(&app_handle, cur_is_zh, false);
                     }
 
                     prev_sas_id = cur_sas_id;

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import AccessGuide from './components/AccessGuide.svelte';
   import DevicesTab from './components/DevicesTab.svelte';
   import Icon from './components/Icons.svelte';
   import LiveAlerts from './components/LiveAlerts.svelte';
@@ -58,8 +57,6 @@
   let diagExportedPath = $state<string | null>(null);
   let busyAction = $state<string | null>(null);
   let nowMs = $state<number>(Date.now());
-  /** The Accessibility guide covers the popover until the permission is there or the user puts it off. */
-  let accessGuide = $state(false);
   let onboardingDismissed = $state<boolean>(
     typeof localStorage !== 'undefined' && localStorage.getItem('rdhub_onb_done') === '1',
   );
@@ -86,7 +83,6 @@
 
   let unlistenState: (() => void) | null = null;
   let unlistenNav: (() => void) | null = null;
-  let unlistenGuide: (() => void) | null = null;
   let unlistenShown: (() => void) | null = null;
   let unlistenHiding: (() => void) | null = null;
   let unlistenSnapshot: (() => void) | null = null;
@@ -287,12 +283,6 @@
     await refreshSnapshot();
   }
 
-  function showAccessGuide(open: boolean) {
-    accessGuide = open;
-    void ipc.setAccessGuideOpen(open).catch(() => {});
-    if (!open) void refreshSnapshot();
-  }
-
   function finishOnboarding() {
     onboardingActive = false;
     onboardingDismissed = true;
@@ -389,7 +379,6 @@
       playEnter();
     });
     unlistenHiding = await listenEvent('hub-popover-hiding', () => {
-      accessGuide = false;
       stopTick();
       playExit();
     });
@@ -401,7 +390,6 @@
       acceptBackgroundSnapshot = false;
       applySnapshot(snap);
     });
-    unlistenGuide = await listenEvent('hub-access-guide', () => showAccessGuide(true));
     unlistenNav = await listenEvent<string>('hub-navigate-tab', (tab) => {
       if (tab === 'overview' || tab === 'pair' || tab === 'devices' || tab === 'settings') {
         finishOnboarding();
@@ -409,8 +397,6 @@
       }
     });
     await refreshSnapshot(true);
-    // A device may have asked for the guide before this page was listening.
-    if (await ipc.accessGuideOpen().catch(() => false)) showAccessGuide(true);
     await tick();
     if (isTauriEnv()) void ipc.popoverUiReady().catch(() => {});
     playEnter();
@@ -420,7 +406,6 @@
   onDestroy(() => {
     unlistenState?.();
     unlistenNav?.();
-    unlistenGuide?.();
     unlistenShown?.();
     unlistenHiding?.();
     unlistenSnapshot?.();
@@ -501,14 +486,6 @@
           <div class="loading-text">{dict.loading}</div>
         </div>
       {/if}
-    {:else if accessGuide}
-      <AccessGuide
-        {dict}
-        onOpenSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
-        onReRegister={() => void ipc.renewAccessibilityRequest().catch(showError)}
-        onCheck={() => ipc.accessibilityGranted()}
-        onClose={() => showAccessGuide(false)}
-      />
     {:else if onboardingActive}
       <OnboardingFlow
         {dict}
@@ -542,7 +519,7 @@
           })}
         onToggleTextHelper={(enabled: boolean) =>
           runAction('th', () => ipc.setTexthelperEnabled(enabled))}
-        onOpenAxSettings={() => showAccessGuide(true)}
+        onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
         onComplete={finishOnboarding}
       />
     {:else}
@@ -675,7 +652,7 @@
                 })}
               onToggleTextHelper={(enabled: boolean) =>
                 runAction('th', () => ipc.setTexthelperEnabled(enabled))}
-              onOpenAxSettings={() => showAccessGuide(true)}
+              onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
               onToggleSkydive={(enabled: boolean) => runAction('skydive', () => ipc.setSkydiveEnabled(enabled))}
               onToggleDiscovery={(enabled: boolean) =>
                 runAction('disc', () => ipc.setDiscoveryPairing(enabled))}

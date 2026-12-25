@@ -766,7 +766,7 @@ impl HubRuntime {
         self.ui_notify_tx.subscribe()
     }
 
-    /// Shows the Accessibility guide on this computer, for a paired device that needs the permission.
+    /// Shows how to allow Accessibility on this computer, for a paired device that needs it.
     pub(crate) fn ask_access_guide(&self) {
         self.access_guide_asked
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1341,18 +1341,9 @@ impl HubRuntime {
         self.db.delete_text_binding(binding_id)
     }
 
-    pub fn accessibility_granted(&self) -> bool {
-        hub_texthelper::is_accessibility_trusted(false)
-    }
-
-    /// Drops this app's own Accessibility entry, which an update can leave switched on but void, and asks again.
-    pub fn renew_accessibility_request(&self) -> HubResult<()> {
-        hub_texthelper::renew_accessibility_request()
-            .map_err(|msg| HubError::protocol(ErrorCode::CapabilityUnavailable, msg))
-    }
-
-    pub fn open_accessibility_settings(&self) -> HubResult<()> {
-        hub_texthelper::open_accessibility_settings()
+    /// Opens this computer's settings where the user can allow Accessibility.
+    pub fn request_accessibility(&self) -> HubResult<()> {
+        hub_texthelper::request_accessibility()
             .map_err(|msg| HubError::protocol(ErrorCode::CapabilityUnavailable, msg))
     }
 
