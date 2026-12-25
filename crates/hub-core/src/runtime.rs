@@ -22,13 +22,14 @@ use hub_adapters::{HarnessAdapter, LoginEnv};
 use hub_proto::{
     BlobBeginParams, ConnectionScope, DEVICE_CERT_RENEW_WINDOW_DAYS, DeviceAuthErrorCode,
     DeviceRenameParams, DeviceRenewParams, DeviceRenewResult, DeviceRole, ErrorBody, ErrorCode,
-    EventKind, EventTag, HarnessId, HarnessInfo, HarnessModelsParams, HarnessModelsResult,
-    HarnessUpdatedEvent, HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures,
-    HubHelloParams, HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult, HubStateResult,
-    HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams, OpReadResult,
-    OpState, PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams,
-    ProjectBrowseResult, ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag,
-    ServerFrame, SessionRemovedEvent, SessionSummary, SessionUpsertedEvent, SessionWatchParams,
+    EventKind, EventTag, HarnessError, HarnessErrorCode, HarnessId, HarnessInfo,
+    HarnessModelsParams, HarnessModelsResult, HarnessState, HarnessUpdatedEvent,
+    HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures, HubHelloParams,
+    HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult, HubStateResult, HubUpdatedEvent,
+    MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams, OpReadResult, OpState,
+    PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams, ProjectBrowseResult,
+    ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag, ServerFrame,
+    SessionRemovedEvent, SessionSummary, SessionUpsertedEvent, SessionWatchParams,
     WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS,
     WS_PING_INTERVAL_SECS,
 };
@@ -326,6 +327,7 @@ impl Drop for HubRuntime {
 
 /// How often the advertised network addresses are re-read to detect interface changes.
 const NETWORK_WATCH_INTERVAL: Duration = Duration::from_secs(10);
+const SIGNED_OUT_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum spacing between idle `PRAGMA wal_checkpoint(TRUNCATE)` runs.
 const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -372,7 +374,8 @@ impl HubRuntime {
             let sink_db = db.clone();
             hub_adapters::tool_results::set_tool_image_sink(Some(Box::new(
                 move |_id: &str, mime: &str, bytes: &[u8]| {
-                    let _ = crate::git::store_internal_blob(&sink_store, &sink_db, bytes, mime, None);
+                    let _ =
+                        crate::git::store_internal_blob(&sink_store, &sink_db, bytes, mime, None);
                 },
             )));
         }
@@ -539,6 +542,11 @@ impl HubRuntime {
             quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             quota_tick.tick().await;
 
+            // A signed-out harness blocks sending on every client: look again soon after the user signs in.
+            let mut signin_tick = tokio::time::interval(SIGNED_OUT_REPROBE_INTERVAL);
+            signin_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            signin_tick.tick().await;
+
             let mut last_wal_checkpoint = std::time::Instant::now();
 
             // Watch the advertised address list (Tailscale / EasyTier / Wi-Fi coming and going) and
@@ -608,6 +616,22 @@ impl HubRuntime {
                                     }
                                 }
                             } => {}
+                        }
+                    }
+                    _ = signin_tick.tick() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        if rt.active_connection_count() > 0 {
+                            for id in rt.signed_out_harnesses() {
+                                tokio::select! {
+                                    biased;
+                                    res = shutdown_rx.changed() => {
+                                        if res.is_err() || *shutdown_rx.borrow() {
+                                            return;
+                                        }
+                                    }
+                                    _ = rt.reprobe_harness(id) => {}
+                                }
+                            }
                         }
                     }
                     _ = net_tick.tick() => {
@@ -717,6 +741,87 @@ impl HubRuntime {
         *self.harness_cache.write().unwrap() = infos;
         *self.doctor_cache.write().unwrap() = reports;
         self.notify_ui_changed();
+    }
+
+    /// Probes one harness again and tells everyone when its state changed.
+    pub async fn reprobe_harness(&self, id: HarnessId) {
+        let Ok(adapter) = self.get_adapter(id) else {
+            return;
+        };
+        let cfg = self.config.read().unwrap().clone();
+        let env = self.login_env.read().unwrap().clone();
+        let mut fresh =
+            crate::probe::probe_one_harness(&cfg, &self.compat, &env, adapter.as_ref()).await;
+        let known_models = self
+            .harness_cache
+            .read()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == id)
+            .and_then(|h| h.models.clone());
+        if fresh.models.is_none() {
+            fresh.models = known_models;
+        }
+        self.store_harness_info(fresh);
+    }
+
+    /// Marks a harness as signed out as soon as one of its turns says so. The re-probe loop clears it
+    /// once the user has signed in again.
+    pub(crate) fn mark_harness_signed_out(&self, id: HarnessId) {
+        let current = self
+            .harness_cache
+            .read()
+            .unwrap()
+            .iter()
+            .find(|h| h.id == id)
+            .cloned();
+        if let Some(mut info) = current {
+            info.state = HarnessState::Error;
+            info.error = Some(HarnessError {
+                code: HarnessErrorCode::HarnessNotLoggedIn,
+            });
+            self.store_harness_info(info);
+        }
+    }
+
+    fn store_harness_info(&self, fresh: HarnessInfo) {
+        {
+            let mut cache = self.harness_cache.write().unwrap();
+            let Some(slot) = cache.iter_mut().find(|h| h.id == fresh.id) else {
+                return;
+            };
+            if slot.state == fresh.state
+                && slot.error.as_ref().map(|e| e.code) == fresh.error.as_ref().map(|e| e.code)
+                && slot.version == fresh.version
+            {
+                return;
+            }
+            *slot = fresh.clone();
+        }
+        for r in self.doctor_cache.write().unwrap().iter_mut() {
+            if r.id == fresh.id {
+                r.state = fresh.state;
+            }
+        }
+        if let Ok(val) = serde_json::to_value(HarnessUpdatedEvent { harness: fresh }) {
+            let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
+        }
+        self.notify_ui_changed();
+    }
+
+    fn signed_out_harnesses(&self) -> Vec<HarnessId> {
+        self.harness_cache
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|h| {
+                h.enabled
+                    && h.error
+                        .as_ref()
+                        .is_some_and(|e| e.code == HarnessErrorCode::HarnessNotLoggedIn)
+            })
+            .map(|h| h.id)
+            .collect()
     }
 
     pub async fn get_harness_info(&self, id: HarnessId) -> HubResult<HarnessInfo> {

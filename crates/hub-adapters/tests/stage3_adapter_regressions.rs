@@ -1568,3 +1568,82 @@ async fn p1_17_p2_05_p2_07_agy_config_merge_resume_fallback_incremental_tail_and
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn claude_failed_turn_says_why_and_recognises_an_expired_login() {
+    for (frame, code, text) in [
+        (
+            json!({ "type": "result", "subtype": "success", "is_error": true,
+                "result": "Failed to authenticate: OAuth session expired and could not be refreshed" }),
+            "HARNESS_NOT_LOGGED_IN",
+            "OAuth session expired",
+        ),
+        (
+            json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "errors": ["API Error: 529 overloaded"] }),
+            "HARNESS_PROTOCOL_ERROR",
+            "529",
+        ),
+    ] {
+        let tmp = make_temp_dir("claude-fail");
+        let spawner = FakeProcessSpawner::from_steps(vec![
+            FixtureStep::In {
+                expect: json!({ "type": "control_request", "request": { "subtype": "initialize" } }),
+            },
+            FixtureStep::Out {
+                line: json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "$last_id", "response": {} } }),
+            },
+            FixtureStep::In {
+                expect: json!({ "type": "user" }),
+            },
+            FixtureStep::Out { line: frame },
+        ]);
+        let adapter = ClaudeAdapter::with_spawner(
+            spawner.clone(),
+            tmp.join("claude-projects"),
+            Some("/fake/claude".into()),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut sess = adapter
+            .open(
+                OpenSpec {
+                    cwd: tmp.clone(),
+                    native_id: None,
+                    fork: false,
+                    title: None,
+                    config: ConfigPatch::default(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        sess.send(
+            UserInput {
+                text: "hi".into(),
+                ..Default::default()
+            },
+            SendMode::New,
+        )
+        .await
+        .unwrap();
+        let (mut seen_code, mut seen_text, mut status) = (None, String::new(), None);
+        while status.is_none() {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the turn ends")
+                .expect("events")
+            {
+                AdapterEvent::Notice { data: Some(d), .. } => {
+                    seen_code = d["code"].as_str().map(str::to_string);
+                    seen_text = d["message"].as_str().unwrap_or("").to_string();
+                }
+                AdapterEvent::TurnCompleted { status: s, .. } => status = Some(s),
+                _ => {}
+            }
+        }
+        assert_eq!(seen_code.as_deref(), Some(code));
+        assert!(seen_text.contains(text));
+        assert_eq!(status, Some(TurnStatus::Failed));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

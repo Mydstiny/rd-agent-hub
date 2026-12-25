@@ -3,9 +3,10 @@ use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, IncrementalJsonlCursor, ProcessSpawner, ProcessTerminator,
     RPC_REQUEST_TIMEOUT, RealProcessSpawner, RecentlyClosedTracker, SPECTATE_FALLBACK_POLL,
     SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error, encode_claude_project_slug,
-    file_mtime_ms, global_downgrade_cache, is_file_recently_modified, locate_binary, make_id,
-    now_ms, probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot,
-    stable_id, watch_path_changes, write_ndjson_line,
+    file_mtime_ms, finish_helper_process, global_downgrade_cache, is_file_recently_modified,
+    locate_binary, make_id, now_ms, probe_binary_version, read_jsonl_or_zstd,
+    read_jsonl_or_zstd_head, run_cli_oneshot, stable_id, truncate_err, watch_path_changes,
+    write_ndjson_line,
 };
 use crate::line_reader::LineReader;
 use crate::tool_results::split_tool_result;
@@ -22,11 +23,11 @@ use base64::Engine as _;
 use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgState, Capabilities, ChangeOp,
     ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvMcp, EnvMcpState, EnvPlugin,
-    EnvSkill, EnvState, HarnessId, HarnessState, ImageCap, Item, ItemPayload, ItemStatus, ModeInfo,
-    ModelInfo, NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PlanState, QuestionOption,
-    QuestionPrompt, QuestionState, Quota, QuotaLimited, QuotaState, QuotaWindow, QuotaWindowKind,
-    ReadCap, RewindCap, SessionConfig, SessionUsage, StreamingCap, SubagentState, TodoEntry,
-    TodoItemState, TurnStatus, UsageCap, UserVia,
+    EnvSkill, EnvState, HarnessErrorCode, HarnessId, HarnessState, ImageCap, Item, ItemPayload,
+    ItemStatus, ModeInfo, ModelInfo, NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PlanState,
+    QuestionOption, QuestionPrompt, QuestionState, Quota, QuotaLimited, QuotaState, QuotaWindow,
+    QuotaWindowKind, ReadCap, RewindCap, SessionConfig, SessionUsage, StreamingCap, SubagentState,
+    TodoEntry, TodoItemState, TurnStatus, UsageCap, UserVia,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -421,14 +422,23 @@ impl HarnessAdapter for ClaudeAdapter {
             global_downgrade_cache().clear_for_version_change(HarnessId::Claude, v);
             global_downgrade_cache().apply_to_capabilities(HarnessId::Claude, v, &mut caps);
         }
+        // An expired login used to read as "ready": every message then failed with no way to tell why.
+        let (state, error) = if claude_signed_in(&exe, env).await == Some(false) {
+            (
+                HarnessState::Error,
+                Some(HarnessErrorCode::HarnessNotLoggedIn),
+            )
+        } else {
+            (HarnessState::Ready, None)
+        };
         ProbeResult {
             id: HarnessId::Claude,
             installed: true,
             executable: Some(exe),
             version,
             untested: false,
-            state: HarnessState::Ready,
-            error: None,
+            state,
+            error,
             caps,
             models: self.cached_models.lock().unwrap().clone(),
         }
@@ -1489,6 +1499,61 @@ struct StreamingBlockState {
     seq: u64,
 }
 
+/// How long a helper `claude` process may take to leave after its input ends.
+const HELPER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the CLI says it is signed in (`claude auth status`, read-only, no request sent).
+/// `None` when this version has no such command or its answer cannot be read.
+async fn claude_signed_in(exe: &Path, env: &LoginEnv) -> Option<bool> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    parse_claude_auth_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(crate) fn parse_claude_auth_status(stdout: &str) -> Option<bool> {
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()?
+        .get("loggedIn")?
+        .as_bool()
+}
+
+/// The reason a failed turn gives in its `result` frame: `result`, else the `errors` list.
+fn claude_result_error_text(msg: &Value) -> String {
+    let direct = msg
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !direct.is_empty() {
+        return truncate_err(direct, 600);
+    }
+    let joined = msg
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    truncate_err(&joined, 600)
+}
+
 async fn probe_claude_models_via_init(
     exe: &Path,
     cwd: &Path,
@@ -1561,7 +1626,7 @@ async fn probe_claude_models_via_init(
     .ok()
     .flatten();
 
-    let _ = child.kill().await;
+    finish_helper_process(Some(stdin), child, HELPER_EXIT_GRACE).await;
     result
 }
 
@@ -2113,6 +2178,23 @@ async fn run_claude_reader(
                 } else {
                     TurnStatus::Completed
                 };
+                if status == TurnStatus::Failed {
+                    // The CLI reports API and login failures only here (its own error message has no
+                    // stream events), so without this the user saw a turn stop with no reason.
+                    let text = claude_result_error_text(&msg);
+                    if !text.is_empty() {
+                        let code = match classify_harness_error(&text) {
+                            AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
+                            _ => "HARNESS_PROTOCOL_ERROR",
+                        };
+                        let _ = ctx.sink.send(AdapterEvent::Notice {
+                            turn_id: turn_id.clone(),
+                            level: NoticeLevel::Error,
+                            code: NoticeCode::HarnessError,
+                            data: Some(json!({ "code": code, "message": text })),
+                        });
+                    }
+                }
                 let _ = ctx.sink.send(AdapterEvent::TurnCompleted {
                     turn_id,
                     status,
@@ -2411,8 +2493,7 @@ async fn probe_claude_usage(exe: &Path, cwd: &Path, env: &LoginEnv) -> ClaudeUsa
     })
     .await
     .unwrap_or(ClaudeUsageProbe::Failed);
-    drop(stdin);
-    let _ = child.kill().await;
+    finish_helper_process(Some(stdin), child, HELPER_EXIT_GRACE).await;
     outcome
 }
 
@@ -3859,6 +3940,20 @@ mod transcript_watch_tests {
         }
         // Later versions overwrite earlier ones when collected into the map.
         (normalized(latest), fx)
+    }
+
+    #[test]
+    fn auth_status_reads_signed_in_and_ignores_what_it_does_not_know() {
+        assert_eq!(
+            parse_claude_auth_status("{\n \"loggedIn\": false,\n \"authMethod\": \"none\"\n}"),
+            Some(false)
+        );
+        assert_eq!(parse_claude_auth_status("{\"loggedIn\":true}"), Some(true));
+        assert_eq!(
+            parse_claude_auth_status("error: unknown command 'auth'"),
+            None
+        );
+        assert_eq!(parse_claude_auth_status("{}"), None);
     }
 
     #[test]

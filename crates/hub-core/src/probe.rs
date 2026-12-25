@@ -197,6 +197,21 @@ pub fn parse_semver_from_output(text: &str) -> Option<Version> {
     None
 }
 
+/// Passively probes one registered harness.
+pub async fn probe_one_harness(
+    config: &HubConfig,
+    compat: &CompatMatrix,
+    env: &LoginEnv,
+    adapter: &dyn HarnessAdapter,
+) -> HarnessInfo {
+    let id = adapter.id();
+    let mut pr = adapter.probe(env).await;
+    if let Some(ver) = pr.version.as_deref().and_then(parse_semver_from_output) {
+        pr.untested = compat.is_untested(id, &ver);
+    }
+    probe_result_to_info(pr, config.is_harness_enabled(id))
+}
+
 /// Passively probes all real harnesses and any registered adapters (such as `EchoAdapter` in `dev-echo`).
 pub async fn probe_all_harnesses(
     config: &HubConfig,

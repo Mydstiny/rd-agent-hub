@@ -4119,6 +4119,16 @@ impl HubRuntime {
                 code,
                 data,
             } => {
+                let signed_out = code == NoticeCode::HarnessError
+                    && data
+                        .as_ref()
+                        .and_then(|d| d.get("code"))
+                        .and_then(Value::as_str)
+                        == Some("HARNESS_NOT_LOGGED_IN");
+                if signed_out {
+                    let harness = managed.state.lock().unwrap().summary.harness;
+                    self.mark_harness_signed_out(harness);
+                }
                 let _ = self.emit_notice_item(&sid, &turn_id, level, code, data);
             }
             AdapterEvent::ItemDelta { .. } => {}

@@ -259,6 +259,15 @@ pub fn classify_harness_error(text: &str) -> AdapterError {
         || lower.contains("run `codex login`")
         || lower.contains("api key is missing")
         || lower.contains("no api key")
+        // Claude Code 2.1.x: "Failed to authenticate: OAuth session expired and could not be
+        // refreshed", "Invalid API key · Please run /login", "OAuth token has expired".
+        || lower.contains("failed to authenticate")
+        || lower.contains("oauth session expired")
+        || lower.contains("oauth token has expired")
+        || lower.contains("oauth token revoked")
+        || lower.contains("invalid api key")
+        || lower.contains("please run /login")
+        || lower.contains("use /login")
     {
         return AdapterError::NotLoggedIn;
     }
@@ -806,6 +815,20 @@ pub async fn run_cli_oneshot(
         return Err(classify_harness_error(msg));
     }
     Ok(stdout)
+}
+
+/// Ends a short-lived helper process the gentle way: end of input first (the CLI finishes what it is
+/// doing, which can include writing back a login it has just renewed), SIGKILL only after `grace`.
+/// Killing a CLI in the middle of a token renewal can lose the new token and sign the user out.
+pub async fn finish_helper_process(
+    stdin: Option<tokio::process::ChildStdin>,
+    mut child: tokio::process::Child,
+    grace: Duration,
+) {
+    drop(stdin);
+    if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
 }
 
 #[cfg(unix)]
