@@ -1,11 +1,13 @@
 use crate::agy_local;
 use crate::classify::classify_tool;
 use crate::common::{
-    IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
-    SPECTATE_FALLBACK_POLL, SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error,
-    global_downgrade_cache, locate_binary, make_id, now_ms, probe_binary_version, run_cli_oneshot,
-    watch_path_changes,
+    IncomingJsonRpc, IncrementalJsonlCursor, InlineSupport, JsonRpcClient, ProcessSpawner,
+    ReadyAttachment, RealProcessSpawner, RpcFailure, SpawnRequest, VERSION_PROBE_TIMEOUT,
+    exit_notice_data, exit_reason, file_uri, global_downgrade_cache, locate_binary, make_id,
+    now_ms, probe_binary_version, read_attachments, run_cli_oneshot, text_with_file_paths,
+    turn_failure_data,
 };
+use crate::watch::spawn_watch;
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
     ConfigPatch, EnvSnapshot, EventSink, ExternalActivity, HarnessAdapter, HistoryPage, ItemRef,
@@ -14,7 +16,6 @@ use crate::{
     SpectateHandle, TurnRef, UserInput,
 };
 use async_trait::async_trait;
-use base64::Engine as _;
 use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgState, Capabilities, ChangeOp,
     ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvState, HarnessId, HarnessState,
@@ -27,7 +28,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -130,7 +131,13 @@ pub(crate) struct AcpSessionRoute {
     pub sink: EventSink,
     pub seq: AtomicU64,
     pub turn_index: AtomicU64,
+    /// The turn updates are shown under; stays after the turn ended.
     pub current_turn: Mutex<Option<String>>,
+    /// The turn that still has to end. Whoever takes it reports the end.
+    open_turn: Mutex<Option<String>>,
+    /// The user stopped the turn: ACP wants every permission still asked for it answered with
+    /// `cancelled`.
+    stopping: AtomicBool,
     pub current_config: Mutex<SessionConfig>,
     pub active_assistant: Mutex<Option<AcpStreamBuf>>,
     pub active_thought: Mutex<Option<AcpStreamBuf>>,
@@ -148,6 +155,8 @@ impl AcpSessionRoute {
             seq: AtomicU64::new(0),
             turn_index: AtomicU64::new(0),
             current_turn: Mutex::new(None),
+            open_turn: Mutex::new(None),
+            stopping: AtomicBool::new(false),
             current_config: Mutex::new(initial_config),
             active_assistant: Mutex::new(None),
             active_thought: Mutex::new(None),
@@ -181,6 +190,143 @@ impl AcpSessionRoute {
             .unwrap_or_else(|| "turn_1".to_string())
     }
 
+    /// Opens a turn and shows the user's message in it.
+    fn begin_turn(&self, input: &UserInput) -> String {
+        let turn_id = make_id("turn");
+        let ts = now_ms();
+        *self.current_turn.lock().unwrap() = Some(turn_id.clone());
+        *self.open_turn.lock().unwrap() = Some(turn_id.clone());
+        self.stopping.store(false, Ordering::SeqCst);
+        let _ = self.sink.send(AdapterEvent::TurnStarted {
+            turn_id: turn_id.clone(),
+            index: self.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1,
+            started_at: ts,
+        });
+        let user_item = Item {
+            id: make_id("it"),
+            turn: turn_id.clone(),
+            seq: self.next_seq(),
+            ts,
+            status: ItemStatus::Done,
+            agent: None,
+            payload: ItemPayload::User {
+                text: input.text.clone(),
+                attachments: input
+                    .attachment_paths
+                    .iter()
+                    .map(|(b, _)| b.clone())
+                    .collect(),
+                refs: input.refs.clone(),
+                via: UserVia::Device,
+                device: None,
+            },
+        };
+        let _ = self.sink.send(AdapterEvent::ItemStarted {
+            item: user_item.clone(),
+        });
+        let _ = self
+            .sink
+            .send(AdapterEvent::ItemCompleted { item: user_item });
+        turn_id
+    }
+
+    /// Ends the turn with the outcome of its `session/prompt`.
+    fn finish_prompt(&self, turn_id: &str, outcome: Result<Value, RpcFailure>) {
+        // The process is gone: `daemon_exited` says so, once for the whole session.
+        if matches!(outcome, Err(RpcFailure::Exited { .. })) {
+            return;
+        }
+        self.flush_streams();
+        {
+            let mut open = self.open_turn.lock().unwrap();
+            if open.as_deref() != Some(turn_id) {
+                return;
+            }
+            *open = None;
+        }
+        let mut failure: Option<String> = None;
+        let status = match outcome {
+            Ok(v) => {
+                if let Some(usage) = parse_acp_prompt_usage(&v) {
+                    let _ = self.sink.send(AdapterEvent::UsageUpdated { usage });
+                }
+                match v.get("stopReason").and_then(Value::as_str) {
+                    Some("cancelled") => TurnStatus::Interrupted,
+                    Some("error") => {
+                        let text = ["/error/message", "/error", "/message", "/_meta/error"]
+                            .iter()
+                            .find_map(|p| v.pointer(p).and_then(Value::as_str))
+                            .unwrap_or(
+                                "The engine ended the turn with an error and gave no reason.",
+                            );
+                        failure = Some(text.to_string());
+                        TurnStatus::Failed
+                    }
+                    _ => TurnStatus::Completed,
+                }
+            }
+            // Some engines answer a cancelled prompt with an error.
+            Err(_) if self.stopping.load(Ordering::SeqCst) => TurnStatus::Interrupted,
+            Err(e) => {
+                failure = Some(e.text());
+                TurnStatus::Failed
+            }
+        };
+        if let Some(text) = failure {
+            let _ = self.sink.send(AdapterEvent::Notice {
+                turn_id: turn_id.to_string(),
+                level: NoticeLevel::Error,
+                code: NoticeCode::HarnessError,
+                data: Some(turn_failure_data(&text)),
+            });
+        }
+        let _ = self.sink.send(AdapterEvent::TurnCompleted {
+            turn_id: turn_id.to_string(),
+            status,
+            ended_at: now_ms(),
+        });
+    }
+
+    /// The process serving this session ended by itself.
+    pub(crate) fn daemon_exited(&self, stderr_tail: &str) {
+        self.flush_streams();
+        let was_running = self.open_turn.lock().unwrap().take().is_some();
+        if was_running || !stderr_tail.trim().is_empty() {
+            let _ = self.sink.send(AdapterEvent::Notice {
+                turn_id: self.active_turn_id(),
+                level: NoticeLevel::Error,
+                code: NoticeCode::HarnessError,
+                data: Some(exit_notice_data(stderr_tail)),
+            });
+        }
+        let _ = self.sink.send(AdapterEvent::Exited {
+            reason: exit_reason(stderr_tail),
+        });
+    }
+
+    /// Stops the running turn: first every open permission request is answered with `cancelled`
+    /// (the engine waits for that), then the turn is cancelled.
+    pub(crate) async fn cancel_turn(
+        &self,
+        rpc: &JsonRpcClient,
+        session_id: &str,
+    ) -> AdapterResult<()> {
+        self.stopping.store(true, Ordering::SeqCst);
+        let open: Vec<_> = self.pending_permissions.lock().unwrap().drain().collect();
+        for (approval_id, pending) in open {
+            rpc.respond_ok(pending.rpc_id, acp_cancelled_outcome())
+                .await?;
+            let _ = self.sink.send(AdapterEvent::ApprovalResolved {
+                item_id: pending.item_id,
+                approval_id,
+                state: ApprovalState::Cancelled,
+                by: None,
+            });
+        }
+        rpc.notify("session/cancel", json!({ "sessionId": session_id }))
+            .await
+    }
+
     pub fn flush_streams(&self) {
         let turn_id = self.active_turn_id();
         if let Some(buf) = self.active_thought.lock().unwrap().take() {
@@ -210,6 +356,137 @@ impl AcpSessionRoute {
             });
         }
     }
+}
+
+fn acp_cancelled_outcome() -> Value {
+    json!({ "outcome": { "outcome": "cancelled" } })
+}
+
+pub(crate) type AcpRoutes = Mutex<HashMap<String, Arc<AcpSessionRoute>>>;
+
+/// The session a message is about. Only a message that names no session may fall back to the one
+/// open session; one about an unknown session belongs to nobody here.
+fn find_acp_route(routes: &AcpRoutes, params: &Value) -> Option<Arc<AcpSessionRoute>> {
+    let guard = routes.lock().unwrap();
+    match params.get("sessionId").and_then(Value::as_str) {
+        Some(id) => guard.get(id).cloned(),
+        None if guard.len() == 1 => guard.values().next().cloned(),
+        None => None,
+    }
+}
+
+pub(crate) fn handle_acp_notification(routes: &AcpRoutes, method: &str, params: &Value) {
+    if method == "session/update"
+        && let Some(route) = find_acp_route(routes, params)
+    {
+        handle_acp_session_update(&route, params);
+    }
+}
+
+/// Every request gets an answer: one left open would hold up the turn for good.
+pub(crate) fn handle_acp_request(
+    routes: &AcpRoutes,
+    rpc: &Arc<JsonRpcClient>,
+    rpc_id: Value,
+    method: &str,
+    params: &Value,
+) {
+    let rpc = Arc::clone(rpc);
+    if method != "session/request_permission" {
+        let why = format!("{method} is not supported by RD Agent Hub");
+        tokio::spawn(async move {
+            let _ = rpc.respond_err(rpc_id, -32601, &why).await;
+        });
+        return;
+    }
+    match find_acp_route(routes, params) {
+        Some(route) if route.stopping.load(Ordering::SeqCst) => {
+            tokio::spawn(async move {
+                let _ = rpc.respond_ok(rpc_id, acp_cancelled_outcome()).await;
+            });
+        }
+        Some(route) => handle_acp_permission_request(&route, rpc_id, params),
+        None => {
+            tokio::spawn(async move {
+                let _ = rpc
+                    .respond_err(rpc_id, -32602, "no open session with this id")
+                    .await;
+            });
+        }
+    }
+}
+
+/// Sends one message as an ACP prompt. Its answer, which ends the turn, arrives in the background
+/// so that updates and permission requests keep flowing. `link_files`: the engine opens
+/// `resource_link` blocks; the others get the paths in the text.
+pub(crate) async fn send_acp_prompt(
+    rpc: &Arc<JsonRpcClient>,
+    route: &Arc<AcpSessionRoute>,
+    session_id: &str,
+    input: UserInput,
+    link_files: bool,
+) -> AdapterResult<TurnRef> {
+    let attachments = read_attachments(&input, InlineSupport::IMAGES_ONLY).await?;
+    let text = if link_files {
+        input.text.clone()
+    } else {
+        text_with_file_paths(&input.text, &attachments)
+    };
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    for attachment in attachments {
+        match attachment {
+            ReadyAttachment::Image { mime, base64, .. } => {
+                blocks.push(json!({ "type": "image", "data": base64, "mimeType": mime }));
+            }
+            ReadyAttachment::File { name, mime, path } if link_files => {
+                blocks.push(json!({
+                    "type": "resource_link",
+                    "uri": file_uri(&path),
+                    "mimeType": mime,
+                    "name": name,
+                }));
+            }
+            _ => {}
+        }
+    }
+    if rpc.has_exited() {
+        return Err(AdapterError::Protocol(
+            "the engine's process has ended".to_string(),
+        ));
+    }
+    let turn_id = route.begin_turn(&input);
+    let (rpc, route) = (Arc::clone(rpc), Arc::clone(route));
+    let (tid, params) = (
+        turn_id.clone(),
+        json!({ "sessionId": session_id, "prompt": blocks }),
+    );
+    tokio::spawn(async move {
+        // Long-running turns & approval waits must NEVER time out after 30s (P1-12)
+        let outcome = rpc.call("session/prompt", params, None).await;
+        route.finish_prompt(&tid, outcome);
+    });
+    Ok(TurnRef { turn_id })
+}
+
+/// Registers an opened session with its process, unless that ended in the meantime: its end was
+/// then announced already, to everyone but this session.
+pub(crate) fn register_acp_route(
+    routes: &AcpRoutes,
+    rpc: &JsonRpcClient,
+    session_id: &str,
+    route: &Arc<AcpSessionRoute>,
+) -> AdapterResult<()> {
+    routes
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), Arc::clone(route));
+    if rpc.has_exited() {
+        routes.lock().unwrap().remove(session_id);
+        return Err(AdapterError::Protocol(
+            "the engine's process ended while the session was opening".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Shared ACP `session/update` notification handler used by both Agy and DSH.
@@ -1041,22 +1318,6 @@ struct AgyDaemon {
     routes: Arc<Mutex<HashMap<String, Arc<AcpSessionRoute>>>>,
 }
 
-impl AgyDaemon {
-    fn find_route(&self, params: &Value) -> Option<Arc<AcpSessionRoute>> {
-        let sid = params.get("sessionId").and_then(Value::as_str);
-        let guard = self.routes.lock().unwrap();
-        if let Some(id) = sid
-            && let Some(r) = guard.get(id)
-        {
-            return Some(Arc::clone(r));
-        }
-        if guard.len() == 1 {
-            return guard.values().next().cloned();
-        }
-        None
-    }
-}
-
 /// Antigravity CLI (`agy`) adapter using ACP JSON-RPC 2.0 (`agy acp --stdio`, 04-adapters.md section 5).
 pub struct AgyAdapter {
     manual_paths: crate::SharedManualPaths,
@@ -1203,40 +1464,29 @@ impl AgyAdapter {
             while let Some(msg) = incoming_rx.recv().await {
                 match msg {
                     IncomingJsonRpc::Notification { method, params } => {
-                        if method == "session/update"
-                            && let Some(route) = daemon_loop.find_route(&params)
-                        {
-                            handle_acp_session_update(&route, &params);
-                        }
+                        handle_acp_notification(&daemon_loop.routes, &method, &params);
                     }
                     IncomingJsonRpc::ServerRequest { id, method, params } => {
-                        if method == "session/request_permission"
-                            && let Some(route) = daemon_loop.find_route(&params)
-                        {
-                            handle_acp_permission_request(&route, id, &params);
-                        }
+                        handle_acp_request(
+                            &daemon_loop.routes,
+                            &daemon_loop.rpc,
+                            id,
+                            &method,
+                            &params,
+                        );
                     }
                     IncomingJsonRpc::Exited { stderr_tail } => {
-                        let code_str = match classify_harness_error(&stderr_tail) {
-                            AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
-                            _ => "HARNESS_CRASHED",
-                        };
-                        let routes: Vec<_> = daemon_loop
-                            .routes
-                            .lock()
-                            .unwrap()
-                            .values()
-                            .cloned()
-                            .collect();
-                        for r in routes {
-                            let _ = r.sink.send(AdapterEvent::Notice {
-                                turn_id: r.active_turn_id(),
-                                level: NoticeLevel::Error,
-                                code: NoticeCode::HarnessError,
-                                data: Some(json!({ "code": code_str, "stderr": stderr_tail })),
-                            });
+                        {
+                            let mut slot = daemon_slot.lock().await;
+                            if slot.as_ref().is_some_and(|d| Arc::ptr_eq(d, &daemon_loop)) {
+                                *slot = None;
+                            }
                         }
-                        *daemon_slot.lock().await = None;
+                        // After the slot is empty: a session reopened at once gets a new process.
+                        let routes: Vec<_> = daemon_loop.routes.lock().unwrap().drain().collect();
+                        for (_, route) in routes {
+                            route.daemon_exited(&stderr_tail);
+                        }
                         break;
                     }
                 }
@@ -1244,21 +1494,27 @@ impl AgyAdapter {
         });
 
         // ACP initialize handshake with fs/terminal disabled so agy uses its native tools
-        rpc.request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false
-                },
-                "clientInfo": {
-                    "name": "rd-agent-hub",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        )
-        .await?;
+        let ready = rpc
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": {
+                        "name": "rd-agent-hub",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await;
+        if let Err(e) = ready {
+            // Nobody else owns the process yet.
+            rpc.shutdown().await;
+            return Err(e);
+        }
 
         *guard = Some(Arc::clone(&daemon));
         Ok(daemon)
@@ -1683,11 +1939,7 @@ impl HarnessAdapter for AgyAdapter {
                 Arc::clone(&self.last_env_snapshot),
             ),
         );
-        daemon
-            .routes
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), Arc::clone(&route));
+        register_acp_route(&daemon.routes, &daemon.rpc, &session_id, &route)?;
 
         // Apply requested mode/model/effort if provided
         if !requested_native {
@@ -1807,51 +2059,41 @@ impl HarnessAdapter for AgyAdapter {
             .flatten()
             .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
         let owned_id = native_id.to_string();
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            let mut cursor = IncrementalJsonlCursor::new(path.clone());
-            let mut lines: Vec<Value> = Vec::new();
-            let mut sent: HashMap<String, Item> = HashMap::new();
-            loop {
-                if let Ok((new_vals, was_reset)) = cursor.poll_new_values() {
-                    if was_reset {
-                        lines.clear();
-                        sent.clear();
+        let mut cursor = IncrementalJsonlCursor::new(path.clone());
+        let mut lines: Vec<Value> = Vec::new();
+        let mut sent: HashMap<String, Item> = HashMap::new();
+        Ok(spawn_watch(path, sink, move || {
+            let Ok((new_vals, was_reset)) = cursor.poll_new_values() else {
+                return Vec::new();
+            };
+            if was_reset {
+                lines.clear();
+                sent.clear();
+            }
+            if new_vals.is_empty() && !was_reset {
+                return Vec::new();
+            }
+            lines.extend(new_vals);
+            let items = agy_local::transcript_items(&lines, &owned_id, None);
+            // First pass: replay only the tail (a long desktop conversation has thousands of
+            // steps; older ones are read through session.read paging).
+            let replay_from = if sent.is_empty() {
+                items.len().saturating_sub(SPECTATE_INITIAL_REPLAY)
+            } else {
+                0
+            };
+            let mut events = Vec::new();
+            for (i, item) in items.into_iter().enumerate() {
+                // Re-send an item whose status or tool output changed.
+                if sent.get(&item.id) != Some(&item) {
+                    sent.insert(item.id.clone(), item.clone());
+                    if i >= replay_from {
+                        events.push(AdapterEvent::ItemCompleted { item });
                     }
-                    if !new_vals.is_empty() || was_reset {
-                        lines.extend(new_vals);
-                        let items = agy_local::transcript_items(&lines, &owned_id, None);
-                        // First pass: replay only the tail (a long desktop conversation has
-                        // thousands of steps; older ones are read through session.read paging).
-                        let replay_from = if sent.is_empty() {
-                            items.len().saturating_sub(SPECTATE_INITIAL_REPLAY)
-                        } else {
-                            0
-                        };
-                        for (i, item) in items.into_iter().enumerate() {
-                            // Re-send an item whose status or tool output changed.
-                            if sent.get(&item.id) != Some(&item) {
-                                sent.insert(item.id.clone(), item.clone());
-                                if i >= replay_from {
-                                    let _ = sink.send(AdapterEvent::ItemCompleted { item });
-                                }
-                            }
-                        }
-                    }
-                }
-                tokio::select! {
-                    _ = &mut rx => break,
-                    maybe_ev = fs_rx.recv() => {
-                        if maybe_ev.is_none() {
-                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
-                        }
-                    }
-                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
                 }
             }
-        });
-        Ok(SpectateHandle::new(tx))
+            events
+        }))
     }
 
     async fn list_subagents(&self, native_id: &str) -> AdapterResult<Vec<Item>> {
@@ -2053,97 +2295,7 @@ impl LiveSession for AgySession {
             return Err(AdapterError::Unsupported("steer".to_string()));
         }
 
-        let turn_id = make_id("turn");
-        let idx = self.route.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1;
-        *self.route.current_turn.lock().unwrap() = Some(turn_id.clone());
-        let ts = now_ms();
-
-        let _ = self.route.sink.send(AdapterEvent::TurnStarted {
-            turn_id: turn_id.clone(),
-            index: idx,
-            started_at: ts,
-        });
-
-        let user_item = Item {
-            id: make_id("it"),
-            turn: turn_id.clone(),
-            seq: self.route.next_seq(),
-            ts,
-            status: ItemStatus::Done,
-            agent: None,
-            payload: ItemPayload::User {
-                text: input.text.clone(),
-                attachments: input
-                    .attachment_paths
-                    .iter()
-                    .map(|(b, _)| b.clone())
-                    .collect(),
-                refs: input.refs.clone(),
-                via: UserVia::Device,
-                device: None,
-            },
-        };
-        let _ = self.route.sink.send(AdapterEvent::ItemStarted {
-            item: user_item.clone(),
-        });
-        let _ = self
-            .route
-            .sink
-            .send(AdapterEvent::ItemCompleted { item: user_item });
-
-        let mut prompt_blocks = vec![json!({ "type": "text", "text": input.text })];
-        for (blob, path) in &input.attachment_paths {
-            if blob.mime.starts_with("image/")
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                prompt_blocks.push(json!({
-                    "type": "image",
-                    "data": b64,
-                    "mimeType": blob.mime,
-                }));
-            }
-        }
-
-        // Run ACP session/prompt asynchronously so updates & permission requests flow concurrently.
-        let rpc = Arc::clone(&self.daemon.rpc);
-        let route = Arc::clone(&self.route);
-        let sid = self.native_id.clone();
-        let tid = turn_id.clone();
-        tokio::spawn(async move {
-            // Long-running turns & approval waits must NEVER time out after 30s (P1-12)
-            let res = rpc
-                .request_with_timeout(
-                    "session/prompt",
-                    json!({
-                        "sessionId": sid,
-                        "prompt": prompt_blocks,
-                    }),
-                    None,
-                )
-                .await;
-            route.flush_streams();
-            let status = match res {
-                Ok(v) => {
-                    if let Some(usage) = parse_acp_prompt_usage(&v) {
-                        let _ = route.sink.send(AdapterEvent::UsageUpdated { usage });
-                    }
-                    match v.get("stopReason").and_then(Value::as_str) {
-                        Some("cancelled") => TurnStatus::Interrupted,
-                        Some("error") => TurnStatus::Failed,
-                        _ => TurnStatus::Completed,
-                    }
-                }
-                Err(_) => TurnStatus::Failed,
-            };
-            let _ = route.sink.send(AdapterEvent::TurnCompleted {
-                turn_id: tid,
-                status,
-                ended_at: now_ms(),
-            });
-        });
-
-        Ok(TurnRef { turn_id })
+        send_acp_prompt(&self.daemon.rpc, &self.route, &self.native_id, input, false).await
     }
 
     async fn native_queue(&mut self) -> AdapterResult<Vec<QueuedMessage>> {
@@ -2155,9 +2307,8 @@ impl LiveSession for AgySession {
     }
 
     async fn interrupt(&mut self) -> AdapterResult<()> {
-        self.daemon
-            .rpc
-            .notify("session/cancel", json!({ "sessionId": self.native_id }))
+        self.route
+            .cancel_turn(&self.daemon.rpc, &self.native_id)
             .await
     }
 
@@ -2182,7 +2333,7 @@ impl LiveSession for AgySession {
                 }
             })
         } else {
-            json!({ "outcome": { "outcome": "cancelled" } })
+            acp_cancelled_outcome()
         };
 
         self.daemon.rpc.respond_ok(pending.rpc_id, response).await?;
