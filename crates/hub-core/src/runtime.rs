@@ -310,6 +310,10 @@ pub struct HubRuntime {
     pub tuning: RuntimeTuning,
     pub(crate) bound_port: AtomicU64,
     pub(crate) quota_refresh_at: Mutex<HashMap<HarnessId, std::time::Instant>>,
+    /// Held from numbering an event to queueing it on every connection, so all of them see `seq` in order.
+    publish_order: Mutex<()>,
+    /// Desktop queue hand-overs in progress and the ones waiting for their next try, by session.
+    pub(crate) desktop_drains: Mutex<HashMap<String, crate::lifecycle::DrainRetry>>,
     auth_recheck: Mutex<HashSet<HarnessId>>,
     auth_recheck_wake: Arc<Notify>,
     pub(crate) usage_scanner: Arc<crate::usage_scanner::UsageScanner>,
@@ -473,6 +477,8 @@ impl HubRuntime {
             tuning,
             bound_port: AtomicU64::new(u64::from(bound_port)),
             quota_refresh_at: Mutex::new(HashMap::new()),
+            publish_order: Mutex::new(()),
+            desktop_drains: Mutex::new(HashMap::new()),
             auth_recheck: Mutex::new(HashSet::new()),
             auth_recheck_wake: Arc::new(Notify::new()),
             usage_scanner: Arc::new(crate::usage_scanner::UsageScanner::default_os()),
@@ -573,7 +579,10 @@ impl HubRuntime {
                     }
                     _ = ext_tick.tick() => {
                         let Some(rt) = rt_weak.upgrade() else { break; };
-                        if rt.active_connection_count() > 0 {
+                        // Without a client only messages waiting for a desktop turn need this.
+                        if rt.active_connection_count() > 0
+                            || rt.db.desktop_drain_pending().is_ok_and(|p| !p.is_empty())
+                        {
                             tokio::select! {
                                 biased;
                                 res = shutdown_rx.changed() => {
@@ -597,10 +606,16 @@ impl HubRuntime {
                             _ = async {
                                 let _ = rt.sync_local_sessions().await;
                                 let _ = rt.evict_idle_managed_sessions(idle_timeout).await;
-                                let _ = rt.cleanup_unused_blobs();
                                 let _ = rt.cleanup_old_checkpoints().await;
-                                crate::cleanup_old_logs(&rt.paths, 7);
-                                let _ = rt.pki.renew_server_cert_if_needed(&rt.paths);
+                                let rt_files = Arc::clone(&rt);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Err(err) = rt_files.sweep_blobs() {
+                                        tracing::warn!(%err, "blob sweep failed");
+                                    }
+                                    crate::cleanup_old_logs(&rt_files.paths, 7);
+                                    let _ = rt_files.pki.renew_server_cert_if_needed(&rt_files.paths);
+                                })
+                                .await;
                                 if last_wal_checkpoint.elapsed() >= WAL_CHECKPOINT_INTERVAL
                                     && rt.is_idle_for_maintenance()
                                 {
@@ -628,7 +643,15 @@ impl HubRuntime {
                         let ids: Vec<HarnessId> =
                             rt.auth_recheck.lock().unwrap().drain().collect();
                         for id in ids {
-                            rt.reprobe_harness(id).await;
+                            tokio::select! {
+                                biased;
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                                _ = rt.reprobe_harness(id) => {}
+                            }
                         }
                     }
                     _ = signin_tick.tick() => {
@@ -943,12 +966,15 @@ impl HubRuntime {
                     sess.close_live(true).await;
                     let summary = {
                         let mut st = sess.state.lock().unwrap();
+                        st.detached = true;
                         st.summary.control = hub_proto::SessionControl::Resumable;
                         st.summary.status = hub_proto::SessionStatus::Idle;
+                        st.summary.pending = Default::default();
                         st.summary.live = None;
                         st.summary.updated_at = now_ms();
                         st.summary.clone()
                     };
+                    self.settle_detached(&sess);
                     let _ = self.db.upsert_session(&sess.native_id, &summary, false);
                     let _ = self.publish_session_upserted(&summary);
                 }
@@ -1635,16 +1661,28 @@ impl HubRuntime {
         body: Value,
     ) -> HubResult<StoredEvent> {
         let ts = now_ms();
-        let stored = self.db.append_event(kind, sid, &body, ts)?;
+        let stored = {
+            let _order = self.publish_order.lock().unwrap();
+            let stored = self.db.append_event(kind, sid, &body, ts)?;
+            self.dispatch_stored_event(&stored);
+            stored
+        };
         if stored.seq.is_multiple_of(500) {
-            let _ = self.db.prune_events(
-                EVENT_RETENTION_MAX_ROWS,
-                EVENT_RETENTION_MAX_AGE_MS,
-                EVENT_RETENTION_MAX_BYTES,
-                ts,
-            );
+            // Sums up the whole event log: not on an async worker.
+            let db = self.db.clone();
+            let prune = move || {
+                let _ = db.prune_events(
+                    EVENT_RETENTION_MAX_ROWS,
+                    EVENT_RETENTION_MAX_AGE_MS,
+                    EVENT_RETENTION_MAX_BYTES,
+                    ts,
+                );
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => drop(handle.spawn_blocking(prune)),
+                Err(_) => prune(),
+            }
         }
-        self.dispatch_stored_event(&stored);
         self.notify_ui_changed();
         Ok(stored)
     }

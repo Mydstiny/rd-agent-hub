@@ -490,6 +490,7 @@ impl HubRuntime {
                     Ok(RewindOutcome::InPlace) => {
                         self.db
                             .delete_turns_and_items_from(&params.sid, &target_cp.turn)?;
+                        self.set_history_floor(&params.sid, now_ms());
                         let _ = self.emit_notice_item(
                             &params.sid,
                             "",
@@ -512,6 +513,7 @@ impl HubRuntime {
                         summary.created_at = now;
                         summary.updated_at = now;
                         summary.pending = SessionPending::default();
+                        summary.live = None;
                         summary.queued = 0;
                         self.db.upsert_session(&new_native_id, &summary, false)?;
                         self.db.set_session_worktree_info(&new_sid, wt.as_ref())?;

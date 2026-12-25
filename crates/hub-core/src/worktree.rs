@@ -188,6 +188,19 @@ pub async fn remove_session_worktree(
     Ok(())
 }
 
+/// Deletes the branch of a worktree that [`remove_session_worktree`] just removed without `force`: that
+/// proved the branch holds nothing `base` does not have.
+pub async fn delete_unused_branch(repo_dir: &Path, wt: &StoredWorktree, env: &LoginEnv) {
+    let _ = run_git(
+        repo_dir,
+        env,
+        &["branch", "-D", "--", &wt.branch],
+        WORKTREE_TIMEOUT,
+        &[],
+    )
+    .await;
+}
+
 /// Lists managed worktrees under `worktree_base_dir` along with their recursive disk usage.
 pub fn list_managed_worktrees(worktree_base_dir: &str) -> Vec<WorktreeDiskUsage> {
     let root = expand_tilde(worktree_base_dir);

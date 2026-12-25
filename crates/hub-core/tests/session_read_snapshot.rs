@@ -398,7 +398,9 @@ fn seed_large_history(rt: &HubRuntime, sid: &str, count: u64, item_bytes: usize)
 
 #[tokio::test]
 async fn history_pages_are_bounded_by_bytes_and_carry_only_their_turns() {
-    let (base, rt, _adapter, ctx, sid) = start("bytes").await;
+    let (base, rt, adapter, ctx, sid) = start("bytes").await;
+    // Only the seeded rows: work the harness recorded outside the Hub's turns would be merged in.
+    adapter.history.lock().unwrap().clear();
     // 30 items of ~100 KiB: 3 MiB in all, over the default page budget.
     seed_large_history(&rt, &sid, 30, 100 * 1024);
 

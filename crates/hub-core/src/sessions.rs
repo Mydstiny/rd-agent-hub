@@ -1,4 +1,5 @@
 use crate::error::{HubError, HubResult};
+use crate::lifecycle::cancel_open_requests;
 use crate::paths::{display_path_with_tilde, resolve_within_roots};
 use crate::pki::sha256_hex;
 use crate::runtime::{HubRuntime, RequestContext};
@@ -32,8 +33,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use ulid::Ulid;
 
+use crate::history::ITEM_PARSER_REV;
+
 const DELTA_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 const MAX_PER_SESSION_PROCESSES: usize = 6;
+/// How long taking a session over waits for its history to be read; opening it later reads the rest.
+const TAKE_HISTORY_WAIT: Duration = Duration::from_secs(10);
 const CLOSE_INTERRUPT_WAIT: Duration = Duration::from_secs(5);
 const PLAN_PROCEED_PROMPT_ZH: &str = include_str!("plan/proceed_prompt.zh-CN.txt");
 const PLAN_PROCEED_PROMPT_EN: &str = include_str!("plan/proceed_prompt.en-US.txt");
@@ -123,8 +128,8 @@ pub(crate) struct ManagedSessionState {
     pub running_item_texts: HashMap<String, String>,
     pub last_upserted_at: Option<Instant>,
     pub interrupted_preserves_queue: bool,
-    pub pending_via_overrides: VecDeque<(UserVia, Option<String>)>,
-    pub item_via_overrides: HashMap<String, (UserVia, Option<String>)>,
+    pub pending_via_overrides: VecDeque<SentMessage>,
+    pub item_via_overrides: HashMap<String, SentMessage>,
     pub next_item_seq: u64,
     pub item_seqs: HashMap<String, u64>,
     pub accounted_tokens: u64,
@@ -134,6 +139,36 @@ pub(crate) struct ManagedSessionState {
     pub pre_plan_mode: Option<(String, NormMode)>,
     pub last_plan_item_in_turn: Option<(String, String)>,
     pub had_native_plan_approval_in_turn: bool,
+    /// The turn an error notice has already explained.
+    pub explained_turn: Option<String>,
+    /// The last turn that failed without one, and when.
+    pub unexplained_failure: Option<(String, Instant)>,
+    /// Taken out of [`SessionManager`]: late events must not touch the session row any more.
+    pub detached: bool,
+}
+
+/// A message on its way to the engine.
+pub(crate) struct OutgoingInput {
+    pub sent: UserInput,
+    /// The text the conversation shows: `sent.text` without what the Hub adds for the engine.
+    pub shown: String,
+}
+
+impl From<UserInput> for OutgoingInput {
+    fn from(sent: UserInput) -> Self {
+        let shown = sent.text.clone();
+        Self { sent, shown }
+    }
+}
+
+/// What the Hub knows about a message the engine is about to echo as a user item.
+#[derive(Debug, Clone)]
+pub(crate) struct SentMessage {
+    pub via: UserVia,
+    pub device: Option<String>,
+    pub sent: String,
+    pub shown: String,
+    pub refs: Vec<String>,
 }
 
 pub struct SessionManager {
@@ -201,13 +236,16 @@ impl HubRuntime {
             sess.close_live(true).await;
             let mut summary = {
                 let mut st = sess.state.lock().unwrap();
+                st.detached = true;
                 st.summary.control = SessionControl::Resumable;
                 st.summary.status = SessionStatus::Idle;
+                st.summary.pending = SessionPending::default();
                 st.summary.live = None;
                 st.summary.updated_at = now_ms();
                 st.summary.clone()
             };
             summary.control = SessionControl::Resumable;
+            self.settle_detached(&sess);
             let _ = self.db.upsert_session(&sess.native_id, &summary, false);
         }))
         .await;
@@ -243,6 +281,7 @@ impl HubRuntime {
             evicted.close_live(false).await;
             let summary = {
                 let mut st = evicted.state.lock().unwrap();
+                st.detached = true;
                 st.summary.control = SessionControl::Resumable;
                 st.summary.live = None;
                 st.summary.updated_at = now_ms();
@@ -649,7 +688,6 @@ impl HubRuntime {
             .db
             .get_session(&params.sid)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
-        let has_turns = !self.db.list_turns(&params.sid)?.is_empty();
         let limit = params.limit.unwrap_or(80).clamp(1, 500) as usize;
         let max_bytes = params
             .max_bytes
@@ -667,10 +705,11 @@ impl HubRuntime {
         // 这类会话按源记录整份同步进缓存：先到的「电脑端开始了新操作」等提示不会再挡住历史，
         // 「加载更早」也直接从缓存分页，不必每页重读一遍源文件。
         let mut before = params.before;
-        let synced = !managed && !has_turns && {
-            match self.sync_external_history(&params.sid, &row).await {
-                Some(remap) => {
-                    before = before.map(|b| remap.map_before(b));
+        // Hub 接管过的会话只补上 Hub 自己那些 turn 之外、在电脑上做的部分。
+        let synced = !managed && {
+            match self.sync_history(&params.sid, &row, false).await {
+                Some(sync) => {
+                    before = before.map(|b| sync.remap.map_before(b));
                     true
                 }
                 None => false,
@@ -727,7 +766,10 @@ impl HubRuntime {
         // Overlay latest in-memory streaming text for any running items.
         if let Some(managed) = self.sessions.get(&params.sid).await {
             let st = managed.state.lock().unwrap();
-            for item in &mut items {
+            for item in items
+                .iter_mut()
+                .filter(|it| it.status == ItemStatus::Running)
+            {
                 if let Some(live_text) = st.running_item_texts.get(&item.id) {
                     match &mut item.payload {
                         ItemPayload::Assistant { text } | ItemPayload::Reasoning { text } => {
@@ -800,66 +842,6 @@ impl HubRuntime {
             more,
             seq,
         })
-    }
-
-    /// 把从没被 Hub 接管过的会话按 harness 源记录整份同步进条目缓存，返回是否做了同步。
-    ///
-    /// - 源记录里的条目按源顺序排列；缓存里已有的提示条目（外部开始/结束等）按时间插回历史中间；
-    /// - 缓存里不在源记录中的非提示条目（旧解析规则产生的、现在会被过滤掉的条目）删除；
-    /// - 只改写内容或位置变了的行；以会话更新时间 + 解析规则版本为戳，源记录没变时不重读。
-    ///
-    /// 调用方必须保证会话没被 Hub 持有、也没有 turn 记录，否则缓存里可能有 Hub 自己产生的条目。
-    pub(crate) async fn sync_external_history(
-        &self,
-        sid: &str,
-        row: &crate::storage::SessionRow,
-    ) -> Option<SeqRemap> {
-        const HISTORY_SYNC_REV: &str = "1";
-        let key = format!("history_synced:{sid}");
-        let stamp = format!(
-            "{HISTORY_SYNC_REV}:{ITEM_PARSER_REV}:{}",
-            row.summary.updated_at
-        );
-        if self.db.get_meta(&key).ok().flatten().as_deref() == Some(stamp.as_str()) {
-            return None;
-        }
-        let adapter = self.get_adapter(row.harness).ok()?;
-        let page = adapter
-            .read_history(
-                &row.native_id,
-                PageReq {
-                    before: None,
-                    limit: usize::MAX,
-                },
-            )
-            .await
-            .ok()?;
-        if page.items.is_empty() {
-            // 源记录暂时读不到内容时保留缓存原样，下次打开再试。
-            return None;
-        }
-        let existing = self.db.list_all_items(sid).ok()?;
-        let plan = plan_history_sync(page.items, &existing);
-        if !plan.write.is_empty() || !plan.delete.is_empty() {
-            if let Err(err) = self
-                .db
-                .rewrite_session_items(sid, &plan.write, &plan.delete)
-            {
-                tracing::warn!(sid, %err, "history sync failed");
-                return None;
-            }
-            tracing::info!(
-                sid,
-                written = plan.write.len(),
-                deleted = plan.delete.len(),
-                "synced session history from source"
-            );
-        }
-        let _ = self.db.set_meta(&key, &stamp);
-        let _ = self
-            .db
-            .set_meta(&format!("item_parser_rev:{sid}"), ITEM_PARSER_REV);
-        Some(plan.remap)
     }
 
     /// 外部会话的条目是早先按旧解析规则缓存的；解析规则升级后（例如补上命令目标），
@@ -951,6 +933,7 @@ impl HubRuntime {
         // Enforce managed session limit & per-engine sub-cap (evicting oldest idle if possible)
         self.ensure_managed_capacity(params.harness).await?;
 
+        let reused_worktree = reuse_worktree.is_some();
         // Reuse carried worktree (handoff) or create a new managed git worktree when requested
         let stored_worktree = if let Some(wt) = reuse_worktree {
             Some(wt)
@@ -973,6 +956,8 @@ impl HubRuntime {
             None
         };
 
+        let created_worktree = stored_worktree.clone().filter(|_| !reused_worktree);
+
         let effective_cwd = stored_worktree
             .as_ref()
             .map(|w| PathBuf::from(&w.path))
@@ -985,7 +970,7 @@ impl HubRuntime {
             mode: Some(resolved_mode.id.clone()),
             fast: params.config.as_ref().and_then(|c| c.fast),
         };
-        let live = adapter
+        let live = match adapter
             .open(
                 OpenSpec {
                     cwd: effective_cwd.clone(),
@@ -997,7 +982,16 @@ impl HubRuntime {
                 tx,
             )
             .await
-            .map_err(map_adapter_error)?;
+        {
+            Ok(live) => live,
+            Err(err) => {
+                if let Some(wt) = &created_worktree {
+                    self.discard_unused_worktree(Path::new(&project_row.path), wt)
+                        .await;
+                }
+                return Err(self.engine_error(params.harness, err));
+            }
+        };
 
         let sid = Ulid::new().to_string();
         let native_id = live.native_id().to_string();
@@ -1097,6 +1091,9 @@ impl HubRuntime {
                 },
                 last_plan_item_in_turn: None,
                 had_native_plan_approval_in_turn: false,
+                explained_turn: None,
+                unexplained_failure: None,
+                detached: false,
             }),
         });
 
@@ -1110,7 +1107,7 @@ impl HubRuntime {
         self.publish_session_upserted(&summary)?;
 
         if let Some(first) = params.first {
-            let _ = self
+            let sent = self
                 .handle_turn_send(
                     ctx,
                     TurnSendParams {
@@ -1121,7 +1118,15 @@ impl HubRuntime {
                         client_op: None,
                     },
                 )
-                .await?;
+                .await;
+            if let Err(err) = sent {
+                self.discard_failed_session(&managed).await;
+                if let Some(wt) = &created_worktree {
+                    self.discard_unused_worktree(Path::new(&project_row.path), wt)
+                        .await;
+                }
+                return Err(err);
+            }
         }
 
         Ok(SidResult { sid })
@@ -1158,7 +1163,9 @@ impl HubRuntime {
                 "session is active externally; pass fork=true to fork",
             ));
         }
-        if allow_external && row.summary.control == SessionControl::External {
+        if !params.fork.unwrap_or(false) {
+            // Also when the desktop turn is over: spectating goes on while a client watches, and would show
+            // everything the Hub does from now on a second time.
             self.spectate.stop(&params.sid).await;
         }
 
@@ -1211,6 +1218,14 @@ impl HubRuntime {
         self.ensure_managed_capacity(row.harness).await?;
         let (tx, rx) = mpsc::unbounded_channel();
         let is_fork = params.fork.unwrap_or(false);
+        if !is_fork {
+            // Work done on the computer goes into the conversation before the Hub adds its own after it.
+            let _ = tokio::time::timeout(
+                TAKE_HISTORY_WAIT,
+                self.sync_history(&params.sid, &row, false),
+            )
+            .await;
+        }
         let live = adapter
             .open(
                 OpenSpec {
@@ -1240,7 +1255,7 @@ impl HubRuntime {
                 tx,
             )
             .await
-            .map_err(map_adapter_error)?;
+            .map_err(|err| self.engine_error(row.harness, err))?;
 
         let sid = if is_fork {
             Ulid::new().to_string()
@@ -1253,6 +1268,16 @@ impl HubRuntime {
         summary.sid = sid.clone();
         summary.control = SessionControl::Managed;
         summary.updated_at = now;
+        // Whatever ran on the computer is not this engine's turn: it starts out idle.
+        summary.status = SessionStatus::Idle;
+        summary.status_since = now;
+        summary.pending = SessionPending::default();
+        summary.live = None;
+        if is_fork {
+            summary.queued = 0;
+            summary.created_at = now;
+            summary.origin = SessionOrigin::Hub;
+        }
         summary.config.mode = resolved_mode.id;
         summary.config.norm = resolved_mode.norm;
         if let Some(ref c) = params.config {
@@ -1313,6 +1338,9 @@ impl HubRuntime {
                 },
                 last_plan_item_in_turn: None,
                 had_native_plan_approval_in_turn: false,
+                explained_turn: None,
+                unexplained_failure: None,
+                detached: false,
             }),
         });
 
@@ -1356,6 +1384,7 @@ impl HubRuntime {
 
         let mut summary = {
             let mut st = managed.state.lock().unwrap();
+            st.detached = true;
             st.summary.control = SessionControl::Resumable;
             st.summary.live = None;
             st.summary.updated_at = now_ms();
@@ -1424,6 +1453,12 @@ impl HubRuntime {
             let removed = self.sessions.managed.lock().await.remove(&params.sid);
             if let Some(managed) = removed {
                 managed.close_live(true).await;
+                managed.state.lock().unwrap().detached = true;
+                self.settle_detached(&managed);
+                // The turn that was stopped may have changed the row.
+                if let Some(fresh) = self.db.get_session(&params.sid)? {
+                    row = fresh;
+                }
             }
         }
         if let Ok(adapter) = self.get_adapter(row.harness) {
@@ -1436,6 +1471,15 @@ impl HubRuntime {
         } else {
             SessionControl::Resumable
         };
+        // Nothing runs in a session that goes into or comes out of the archive.
+        if !matches!(
+            row.summary.status,
+            SessionStatus::Idle | SessionStatus::Error
+        ) {
+            row.summary.status = SessionStatus::Idle;
+            row.summary.status_since = now_ms();
+        }
+        row.summary.pending = SessionPending::default();
         row.summary.live = None;
         row.summary.updated_at = now_ms();
         self.db
@@ -1480,6 +1524,8 @@ impl HubRuntime {
             summary.created_at = now;
             summary.updated_at = now;
             summary.pending = SessionPending::default();
+            summary.live = None;
+            summary.origin = SessionOrigin::Hub;
             summary.queued = 0;
             self.db.upsert_session(&meta.native_id, &summary, false)?;
             self.db
@@ -1733,13 +1779,6 @@ impl HubRuntime {
             .await?;
 
         self.emit_notice_item(
-            &params.sid,
-            "",
-            NoticeLevel::Info,
-            NoticeCode::HandoffTo,
-            Some(json!({ "sid": created.sid, "harness": params.to })),
-        )?;
-        self.emit_notice_item(
             &created.sid,
             "",
             NoticeLevel::Info,
@@ -1753,7 +1792,7 @@ impl HubRuntime {
                 attachment_paths: Vec::new(),
                 refs: Vec::new(),
             };
-            let _ = self
+            let sent = self
                 .dispatch_turn_to_managed(
                     &managed,
                     user_input,
@@ -1761,8 +1800,19 @@ impl HubRuntime {
                     UserVia::Handoff,
                     Some(ctx.device.name.clone()),
                 )
-                .await?;
+                .await;
+            if let Err(err) = sent {
+                self.discard_failed_session(&managed).await;
+                return Err(err);
+            }
         }
+        self.emit_notice_item(
+            &params.sid,
+            "",
+            NoticeLevel::Info,
+            NoticeCode::HandoffTo,
+            Some(json!({ "sid": created.sid, "harness": params.to })),
+        )?;
 
         Ok(created)
     }
@@ -1987,6 +2037,7 @@ impl HubRuntime {
                     now_ms(),
                     params.client_op.as_deref(),
                 )?;
+                self.db.set_desktop_drain_pending(&params.sid)?;
                 self.publish_unmanaged_queue_state(
                     &params.sid,
                     &row.native_id,
@@ -2028,6 +2079,7 @@ impl HubRuntime {
                         now_ms(),
                         params.client_op.as_deref(),
                     )?;
+                    self.db.set_desktop_drain_pending(&params.sid)?;
                     self.publish_unmanaged_queue_state(
                         &params.sid,
                         &row.native_id,
@@ -2215,9 +2267,9 @@ impl HubRuntime {
                         HubError::protocol(ErrorCode::SessionNotManaged, "session is not managed")
                     })?;
                     let turn_ref = live
-                        .send(user_input, SendMode::NativeQueue)
+                        .send(user_input.sent, SendMode::NativeQueue)
                         .await
-                        .map_err(map_adapter_error)?;
+                        .map_err(|err| self.engine_error(managed.harness, err))?;
                     drop(live_guard);
                     self.refresh_bg_and_queue_count(&managed).await?;
                     return Ok(TurnSendResult {
@@ -2236,6 +2288,8 @@ impl HubRuntime {
                     now_ms(),
                     params.client_op.as_deref(),
                 )?;
+                // A new message is a sign to go on after a failed turn.
+                let _ = self.db.resume_held_queue(&params.sid);
                 self.refresh_bg_and_queue_count(&managed).await?;
 
                 // If session is currently idle and was NOT paused by a prior interrupt, drain asynchronously.
@@ -2329,12 +2383,16 @@ impl HubRuntime {
         }
 
         // Mark so queued messages are preserved rather than auto-drained when this turn interrupts.
-        let (interrupt_gen, active_turn_id) = {
+        let (interrupt_gen, active_turn_id, not_sent_yet) = {
             let mut st = managed.state.lock().unwrap();
             st.interrupted_preserves_queue = true;
             st.interrupt_gen = st.interrupt_gen.wrapping_add(1);
             st.last_activity = Instant::now();
-            (st.interrupt_gen, st.current_turn_id.clone())
+            (
+                st.interrupt_gen,
+                st.current_turn_id.clone(),
+                st.dispatching && st.current_turn_id.is_none(),
+            )
         };
         let sent = {
             let mut live_guard = managed.live.lock().await;
@@ -2346,7 +2404,11 @@ impl HubRuntime {
                 )),
             }
         };
-        if let Err(err) = sent {
+        // A message still being prepared is dropped by `dispatch_turn_to_managed`; an engine that has nothing
+        // to stop yet is no error then.
+        if let Err(err) = sent
+            && !not_sent_yet
+        {
             // Nothing was stopped: the queue keeps draining as before.
             let mut st = managed.state.lock().unwrap();
             if st.interrupt_gen == interrupt_gen {
@@ -2749,8 +2811,7 @@ impl HubRuntime {
             )?;
         }
 
-        self.db
-            .upsert_session(&managed.native_id, &summary_after, false)?;
+        self.save_managed(&managed, &summary_after)?;
         self.publish_event(
             EventKind::ApprovalResolved,
             None,
@@ -2762,7 +2823,7 @@ impl HubRuntime {
                 by: Some(ctx.device.name.clone()),
             })?,
         )?;
-        self.publish_session_upserted(&summary_after)?;
+        self.publish_managed(&managed, &summary_after)?;
 
         // Step 4: Synthetic plan approval follow-up (03-hub.md §7.2, P2-04).
         if is_synthetic_plan {
@@ -2804,10 +2865,8 @@ impl HubRuntime {
                         st.summary.updated_at = now_ms();
                         st.summary.clone()
                     };
-                    let _ = self
-                        .db
-                        .upsert_session(&managed.native_id, &updated_summary, false);
-                    let _ = self.publish_session_upserted(&updated_summary);
+                    let _ = self.save_managed(&managed, &updated_summary);
+                    let _ = self.publish_managed(&managed, &updated_summary);
                 }
 
                 let proceed_text = if ctx.locale.to_ascii_lowercase().starts_with("zh") {
@@ -2967,8 +3026,7 @@ impl HubRuntime {
             )?;
         }
 
-        self.db
-            .upsert_session(&managed.native_id, &summary_after, false)?;
+        self.save_managed(&managed, &summary_after)?;
         self.publish_event(
             EventKind::ApprovalResolved,
             None,
@@ -2980,7 +3038,7 @@ impl HubRuntime {
                 by: Some(ctx.device.name.clone()),
             })?,
         )?;
-        self.publish_session_upserted(&summary_after)?;
+        self.publish_managed(&managed, &summary_after)?;
 
         Ok(StateResult {
             state: "answered".to_string(),
@@ -2990,14 +3048,15 @@ impl HubRuntime {
     async fn dispatch_turn_to_managed(
         &self,
         managed: &Arc<ManagedSession>,
-        input: UserInput,
+        input: impl Into<OutgoingInput>,
         mode: SendMode,
         via: UserVia,
         device_name: Option<String>,
     ) -> HubResult<String> {
+        let input: OutgoingInput = input.into();
         // Atomically claim dispatching/Running state BEFORE `create_checkpoint` so concurrent
         // `turn.send(Now)` / `Queue` calls cannot double-dispatch (P1-05).
-        if mode == SendMode::New {
+        let claimed_gen = if mode == SendMode::New {
             let mut st = managed.state.lock().unwrap();
             if st.dispatching
                 || (st.summary.status != SessionStatus::Idle
@@ -3016,13 +3075,15 @@ impl HubRuntime {
             if let Some(ref d) = device_name {
                 st.last_device_name = Some(d.clone());
             }
+            Some(st.interrupt_gen)
         } else {
             let mut st = managed.state.lock().unwrap();
             st.last_activity = Instant::now();
             if let Some(ref d) = device_name {
                 st.last_device_name = Some(d.clone());
             }
-        }
+            None
+        };
 
         // Save automatic pre-turn git checkpoint without touching HEAD or user index (03-hub.md section 7.3)
         let pre_turn_cp = if mode == SendMode::New {
@@ -3044,19 +3105,40 @@ impl HubRuntime {
             None
         };
 
-        {
-            let mut st = managed.state.lock().unwrap();
-            st.pending_via_overrides.push_back((via, device_name));
-            if let Some(ref cp) = pre_turn_cp {
-                st.pending_checkpoint_id = Some(cp.id.clone());
-            }
-            st.last_activity = Instant::now();
-        }
-
         let res = {
             let mut live_guard = managed.live.lock().await;
+            {
+                let mut st = managed.state.lock().unwrap();
+                // Stop was pressed while the checkpoint was being made. Checked with the engine in hand: an
+                // interrupt either raised `interrupt_gen` before this or reaches the engine after the message.
+                if claimed_gen.is_some_and(|g| g != st.interrupt_gen) {
+                    drop(st);
+                    drop(live_guard);
+                    return Ok(self.record_unsent_turn(
+                        managed,
+                        input,
+                        via,
+                        device_name,
+                        pre_turn_cp.map(|cp| cp.id),
+                    ));
+                }
+                st.pending_via_overrides.push_back(SentMessage {
+                    via,
+                    device: device_name,
+                    sent: input.sent.text.clone(),
+                    shown: input.shown,
+                    refs: input.sent.refs.clone(),
+                });
+                if let Some(ref cp) = pre_turn_cp {
+                    st.pending_checkpoint_id = Some(cp.id.clone());
+                }
+                st.last_activity = Instant::now();
+            }
             match live_guard.as_mut() {
-                Some(live) => live.send(input, mode).await.map_err(map_adapter_error),
+                Some(live) => live
+                    .send(input.sent, mode)
+                    .await
+                    .map_err(|err| self.engine_error(managed.harness, err)),
                 None => Err(HubError::protocol(
                     ErrorCode::SessionNotManaged,
                     "session is no longer managed",
@@ -3083,16 +3165,23 @@ impl HubRuntime {
                 Ok(turn_ref.turn_id)
             }
             Err(e) => {
-                let mut st = managed.state.lock().unwrap();
-                st.pending_via_overrides.pop_back();
-                st.pending_checkpoint_id = None;
-                if mode == SendMode::New {
-                    st.dispatching = false;
-                    if st.current_turn_id.is_none() {
-                        st.summary.status = SessionStatus::Idle;
-                        st.summary.status_since = now_ms();
+                let summary = {
+                    let mut st = managed.state.lock().unwrap();
+                    st.pending_via_overrides.pop_back();
+                    st.pending_checkpoint_id = None;
+                    if mode == SendMode::New {
+                        st.dispatching = false;
+                        if st.current_turn_id.is_none() && !st.detached {
+                            st.summary.status = SessionStatus::Idle;
+                            st.summary.status_since = now_ms();
+                        }
                     }
-                }
+                    st.summary.clone()
+                };
+                // `running` may have gone out with a queue update meanwhile.
+                let _ = self.save_managed(managed, &summary);
+                let _ = self.publish_managed(managed, &summary);
+                managed.turn_done_notify.notify_waiters();
                 Err(e)
             }
         }
@@ -3103,7 +3192,7 @@ impl HubRuntime {
     /// is busy puts it back as `queued` (it drains after the running turn); any other failure
     /// (unreadable attachment, engine error) keeps it in place as `failed` with the error code and
     /// holds the queue until the user sends or removes it.
-    async fn try_drain_next_queued(&self, managed: &Arc<ManagedSession>) {
+    pub(crate) async fn try_drain_next_queued(&self, managed: &Arc<ManagedSession>) {
         let Ok(Some(next_row)) = self.db.claim_next_queue(&managed.sid) else {
             return;
         };
@@ -3173,6 +3262,16 @@ impl HubRuntime {
             .get_session(sid)?
             .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
 
+        // Ctrl+C ends an interactive Claude Code instead of stopping its turn, and its list of running
+        // sessions does not tell interactive ones from others.
+        if row.harness == HarnessId::Claude {
+            return Err(HubError::protocol_with_data(
+                ErrorCode::CapabilityUnavailable,
+                "this session runs in Claude Code on the computer; stop it there",
+                json!({ "cap": "interrupt", "reason": "external_interactive", "hint": "origin" }),
+            ));
+        }
+
         let mut target_pid: Option<u32> = None;
         if let Ok(adapter) = self.get_adapter(row.harness)
             && let Ok(acts) = adapter.external_activity().await
@@ -3218,49 +3317,6 @@ impl HubRuntime {
         }
     }
 
-    pub(crate) async fn try_auto_drain_external_queue(self: &Arc<Self>, sid: &str) {
-        let Ok(queue) = self.db.list_queue(sid) else {
-            return;
-        };
-        let Some(first) = queue.first() else {
-            return;
-        };
-        // A failed or unknown head waits for the user; don't take the session over for nothing.
-        if first.state != hub_proto::QueueItemState::Queued {
-            return;
-        }
-        let Ok(Some(device)) = self.db.get_device(&first.device_id) else {
-            return;
-        };
-        if device.revoked || device.role == hub_proto::DeviceRole::Viewer {
-            return;
-        }
-        let ctx = RequestContext {
-            conn_id: "hub_external_drain".to_string(),
-            device,
-            peer_fingerprint: String::new(),
-            matched_next_cert: false,
-            scope: hub_proto::ConnectionScope::Full,
-            locale: "zh-CN".to_string(),
-        };
-        if self
-            .handle_session_take_inner(
-                &ctx,
-                SessionTakeParams {
-                    sid: sid.to_string(),
-                    fork: Some(false),
-                    config: None,
-                },
-                true,
-            )
-            .await
-            .is_ok()
-            && let Some(managed) = self.sessions.get(sid).await
-        {
-            self.try_drain_next_queued(&managed).await;
-        }
-    }
-
     async fn refresh_bg_and_queue_count(&self, managed: &Arc<ManagedSession>) -> HubResult<()> {
         let hub_q = self.db.list_queue(&managed.sid)?;
         let mut bg = managed.state.lock().unwrap().last_bg.clone();
@@ -3294,14 +3350,13 @@ impl HubRuntime {
             st.summary.updated_at = now_ms();
             st.summary.clone()
         };
-        self.db
-            .upsert_session(&managed.native_id, &summary, false)?;
+        self.save_managed(managed, &summary)?;
         self.publish_event(
             EventKind::BgUpdated,
             Some(&managed.sid),
             json!({ "bg": bg_json_with_queue_meta(&bg, &meta)? }),
         )?;
-        self.publish_session_upserted(&summary)?;
+        self.publish_managed(managed, &summary)?;
         Ok(())
     }
 
@@ -3332,7 +3387,7 @@ impl HubRuntime {
 
                 let Some(ev) = event else {
                     flush_all_deltas(&rt, &managed.sid, &mut pending_deltas);
-                    rt.handle_unexpected_session_eof(&managed).await;
+                    rt.handle_engine_exit(&managed, None).await;
                     break;
                 };
 
@@ -3340,7 +3395,7 @@ impl HubRuntime {
                     AdapterEvent::Exited { reason } => {
                         tracing::warn!(sid = %managed.sid, ?reason, "harness process behind the session exited");
                         flush_all_deltas(&rt, &managed.sid, &mut pending_deltas);
-                        rt.handle_unexpected_session_eof(&managed).await;
+                        rt.handle_engine_exit(&managed, reason).await;
                         break;
                     }
                     AdapterEvent::ItemDelta { id, off, text } => {
@@ -3380,132 +3435,6 @@ impl HubRuntime {
         });
     }
 
-    /// Handles unexpected adapter channel EOF (e.g., child harness process crashed):
-    /// fails any active turn, cancels pending approvals/questions, and downgrades control to `resumable` (P1-05).
-    async fn handle_unexpected_session_eof(self: &Arc<Self>, managed: &Arc<ManagedSession>) {
-        let was_still_managed = {
-            let mut guard = self.sessions.managed.lock().await;
-            if guard
-                .get(&managed.sid)
-                .is_some_and(|existing| Arc::ptr_eq(existing, managed))
-            {
-                guard.remove(&managed.sid);
-                true
-            } else {
-                false
-            }
-        };
-        if !was_still_managed {
-            return;
-        }
-
-        // Drop remaining live handle cleanly
-        let _ = managed.live.lock().await.take();
-        let now = now_ms();
-        let (active_turn, cancelled_approvals, cancelled_questions, summary) = {
-            let mut st = managed.state.lock().unwrap();
-            let active_turn = st.current_turn_id.take();
-            st.dispatching = false;
-            let mut c_app = Vec::new();
-            for entry in st.pending_approvals.values_mut() {
-                if !entry.resolved {
-                    entry.resolved = true;
-                    entry.in_flight = false;
-                    entry.final_state = Some(ApprovalState::Cancelled);
-                    c_app.push(entry.item_id.clone());
-                }
-            }
-            let mut c_q = Vec::new();
-            for entry in st.pending_questions.values_mut() {
-                if !entry.resolved {
-                    entry.resolved = true;
-                    entry.in_flight = false;
-                    entry.final_state = Some(QuestionState::Cancelled);
-                    c_q.push(entry.item_id.clone());
-                }
-            }
-            st.summary.pending = SessionPending::default();
-            st.summary.control = SessionControl::Resumable;
-            st.summary.status = SessionStatus::Error;
-            st.summary.status_since = now;
-            st.summary.live = None;
-            st.summary.updated_at = now;
-            (active_turn, c_app, c_q, st.summary.clone())
-        };
-        managed.turn_done_notify.notify_waiters();
-
-        if let Some(ref tid) = active_turn {
-            let existing_turns = self.db.list_turns(&managed.sid).unwrap_or_default();
-            let prev = existing_turns.into_iter().find(|t| &t.id == tid);
-            let failed_turn = Turn {
-                id: tid.clone(),
-                index: prev.as_ref().map(|t| t.index).unwrap_or(1),
-                started_at: prev.as_ref().map(|t| t.started_at).unwrap_or(now),
-                ended_at: Some(now),
-                status: TurnStatus::Failed,
-                checkpoint: prev.and_then(|t| t.checkpoint),
-            };
-            let _ = self.db.upsert_turn(&managed.sid, &failed_turn);
-            if let Ok(val) = serde_json::to_value(TurnEvent { turn: failed_turn }) {
-                let _ = self.publish_event(EventKind::TurnCompleted, Some(&managed.sid), val);
-            }
-        }
-
-        for item_id in cancelled_approvals {
-            if let Ok(Some(mut item)) = self.db.get_item(&item_id) {
-                item.status = ItemStatus::Done;
-                if let ItemPayload::Approval { ref mut state, .. } = item.payload {
-                    *state = ApprovalState::Cancelled;
-                }
-                let _ = self.db.upsert_item(&managed.sid, &item);
-                if let Ok(val) = serde_json::to_value(ItemEvent { item }) {
-                    let _ = self.publish_event(EventKind::ItemCompleted, Some(&managed.sid), val);
-                }
-            }
-            if let Ok(val) = serde_json::to_value(ApprovalResolvedEvent {
-                sid: managed.sid.clone(),
-                id: item_id,
-                kind: PendingResolutionKind::Approval,
-                state: "cancelled".to_string(),
-                by: None,
-            }) {
-                let _ = self.publish_event(EventKind::ApprovalResolved, None, val);
-            }
-        }
-
-        for item_id in cancelled_questions {
-            if let Ok(Some(mut item)) = self.db.get_item(&item_id) {
-                item.status = ItemStatus::Done;
-                if let ItemPayload::Question { ref mut state, .. } = item.payload {
-                    *state = QuestionState::Cancelled;
-                }
-                let _ = self.db.upsert_item(&managed.sid, &item);
-                if let Ok(val) = serde_json::to_value(ItemEvent { item }) {
-                    let _ = self.publish_event(EventKind::ItemCompleted, Some(&managed.sid), val);
-                }
-            }
-            if let Ok(val) = serde_json::to_value(ApprovalResolvedEvent {
-                sid: managed.sid.clone(),
-                id: item_id,
-                kind: PendingResolutionKind::Question,
-                state: "cancelled".to_string(),
-                by: None,
-            }) {
-                let _ = self.publish_event(EventKind::ApprovalResolved, None, val);
-            }
-        }
-
-        let _ = self.db.upsert_session(&managed.native_id, &summary, false);
-        let _ = self.emit_notice_item(
-            &managed.sid,
-            active_turn.as_deref().unwrap_or(""),
-            NoticeLevel::Error,
-            NoticeCode::HarnessError,
-            Some(json!({ "reason": "process_exited_unexpectedly" })),
-        );
-        let _ = self.publish_session_upserted(&summary);
-    }
-
     async fn process_adapter_event(
         self: &Arc<Self>,
         managed: &Arc<ManagedSession>,
@@ -3522,7 +3451,17 @@ impl HubRuntime {
                 if let Some(ref cid) = cp_id {
                     let _ = self.db.update_checkpoint_turn(cid, &turn_id);
                 }
-                let turn = Turn {
+                let superseded = managed
+                    .state
+                    .lock()
+                    .unwrap()
+                    .current_turn_id
+                    .clone()
+                    .filter(|prev| *prev != turn_id);
+                if let Some(prev) = superseded {
+                    self.close_superseded_turn(&sid, &prev, started_at);
+                }
+                let mut turn = Turn {
                     id: turn_id.clone(),
                     index,
                     started_at,
@@ -3530,7 +3469,8 @@ impl HubRuntime {
                     status: TurnStatus::Running,
                     checkpoint: cp_id.clone(),
                 };
-                let _ = self.db.upsert_turn(&sid, &turn);
+                let _ = self.db.insert_turn_numbered(&sid, &mut turn);
+                let index = turn.index;
                 let summary = {
                     let mut st = managed.state.lock().unwrap();
                     st.current_turn_id = Some(turn_id.clone());
@@ -3544,7 +3484,7 @@ impl HubRuntime {
                     st.last_activity = Instant::now();
                     st.summary.clone()
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                let _ = self.save_managed(managed, &summary);
                 if let Ok(val) = serde_json::to_value(TurnEvent { turn }) {
                     let _ = self.publish_event(EventKind::TurnStarted, Some(&sid), val);
                 }
@@ -3565,7 +3505,7 @@ impl HubRuntime {
                         let _ = self.publish_event(EventKind::ItemCompleted, Some(&sid), val);
                     }
                 }
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.publish_managed(managed, &summary);
             }
             AdapterEvent::TurnCompleted {
                 turn_id,
@@ -3592,20 +3532,25 @@ impl HubRuntime {
 
                 let existing_turns = self.db.list_turns(&sid).unwrap_or_default();
                 let prev = existing_turns.into_iter().find(|t| t.id == turn_id);
-                let turn = Turn {
+                let mut turn = Turn {
                     id: turn_id.clone(),
-                    index: prev.as_ref().map(|t| t.index).unwrap_or(1),
+                    index: 0,
                     started_at: prev.as_ref().map(|t| t.started_at).unwrap_or(ended_at),
                     ended_at: Some(ended_at),
                     status,
                     checkpoint: prev.and_then(|t| t.checkpoint),
                 };
-                let _ = self.db.upsert_turn(&sid, &turn);
+                let _ = self.db.insert_turn_numbered(&sid, &mut turn);
 
-                let (summary, was_interrupted, synth_plan_item_id) = {
+                let (summary, was_interrupted, synth_plan_item_id, cancelled) = {
                     let mut st = managed.state.lock().unwrap();
                     st.current_turn_id = None;
                     st.dispatching = false;
+                    // Nobody can answer a request of a turn that is over.
+                    let cancelled = cancel_open_requests(&mut st);
+                    st.unexplained_failure = (status == TurnStatus::Failed
+                        && st.explained_turn.as_ref() != Some(&turn_id))
+                    .then(|| (turn_id.clone(), Instant::now()));
                     st.summary.live = None;
                     st.summary.updated_at = ended_at;
                     if let Some(ref g) = refreshed_git {
@@ -3638,11 +3583,13 @@ impl HubRuntime {
                         None
                     };
                     st.had_native_plan_approval_in_turn = false;
-                    (st.summary.clone(), interrupted, synth_plan)
+                    (st.summary.clone(), interrupted, synth_plan, cancelled)
                 };
                 managed.turn_done_notify.notify_waiters();
+                self.publish_cancelled_requests(&sid, cancelled);
+                self.settle_running_items(managed, status, false);
 
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                let _ = self.save_managed(managed, &summary);
                 if let Some(git) = refreshed_git
                     && let Ok(val) = serde_json::to_value(hub_proto::GitUpdatedEvent { git })
                 {
@@ -3703,9 +3650,7 @@ impl HubRuntime {
                         (st.summary.clone(), st.summary.title.clone())
                     };
                     synthesized_pending = true;
-                    let _ = self
-                        .db
-                        .upsert_session(&managed.native_id, &synth_summary, false);
+                    let _ = self.save_managed(managed, &synth_summary);
                     if let Ok(val) = serde_json::to_value(ItemEvent {
                         item: approval_item.clone(),
                     }) {
@@ -3718,9 +3663,9 @@ impl HubRuntime {
                     }) {
                         let _ = self.publish_event(EventKind::ApprovalPending, None, val);
                     }
-                    let _ = self.publish_session_upserted(&synth_summary);
+                    let _ = self.publish_managed(managed, &synth_summary);
                 } else {
-                    let _ = self.publish_session_upserted(&summary);
+                    let _ = self.publish_managed(managed, &summary);
                 }
 
                 let queued_count = self.db.count_queue(&sid).unwrap_or(0);
@@ -3734,7 +3679,13 @@ impl HubRuntime {
                             NoticeCode::Interrupted,
                             Some(json!({ "queued": queued_count })),
                         );
+                    } else if status == TurnStatus::Failed {
+                        // The queue stops here; its head says so.
+                        if self.db.hold_queue_after_failed_turn(&sid).unwrap_or(false) {
+                            let _ = self.refresh_bg_and_queue_count(managed).await;
+                        }
                     } else if status == TurnStatus::Completed {
+                        let _ = self.db.resume_held_queue(&sid);
                         let rt_drain = Arc::clone(self);
                         let m_drain = Arc::clone(managed);
                         tokio::spawn(async move {
@@ -3753,8 +3704,8 @@ impl HubRuntime {
                     let _ = self.publish_event(EventKind::ItemStarted, Some(&sid), val);
                 }
                 if let Some(summary) = maybe_summary {
-                    let _ = self.db.upsert_session(&managed.native_id, &summary, false);
-                    let _ = self.publish_session_upserted(&summary);
+                    let _ = self.save_managed(managed, &summary);
+                    let _ = self.publish_managed(managed, &summary);
                 }
             }
             AdapterEvent::ItemUpdated { id, patch } => {
@@ -3846,7 +3797,7 @@ impl HubRuntime {
                     st.last_activity = Instant::now();
                     (st.summary.clone(), st.summary.title.clone())
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                let _ = self.save_managed(managed, &summary);
                 if let Ok(val) = serde_json::to_value(ItemEvent { item: item.clone() }) {
                     let _ = self.publish_event(EventKind::ItemStarted, Some(&sid), val);
                 }
@@ -3857,7 +3808,7 @@ impl HubRuntime {
                 }) {
                     let _ = self.publish_event(EventKind::ApprovalPending, None, val);
                 }
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.publish_managed(managed, &summary);
             }
             AdapterEvent::ApprovalResolved {
                 item_id,
@@ -3902,7 +3853,7 @@ impl HubRuntime {
                             let _ = self.publish_event(EventKind::ItemCompleted, Some(&sid), val);
                         }
                     }
-                    let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                    let _ = self.save_managed(managed, &summary);
                     if let Ok(val) = serde_json::to_value(ApprovalResolvedEvent {
                         sid: sid.clone(),
                         id: item_id,
@@ -3912,7 +3863,7 @@ impl HubRuntime {
                     }) {
                         let _ = self.publish_event(EventKind::ApprovalResolved, None, val);
                     }
-                    let _ = self.publish_session_upserted(&summary);
+                    let _ = self.publish_managed(managed, &summary);
                 }
             }
             AdapterEvent::QuestionAsked {
@@ -3962,7 +3913,7 @@ impl HubRuntime {
                     st.last_activity = Instant::now();
                     (st.summary.clone(), st.summary.title.clone())
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                let _ = self.save_managed(managed, &summary);
                 if let Ok(val) = serde_json::to_value(ItemEvent { item: item.clone() }) {
                     let _ = self.publish_event(EventKind::ItemStarted, Some(&sid), val);
                 }
@@ -3973,7 +3924,7 @@ impl HubRuntime {
                 }) {
                     let _ = self.publish_event(EventKind::ApprovalPending, None, val);
                 }
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.publish_managed(managed, &summary);
             }
             AdapterEvent::QuestionResolved {
                 item_id,
@@ -4017,7 +3968,7 @@ impl HubRuntime {
                             let _ = self.publish_event(EventKind::ItemCompleted, Some(&sid), val);
                         }
                     }
-                    let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                    let _ = self.save_managed(managed, &summary);
                     if let Ok(val) = serde_json::to_value(ApprovalResolvedEvent {
                         sid: sid.clone(),
                         id: item_id,
@@ -4027,7 +3978,7 @@ impl HubRuntime {
                     }) {
                         let _ = self.publish_event(EventKind::ApprovalResolved, None, val);
                     }
-                    let _ = self.publish_session_upserted(&summary);
+                    let _ = self.publish_managed(managed, &summary);
                 }
             }
             AdapterEvent::TitleChanged { title } => {
@@ -4037,8 +3988,8 @@ impl HubRuntime {
                     st.summary.updated_at = now_ms();
                     st.summary.clone()
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.save_managed(managed, &summary);
+                let _ = self.publish_managed(managed, &summary);
             }
             AdapterEvent::UsageUpdated { usage } => {
                 let (summary, delta_tokens, delta_cost) = {
@@ -4063,7 +4014,7 @@ impl HubRuntime {
                     };
                     (st.summary.clone(), d_toks, d_cost)
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                let _ = self.save_managed(managed, &summary);
                 if delta_tokens > 0 || delta_cost > 0.0 {
                     let day = crate::quota::local_day_string();
                     let _ =
@@ -4090,8 +4041,8 @@ impl HubRuntime {
                     st.summary.updated_at = now_ms();
                     st.summary.clone()
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.save_managed(managed, &summary);
+                let _ = self.publish_managed(managed, &summary);
             }
             AdapterEvent::BgChanged { mut bg } => {
                 // Merge Hub SQLite queue into adapter BgState and keep summary.queued synced (P2-03).
@@ -4107,12 +4058,12 @@ impl HubRuntime {
                     st.summary.updated_at = now_ms();
                     st.summary.clone()
                 };
-                let _ = self.db.upsert_session(&managed.native_id, &summary, false);
+                let _ = self.save_managed(managed, &summary);
                 if let Ok(val) = bg_json_with_queue_meta(&bg, &meta) {
                     let _ =
                         self.publish_event(EventKind::BgUpdated, Some(&sid), json!({ "bg": val }));
                 }
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.publish_managed(managed, &summary);
             }
             AdapterEvent::EnvChanged { env } => {
                 if let Ok(val) = serde_json::to_value(EnvUpdatedEvent { env }) {
@@ -4132,8 +4083,18 @@ impl HubRuntime {
                         .and_then(Value::as_str)
                         == Some("HARNESS_NOT_LOGGED_IN");
                 if signed_out {
-                    let harness = managed.state.lock().unwrap().summary.harness;
-                    self.request_auth_recheck(harness);
+                    self.request_auth_recheck(managed.harness);
+                }
+                if code == NoticeCode::HarnessError && level == NoticeLevel::Error {
+                    let mut st = managed.state.lock().unwrap();
+                    if st
+                        .unexplained_failure
+                        .as_ref()
+                        .is_some_and(|(t, _)| *t == turn_id)
+                    {
+                        st.unexplained_failure = None;
+                    }
+                    st.explained_turn = Some(turn_id.clone());
                 }
                 let _ = self.emit_notice_item(&sid, &turn_id, level, code, data);
             }
@@ -4142,7 +4103,7 @@ impl HubRuntime {
         }
     }
 
-    fn allocate_managed_item_seq(&self, managed: &ManagedSession, item_id: &str) -> u64 {
+    pub(crate) fn allocate_managed_item_seq(&self, managed: &ManagedSession, item_id: &str) -> u64 {
         let mut st = managed.state.lock().unwrap();
         if let Some(&existing) = st.item_seqs.get(item_id) {
             return existing;
@@ -4186,7 +4147,7 @@ impl HubRuntime {
         Ok(())
     }
 
-    fn build_adapter_user_input(&self, cwd: &Path, input: &SendInput) -> HubResult<UserInput> {
+    fn build_adapter_user_input(&self, cwd: &Path, input: &SendInput) -> HubResult<OutgoingInput> {
         let mut text = input.text.clone();
         if let Some(ref comments) = input.comments
             && !comments.is_empty()
@@ -4223,11 +4184,26 @@ impl HubRuntime {
             }
         }
 
-        Ok(UserInput {
-            text,
-            attachment_paths,
-            refs: input.refs.clone().unwrap_or_default(),
+        let refs = input.refs.clone().unwrap_or_default();
+        let shown = text.clone();
+        append_ref_mentions(&mut text, &refs);
+        Ok(OutgoingInput {
+            sent: UserInput {
+                text,
+                attachment_paths,
+                refs,
+            },
+            shown,
         })
+    }
+
+    /// Maps an engine error for the client. One about the login makes the Hub ask the engine for its state
+    /// again, as a failed turn does.
+    fn engine_error(&self, harness: HarnessId, err: AdapterError) -> HubError {
+        if matches!(err, AdapterError::NotLoggedIn) {
+            self.request_auth_recheck(harness);
+        }
+        map_adapter_error(err)
     }
 
     async fn ensure_managed_capacity(&self, harness: HarnessId) -> HubResult<()> {
@@ -4268,7 +4244,11 @@ impl HubRuntime {
             };
             if let Some(evicted) = evicted_sub {
                 evicted.close_live(false).await;
-                let mut summary = evicted.state.lock().unwrap().summary.clone();
+                let mut summary = {
+                    let mut st = evicted.state.lock().unwrap();
+                    st.detached = true;
+                    st.summary.clone()
+                };
                 summary.control = SessionControl::Resumable;
                 summary.live = None;
                 let _ = self.db.upsert_session(&evicted.native_id, &summary, false);
@@ -4313,7 +4293,11 @@ impl HubRuntime {
 
         if let Some(evicted) = evicted_global {
             evicted.close_live(false).await;
-            let mut summary = evicted.state.lock().unwrap().summary.clone();
+            let mut summary = {
+                let mut st = evicted.state.lock().unwrap();
+                st.detached = true;
+                st.summary.clone()
+            };
             summary.control = SessionControl::Resumable;
             summary.live = None;
             let _ = self.db.upsert_session(&evicted.native_id, &summary, false);
@@ -4435,8 +4419,38 @@ impl HubRuntime {
     }
 }
 
+/// Names the project files attached with @ to the engine, one `@path` line each: that is how every engine
+/// takes a file reference, and none of them reads `UserInput::refs`.
+fn append_ref_mentions(text: &mut String, refs: &[String]) {
+    let mut first = true;
+    for path in refs {
+        let path = path.trim();
+        if path.is_empty() || path.chars().any(char::is_control) {
+            continue;
+        }
+        let mention = if path.contains(char::is_whitespace) {
+            format!("@\"{path}\"")
+        } else {
+            format!("@{path}")
+        };
+        // Already written by the user.
+        if text.split_whitespace().any(|w| w == mention)
+            || (mention.starts_with("@\"") && text.contains(&mention))
+        {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(if first { "\n\n" } else { "\n" });
+        }
+        text.push_str(&mention);
+        first = false;
+    }
+}
+
 fn apply_item_overrides(managed: &ManagedSession, item: &mut Item, is_completed: bool) {
     if let ItemPayload::User {
+        ref mut text,
+        ref mut refs,
         ref mut via,
         ref mut device,
         ..
@@ -4453,9 +4467,16 @@ fn apply_item_overrides(managed: &ManagedSession, item: &mut Item, is_completed:
         } else {
             st.item_via_overrides.get(&item.id).cloned()
         };
-        if let Some((override_via, override_dev)) = ov {
-            *via = override_via;
-            *device = override_dev;
+        if let Some(msg) = ov {
+            *via = msg.via;
+            *device = msg.device;
+            // The engine echoes what it was sent; the conversation shows what the user wrote.
+            if msg.sent != msg.shown && text.trim() == msg.sent.trim() {
+                *text = msg.shown;
+            }
+            if refs.is_empty() {
+                *refs = msg.refs;
+            }
         }
     }
 }
@@ -4702,7 +4723,9 @@ fn bg_json_with_queue_meta(bg: &BgState, meta: &[hub_proto::BgQueueMeta]) -> Hub
 
 /// Where a queue entry goes after a failed hand-over: back to `queued` when the session was only
 /// busy or not running here (it drains later), otherwise `failed` with the error code.
-fn queue_state_after_dispatch_error(err: HubError) -> (hub_proto::QueueItemState, Option<String>) {
+pub(crate) fn queue_state_after_dispatch_error(
+    err: HubError,
+) -> (hub_proto::QueueItemState, Option<String>) {
     let body = err.into_error_body();
     match body.code {
         ErrorCode::SessionBusy | ErrorCode::SessionBusyElsewhere | ErrorCode::SessionNotManaged => {
@@ -4983,105 +5006,6 @@ fn percent_decode_file_uri(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// 解析规则版本：改动任一 harness 的历史解析结果时加一，已缓存的外部会话会在下次打开时按新规则重写。
-const ITEM_PARSER_REV: &str = "8";
-
-/// 一次历史同步要写入/删除的行，以及旧 `seq` 到新 `seq` 的映射。
-struct HistorySyncPlan {
-    write: Vec<Item>,
-    delete: Vec<String>,
-    remap: SeqRemap,
-}
-
-/// 同步会给缓存条目重新编号；客户端手里的「加载更早」游标还是旧编号，用这张表换算。
-#[derive(Debug, Default)]
-pub(crate) struct SeqRemap {
-    /// (旧 seq, 新 seq)，按旧 seq 升序，只含同步后仍在的行。
-    pairs: Vec<(u64, u64)>,
-    /// 同步后最大的新 seq。
-    max_new: u64,
-}
-
-impl SeqRemap {
-    /// `before` 指向客户端已有的最早一条；换成同一条（若已删除则取它之后第一条仍在的）的新编号。
-    pub(crate) fn map_before(&self, before: u64) -> u64 {
-        let idx = self.pairs.partition_point(|(old, _)| *old < before);
-        match self.pairs.get(idx) {
-            Some((_, new)) => *new,
-            None => self.max_new + 1,
-        }
-    }
-}
-
-/// 把源记录（按源顺序）与缓存条目合并：源记录条目全部保留并按源顺序排列，缓存里的提示条目
-/// 按时间插到最后一条不晚于它的历史条目之后，其余不在源记录里的缓存条目删除。返回需要写入的行
-/// （内容或位置有变化的）和要删除的行。
-fn plan_history_sync(history: Vec<Item>, existing: &[Item]) -> HistorySyncPlan {
-    let mut seen = HashSet::new();
-    let history: Vec<Item> = history
-        .into_iter()
-        .filter(|it| seen.insert(it.id.clone()))
-        .collect();
-    let mut notices: Vec<&Item> = Vec::new();
-    let mut delete = Vec::new();
-    for it in existing {
-        if seen.contains(&it.id) {
-            continue;
-        }
-        if matches!(it.payload, ItemPayload::Notice { .. }) {
-            notices.push(it);
-        } else {
-            delete.push(it.id.clone());
-        }
-    }
-    // 提示条目插在第 slot 条历史条目之前；同一位置的多条提示保持原先的先后。
-    let mut slotted: Vec<(usize, u64, &Item)> = notices
-        .into_iter()
-        .map(|n| {
-            let slot = history
-                .iter()
-                .rposition(|h| h.ts <= n.ts)
-                .map_or(0, |i| i + 1);
-            (slot, n.seq, n)
-        })
-        .collect();
-    slotted.sort_by_key(|(slot, seq, _)| (*slot, *seq));
-
-    let mut merged: Vec<Item> = Vec::with_capacity(history.len() + slotted.len());
-    let mut notice_iter = slotted.into_iter().peekable();
-    for (i, h) in history.into_iter().enumerate() {
-        while let Some((_, _, n)) = notice_iter.next_if(|(slot, _, _)| *slot <= i) {
-            merged.push((*n).clone());
-        }
-        merged.push(h);
-    }
-    merged.extend(notice_iter.map(|(_, _, n)| n.clone()));
-
-    let old_by_id: HashMap<&str, &Item> = existing.iter().map(|it| (it.id.as_str(), it)).collect();
-    let mut write = Vec::new();
-    let mut pairs = Vec::new();
-    let mut max_new = 0;
-    for (new_seq, mut item) in (1u64..).zip(merged) {
-        item.seq = new_seq;
-        max_new = new_seq;
-        match old_by_id.get(item.id.as_str()) {
-            Some(old) => {
-                pairs.push((old.seq, new_seq));
-                if serde_json::to_value(*old).ok() != serde_json::to_value(&item).ok() {
-                    write.push(item);
-                }
-            }
-            None => write.push(item),
-        }
-    }
-    pairs.sort_unstable();
-    HistorySyncPlan {
-        write,
-        delete,
-        remap: SeqRemap { pairs, max_new },
-    }
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

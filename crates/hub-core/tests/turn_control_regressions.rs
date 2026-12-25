@@ -12,17 +12,21 @@ use hub_adapters::{
 };
 use hub_core::paths::HubPaths;
 use hub_core::pki::sha256_hex;
-use hub_core::runtime::{HubRuntime, RequestContext, RuntimeTuning};
+use hub_core::runtime::{
+    ConnectionHandle, HubRuntime, OutboundMsg, OutboundQueue, RequestContext, RuntimeTuning,
+};
 use hub_core::storage::{BlobRow, Database, DeviceRecord, now_ms};
 use hub_proto::{
-    Capabilities, ConnectionScope, DeviceKind, DeviceRole, ErrorBody, HarnessId, HarnessState,
-    ItemPayload, MethodName, ModeInfo, NormMode, NoticeCode, QueueItemState, SessionConfig,
-    SessionControl, SessionStatus, TurnStatus,
+    ApprovalKind, ApprovalOption, ApprovalState, Capabilities, ConnectionScope, DeviceKind,
+    DeviceRole, ErrorBody, ErrorCode, EventKind, HarnessErrorCode, HarnessId, HarnessState, Item,
+    ItemPayload, ItemStatus, MethodName, ModeInfo, NormMode, NoticeCode, NoticeLevel,
+    QuestionState, QueueItemState, SessionConfig, SessionControl, SessionOrigin, SessionStatus,
+    Turn, TurnStatus, UserVia,
 };
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -51,11 +55,22 @@ struct Shared {
     interrupts: AtomicU32,
     external: Mutex<Vec<ExternalActivity>>,
     open_busy_elsewhere: Mutex<bool>,
+    open_fails: AtomicU32,
+    opens: AtomicU32,
+    closes: AtomicU32,
+    history: Mutex<Vec<Item>>,
+    /// What spectating replays when it starts.
+    replay: Mutex<Vec<Item>>,
+    spectate_sink: Mutex<Option<mpsc::UnboundedSender<AdapterEvent>>>,
+    probes: AtomicU32,
+    signed_out: AtomicBool,
+    slow_probe: AtomicBool,
 }
 
 struct ScriptedAdapter {
     shared: Arc<Shared>,
     can_interrupt: bool,
+    id: HarnessId,
 }
 
 struct ScriptedLive {
@@ -73,6 +88,7 @@ fn test_caps(can_interrupt: bool) -> Capabilities {
             label_key: "mode.auto_edit".into(),
         }],
         steer: true,
+        spectate: true,
         interrupt: can_interrupt,
         ..Capabilities::default()
     }
@@ -81,18 +97,27 @@ fn test_caps(can_interrupt: bool) -> Capabilities {
 #[async_trait]
 impl HarnessAdapter for ScriptedAdapter {
     fn id(&self) -> HarnessId {
-        HarnessId::Codex
+        self.id
     }
 
     async fn probe(&self, _env: &hub_adapters::LoginEnv) -> ProbeResult {
+        self.shared.probes.fetch_add(1, Ordering::SeqCst);
+        if self.shared.slow_probe.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        let signed_out = self.shared.signed_out.load(Ordering::SeqCst);
         ProbeResult {
-            id: HarnessId::Codex,
+            id: self.id,
             installed: true,
             executable: Some(PathBuf::from("/fake/codex")),
             version: Some("0.171.0".into()),
             untested: false,
-            state: HarnessState::Ready,
-            error: None,
+            state: if signed_out {
+                HarnessState::Error
+            } else {
+                HarnessState::Ready
+            },
+            error: signed_out.then_some(HarnessErrorCode::HarnessNotLoggedIn),
             caps: test_caps(self.can_interrupt),
             models: Vec::new(),
         }
@@ -107,7 +132,7 @@ impl HarnessAdapter for ScriptedAdapter {
 
     async fn read_history(&self, _native_id: &str, _page: PageReq) -> AdapterResult<HistoryPage> {
         Ok(HistoryPage {
-            items: Vec::new(),
+            items: self.shared.history.lock().unwrap().clone(),
             more: false,
         })
     }
@@ -120,11 +145,18 @@ impl HarnessAdapter for ScriptedAdapter {
         if *self.shared.open_busy_elsewhere.lock().unwrap() {
             return Err(AdapterError::SessionBusyElsewhere);
         }
+        self.shared.opens.fetch_add(1, Ordering::SeqCst);
+        let failing = self.shared.open_fails.load(Ordering::SeqCst);
+        if failing > 0 {
+            self.shared.open_fails.store(failing - 1, Ordering::SeqCst);
+            return Err(AdapterError::SpawnFailed("no process today".into()));
+        }
         *self.shared.sink.lock().unwrap() = Some(sink);
         Ok(Box::new(ScriptedLive {
             native_id: spec
                 .native_id
                 .clone()
+                .filter(|_| !spec.fork)
                 .unwrap_or_else(|| format!("native_{}", ulid::Ulid::new())),
             shared: Arc::clone(&self.shared),
             config: SessionConfig {
@@ -144,9 +176,13 @@ impl HarnessAdapter for ScriptedAdapter {
     async fn spectate(
         &self,
         _native_id: &str,
-        _sink: mpsc::UnboundedSender<AdapterEvent>,
+        sink: mpsc::UnboundedSender<AdapterEvent>,
     ) -> AdapterResult<SpectateHandle> {
-        Err(AdapterError::Unsupported("spectate".into()))
+        for item in self.shared.replay.lock().unwrap().iter() {
+            let _ = sink.send(AdapterEvent::ItemCompleted { item: item.clone() });
+        }
+        *self.shared.spectate_sink.lock().unwrap() = Some(sink);
+        Ok(SpectateHandle::new(tokio::sync::oneshot::channel().0))
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
@@ -298,6 +334,7 @@ impl LiveSession for ScriptedLive {
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.shared.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -362,6 +399,15 @@ fn make_ctx(dev: &DeviceRecord) -> RequestContext {
 }
 
 async fn start_fixture(label: &str, can_interrupt: bool) -> Fixture {
+    start_fixture_with(label, can_interrupt, HarnessId::Codex, fast_tuning()).await
+}
+
+async fn start_fixture_with(
+    label: &str,
+    can_interrupt: bool,
+    id: HarnessId,
+    tuning: RuntimeTuning,
+) -> Fixture {
     let tmp = make_temp_dir(label);
     let root = tmp.join("workspace");
     fs::create_dir_all(root.join("demo").join(".git")).unwrap();
@@ -369,10 +415,11 @@ async fn start_fixture(label: &str, can_interrupt: bool) -> Fixture {
     let data = tmp.join("hub-data");
     let rt = HubRuntime::start_with_adapters(
         HubPaths::from_root(&data),
-        fast_tuning(),
+        tuning,
         vec![Arc::new(ScriptedAdapter {
             shared: Arc::clone(&shared),
             can_interrupt,
+            id,
         })],
     )
     .await
@@ -385,7 +432,7 @@ async fn start_fixture(label: &str, can_interrupt: bool) -> Fixture {
         .dispatch_rpc(
             &ctx,
             MethodName::SessionCreate,
-            json!({ "harness": "codex", "root": root, "path": "demo", "title": "Turn control" }),
+            json!({ "harness": id, "root": root, "path": "demo", "title": "Turn control" }),
             Some(format!("op_create_{label}")),
         )
         .await
@@ -476,6 +523,15 @@ impl Fixture {
         while !cond(self) {
             assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// For what the maintenance loop does: it first looks at the real engines of this computer.
+    async fn wait_long<F: Fn(&Fixture) -> bool>(&self, what: &str, cond: F) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        while !cond(self) {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1040,4 +1096,902 @@ fn a04_queue_columns_are_added_to_an_existing_database() {
     assert_eq!(q[0].state, QueueItemState::Queued);
     assert_eq!(q[0].client_op, None);
     assert_eq!(q[0].input.text, "legacy");
+}
+
+// --- Hub audit 2026-12-25 ---------------------------------------------------------------------
+
+fn item(id: &str, turn: &str, seq: u64, ts: i64, payload: ItemPayload) -> Item {
+    Item {
+        id: id.into(),
+        turn: turn.into(),
+        seq,
+        ts,
+        status: ItemStatus::Done,
+        agent: None,
+        payload,
+    }
+}
+
+fn user_item(id: &str, turn: &str, seq: u64, ts: i64, text: &str) -> Item {
+    item(
+        id,
+        turn,
+        seq,
+        ts,
+        ItemPayload::User {
+            text: text.into(),
+            attachments: Vec::new(),
+            refs: Vec::new(),
+            via: UserVia::Desktop,
+            device: None,
+        },
+    )
+}
+
+fn reply(id: &str, turn: &str, seq: u64, ts: i64, text: &str) -> Item {
+    item(
+        id,
+        turn,
+        seq,
+        ts,
+        ItemPayload::Assistant { text: text.into() },
+    )
+}
+
+impl Fixture {
+    fn row(&self) -> hub_proto::SessionSummary {
+        self.rt.db.get_session(&self.sid).unwrap().unwrap().summary
+    }
+
+    fn items(&self) -> Vec<Item> {
+        self.rt.db.list_all_items(&self.sid).unwrap()
+    }
+
+    fn turn_id(&self) -> String {
+        self.shared.current_turn.lock().unwrap().clone().unwrap()
+    }
+
+    fn harness_errors(&self) -> Vec<(String, Value)> {
+        self.items()
+            .into_iter()
+            .filter_map(|it| match it.payload {
+                ItemPayload::Notice {
+                    code: NoticeCode::HarnessError,
+                    data,
+                    ..
+                } => Some((it.turn, data.unwrap_or_default())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn read(&self) -> Vec<String> {
+        let page = self
+            .rt
+            .dispatch_rpc(
+                &self.ctx,
+                MethodName::SessionRead,
+                json!({ "sid": self.sid }),
+                None,
+            )
+            .await
+            .unwrap();
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["kind"] != "notice")
+            .map(|it| it["text"].as_str().unwrap_or("?").to_string())
+            .collect()
+    }
+
+    /// A client that watches the session; returns its frame queue.
+    fn watch(&self) -> Arc<OutboundQueue> {
+        let outbound = Arc::new(OutboundQueue::new(1024));
+        self.rt.register_connection(Arc::new(ConnectionHandle {
+            conn_id: self.ctx.conn_id.clone(),
+            device_id: self.ctx.device.id.clone(),
+            peer_fingerprint: self.ctx.device.fingerprint.clone(),
+            scope: ConnectionScope::Full,
+            outbound: Arc::clone(&outbound),
+            cancel_tx: tokio::sync::watch::channel(false).0,
+            watched: Default::default(),
+        }));
+        self.rt
+            .set_watched_sids(
+                &self.ctx.device.id,
+                ConnectionScope::Full,
+                &self.ctx.conn_id,
+                vec![self.sid.clone()],
+            )
+            .unwrap();
+        outbound
+    }
+}
+
+/// Everything queued for a client until it is quiet for a moment.
+async fn frames(outbound: &OutboundQueue) -> Vec<Value> {
+    let mut out = Vec::new();
+    while let Ok(Some(OutboundMsg::Frame { text, .. })) =
+        tokio::time::timeout(Duration::from_millis(300), outbound.pop()).await
+    {
+        out.push(serde_json::from_str(&text).unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn h01_taking_over_a_running_desktop_session_leaves_it_usable() {
+    let f = start_fixture("h01", true).await;
+    make_external(&f, None).await;
+    let created_before = f.row().created_at;
+
+    // A fork is a session of its own, whatever its source is doing.
+    let forked = f
+        .rpc(
+            MethodName::SessionTake,
+            json!({ "sid": f.sid, "fork": true }),
+            "op_h01_fork",
+        )
+        .await
+        .unwrap();
+    let fork =
+        f.rt.db
+            .get_session(forked["sid"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .summary;
+    assert_eq!(fork.status, SessionStatus::Idle);
+    assert_eq!(fork.control, SessionControl::Managed);
+    assert_eq!(fork.origin, SessionOrigin::Hub);
+    assert!(fork.created_at > created_before);
+    assert_eq!(fork.queued, 0);
+
+    f.send("go", "now", "op_h01_1").await;
+    f.shared.external.lock().unwrap().clear();
+    f.rt.poll_external_activity().await.unwrap();
+    f.wait_status(SessionStatus::Running).await;
+    assert_eq!(f.row().control, SessionControl::Managed);
+    f.shared.finish_turn(TurnStatus::Completed);
+    f.wait_status(SessionStatus::Idle).await;
+    f.send("again", "now", "op_h01_2").await;
+    f.wait_status(SessionStatus::Running).await;
+    f.shared.finish_turn(TurnStatus::Completed);
+    f.wait_status(SessionStatus::Idle).await;
+    f.rpc(
+        MethodName::SessionRelease,
+        json!({ "sid": f.sid }),
+        "op_h01_3",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h02_engine_exit_closes_the_engine_and_only_fails_a_running_turn() {
+    let f = start_fixture("h02", true).await;
+    f.shared.emit(AdapterEvent::Exited {
+        reason: Some("bye".into()),
+    });
+    f.wait_until("released", |f| f.row().control == SessionControl::Resumable)
+        .await;
+    assert_eq!(f.row().status, SessionStatus::Idle);
+    assert_eq!(f.shared.closes.load(Ordering::SeqCst), 1);
+    assert!(f.harness_errors().is_empty());
+
+    // The next message opens it again; this time the engine dies in the middle of the answer.
+    f.start_running_turn("op_h02_1").await;
+    let turn = f.turn_id();
+    let mut streaming = reply("it_stream", &turn, 1, now_ms(), "");
+    streaming.status = ItemStatus::Running;
+    f.shared.emit(AdapterEvent::ItemStarted { item: streaming });
+    f.shared.emit(AdapterEvent::ItemDelta {
+        id: "it_stream".into(),
+        off: 0,
+        text: "half an ans".into(),
+    });
+    f.queue_input(json!({ "text": "next" }), "op_h02_q").await;
+    f.shared.emit(AdapterEvent::Exited {
+        reason: Some("signal 9".into()),
+    });
+    f.wait_status(SessionStatus::Error).await;
+    assert_eq!(f.shared.closes.load(Ordering::SeqCst), 2);
+    let turns = f.rt.db.list_turns(&f.sid).unwrap();
+    assert_eq!(turns.last().unwrap().status, TurnStatus::Failed);
+    let errors = f.harness_errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, turn);
+    assert_eq!(errors[0].1["code"], "HARNESS_CRASHED");
+    assert_eq!(errors[0].1["message"], "signal 9");
+    let open = f.rt.db.get_item("it_stream").unwrap().unwrap();
+    assert_eq!(open.status, ItemStatus::Cancelled);
+    assert!(matches!(open.payload, ItemPayload::Assistant { text } if text == "half an ans"));
+    // The message behind the failed turn says that it waits ...
+    let q = f.rt.db.list_queue(&f.sid).unwrap();
+    assert_eq!(q[0].state, QueueItemState::Failed);
+    assert_eq!(q[0].last_error.as_deref(), Some("PREVIOUS_TURN_FAILED"));
+
+    // ... and goes out after the next turn that works.
+    f.start_running_turn("op_h02_2").await;
+    f.shared.finish_turn(TurnStatus::Completed);
+    f.wait_until("queue sent", |f| f.queue_ids().is_empty())
+        .await;
+    assert_eq!(f.shared.sent().last().unwrap().text, "next");
+
+    // An adapter that explained the failure itself is not repeated.
+    let turn = f.turn_id();
+    f.shared.emit(AdapterEvent::Notice {
+        turn_id: turn.clone(),
+        level: NoticeLevel::Error,
+        code: NoticeCode::HarnessError,
+        data: Some(json!({ "code": "HARNESS_PROTOCOL_ERROR", "message": "why" })),
+    });
+    f.shared.emit(AdapterEvent::Exited { reason: None });
+    f.wait_status(SessionStatus::Error).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let errors = f.harness_errors();
+    assert_eq!(errors.iter().filter(|(t, _)| *t == turn).count(), 1);
+}
+
+#[tokio::test]
+async fn h02_turn_failed_just_before_the_exit_still_says_why() {
+    let f = start_fixture("h02b", true).await;
+    f.start_running_turn("op_h02b").await;
+    let turn = f.turn_id();
+    f.shared.finish_turn(TurnStatus::Failed);
+    f.shared.emit(AdapterEvent::Exited {
+        reason: Some("exit status 1".into()),
+    });
+    f.wait_until("released", |f| f.row().control == SessionControl::Resumable)
+        .await;
+    assert_eq!(f.row().status, SessionStatus::Error);
+    f.wait_until("explained", |f| f.harness_errors().len() == 1)
+        .await;
+    assert_eq!(f.harness_errors()[0].0, turn);
+}
+
+#[tokio::test]
+async fn h04_desktop_work_after_a_hub_turn_is_shown_once() {
+    let f = start_fixture("h04", true).await;
+    f.start_running_turn("op_h04").await;
+    let turn = f.turn_id();
+    let t = now_ms();
+    let own = user_item("it_u", &turn, 1, t, "first task");
+    let answer = reply("it_a", &turn, 2, t, "Hub  answer");
+    f.shared.emit(AdapterEvent::ItemCompleted { item: own });
+    f.shared.emit(AdapterEvent::ItemCompleted { item: answer });
+    f.shared.finish_turn(TurnStatus::Completed);
+    f.wait_status(SessionStatus::Idle).await;
+    let end = f.rt.db.list_turns(&f.sid).unwrap()[0].ended_at.unwrap();
+    f.rpc(
+        MethodName::SessionRelease,
+        json!({ "sid": f.sid }),
+        "op_h04_rel",
+    )
+    .await
+    .unwrap();
+
+    let mut history = vec![
+        user_item("cld_0", "turn_1", 1, t - 3_600_000, "before the Hub"),
+        user_item("cld_1", "turn_2", 2, t, "first task"),
+        reply("cld_2", "turn_2", 3, t, "Hub answer"),
+        user_item("cld_3", "turn_3", 4, end + 60_000, "on the computer"),
+        reply("cld_4", "turn_3", 5, end + 61_000, "done there"),
+    ];
+    *f.shared.history.lock().unwrap() = history.clone();
+    let expected = [
+        "before the Hub",
+        "first task",
+        "Hub  answer",
+        "on the computer",
+        "done there",
+    ];
+    assert_eq!(f.read().await, expected);
+    assert_eq!(f.read().await, expected);
+
+    // The desktop goes on while a client watches: the replay adds nothing, the new item does.
+    let outbound = f.watch();
+    *f.shared.replay.lock().unwrap() = history.clone();
+    let native_id = f.rt.db.get_session(&f.sid).unwrap().unwrap().native_id;
+    *f.shared.external.lock().unwrap() = vec![ExternalActivity {
+        native_id,
+        pid: None,
+        busy: true,
+    }];
+    f.rt.poll_external_activity().await.unwrap();
+    let seen = frames(&outbound).await;
+    assert!(
+        seen.iter()
+            .all(|e| e["k"] != "item.completed" || e["d"]["item"]["kind"] == "notice"),
+        "{seen:?}"
+    );
+    history.push(user_item("cld_5", "turn_4", 6, end + 90_000, "one more"));
+    let sink = f.shared.spectate_sink.lock().unwrap().clone().unwrap();
+    sink.send(AdapterEvent::ItemCompleted {
+        item: history[5].clone(),
+    })
+    .unwrap();
+    let seen = frames(&outbound).await;
+    assert_eq!(
+        seen.iter().filter(|e| e["k"] == "item.completed").count(),
+        1
+    );
+    *f.shared.history.lock().unwrap() = history.clone();
+    assert_eq!(f.read().await.len(), expected.len() + 1);
+
+    // Taking it over ends spectating, also after the desktop is done: nothing is shown twice.
+    f.shared.external.lock().unwrap().clear();
+    f.rt.poll_external_activity().await.unwrap();
+    f.start_running_turn("op_h04_2").await;
+    let _ = sink.send(AdapterEvent::ItemCompleted {
+        item: user_item("cld_6", "turn_5", 7, now_ms(), "first task"),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(f.rt.db.get_item("cld_6").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn h04_replaying_a_long_transcript_does_not_flood_the_client() {
+    let f = start_fixture("h04-burst", true).await;
+    make_external(&f, None).await;
+    let outbound = f.watch();
+    // The history cannot be read, so all of it is new to the cache.
+    *f.shared.replay.lock().unwrap() = (0..3000u64)
+        .map(|i| reply(&format!("cld_{i}"), "turn_1", i, 1_000 + i as i64, "x"))
+        .collect();
+    f.rt.poll_external_activity().await.unwrap();
+    f.wait_until("replay stored", |f| f.items().len() >= 3000)
+        .await;
+    let seen = frames(&outbound).await;
+    assert!(seen.len() < 200, "{} frames", seen.len());
+    assert!(
+        seen.iter()
+            .any(|e| e["k"] == "sync.reset" && e["sid"] == f.sid.as_str())
+    );
+}
+
+#[tokio::test]
+async fn h08_attached_files_reach_the_engine_and_the_message_stays_as_written() {
+    let f = start_fixture("h08", true).await;
+    f.rpc(
+        MethodName::TurnSend,
+        json!({
+            "sid": f.sid,
+            "input": { "text": "look at @README.md", "refs": ["README.md", "src/main.rs", "a b.txt", "bad\nname"] },
+            "when": "now"
+        }),
+        "op_h08",
+    )
+    .await
+    .unwrap();
+    let sent = f.shared.sent()[0].text.clone();
+    assert_eq!(sent, "look at @README.md\n\n@src/main.rs\n@\"a b.txt\"");
+    // The engine echoes the message it got.
+    let echo = user_item("it_echo", &f.turn_id(), 1, now_ms(), &sent);
+    f.shared
+        .emit(AdapterEvent::ItemStarted { item: echo.clone() });
+    f.shared.emit(AdapterEvent::ItemCompleted { item: echo });
+    f.wait_until("echoed", |f| f.rt.db.get_item("it_echo").unwrap().is_some())
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    match f.rt.db.get_item("it_echo").unwrap().unwrap().payload {
+        ItemPayload::User { text, refs, .. } => {
+            assert_eq!(text, "look at @README.md");
+            assert_eq!(refs.len(), 4);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn h09_requests_of_a_finished_turn_are_cancelled() {
+    let f = start_fixture("h09", true).await;
+    f.start_running_turn("op_h09").await;
+    let outbound = f.watch();
+    f.shared.emit(AdapterEvent::ApprovalRequested {
+        item_id: "it_apr".into(),
+        turn_id: f.turn_id(),
+        approval_id: "apr".into(),
+        akind: ApprovalKind::Command,
+        title: "t".into(),
+        body: "b".into(),
+        preview: None,
+        options: vec![ApprovalOption::Allow],
+    });
+    f.shared.emit(AdapterEvent::QuestionAsked {
+        item_id: "it_q".into(),
+        turn_id: f.turn_id(),
+        question_id: "q".into(),
+        questions: Vec::new(),
+    });
+    f.wait_until("both pending", |f| f.row().pending.questions == 1)
+        .await;
+    f.rpc(
+        MethodName::TurnInterrupt,
+        json!({ "sid": f.sid }),
+        "op_h09_stop",
+    )
+    .await
+    .unwrap();
+    f.wait_status(SessionStatus::Idle).await;
+    assert_eq!(f.row().pending, Default::default());
+    f.wait_until("cards closed", |f| {
+        matches!(
+            f.rt.db.get_item("it_q").unwrap().unwrap().payload,
+            ItemPayload::Question {
+                state: QuestionState::Cancelled,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(matches!(
+        f.rt.db.get_item("it_apr").unwrap().unwrap().payload,
+        ItemPayload::Approval {
+            state: ApprovalState::Cancelled,
+            ..
+        }
+    ));
+    let resolved = frames(&outbound)
+        .await
+        .into_iter()
+        .filter(|e| e["k"] == "approval.resolved" && e["d"]["state"] == "cancelled")
+        .count();
+    assert_eq!(resolved, 2);
+}
+
+#[tokio::test]
+async fn h10_turns_are_numbered_by_the_hub_across_reopens() {
+    let f = start_fixture("h10", true).await;
+    for round in 0..3 {
+        // What an adapter does after its process was started again.
+        f.shared.turn_idx.store(0, Ordering::SeqCst);
+        f.shared.emit(AdapterEvent::TurnStarted {
+            turn_id: format!("t_{round}"),
+            index: 1,
+            started_at: now_ms(),
+        });
+        f.shared.emit(AdapterEvent::TurnCompleted {
+            turn_id: format!("t_{round}"),
+            status: TurnStatus::Completed,
+            ended_at: now_ms(),
+        });
+    }
+    f.wait_until("three turns", |f| {
+        let t = f.rt.db.list_turns(&f.sid).unwrap();
+        t.len() == 3 && t[2].status == TurnStatus::Completed
+    })
+    .await;
+    let turns = f.rt.db.list_turns(&f.sid).unwrap();
+    assert_eq!(turns.iter().map(|t| t.index).collect::<Vec<_>>(), [1, 2, 3]);
+    // A steered message gets a turn of its own while the first one is open: that one ends with it.
+    for id in ["t_a", "t_b"] {
+        f.shared.emit(AdapterEvent::TurnStarted {
+            turn_id: id.into(),
+            index: 1,
+            started_at: now_ms(),
+        });
+    }
+    f.wait_until("both known", |f| {
+        f.rt.db.list_turns(&f.sid).unwrap().len() == 5
+    })
+    .await;
+    let turns = f.rt.db.list_turns(&f.sid).unwrap();
+    assert_eq!(turns[3].status, TurnStatus::Completed);
+    assert_eq!(turns[4].status, TurnStatus::Running);
+}
+
+#[tokio::test]
+async fn h10_rewinding_data_with_repeated_indexes_keeps_older_turns() {
+    let f = start_fixture("h10-old", true).await;
+    let db = &f.rt.db;
+    // As written by earlier Hubs: the numbering starts over with every process.
+    for (i, (id, index)) in [("a", 1), ("b", 2), ("c", 1), ("d", 2)].iter().enumerate() {
+        let at = 1_000 * (i as i64 + 1);
+        db.upsert_turn(
+            &f.sid,
+            &Turn {
+                id: id.to_string(),
+                index: *index,
+                started_at: at,
+                ended_at: Some(at + 1),
+                status: TurnStatus::Completed,
+                checkpoint: None,
+            },
+        )
+        .unwrap();
+        db.upsert_item(
+            &f.sid,
+            &reply(&format!("it_{id}"), id, i as u64 + 1, at, id),
+        )
+        .unwrap();
+    }
+    db.upsert_item(&f.sid, &reply("desk", "turn_9", 5, 5_000, "desktop"))
+        .unwrap();
+    let turns = db.list_turns(&f.sid).unwrap();
+    assert_eq!(
+        turns
+            .iter()
+            .map(|t| (t.id.as_str(), t.index))
+            .collect::<Vec<_>>(),
+        [("a", 1), ("b", 2), ("c", 3), ("d", 4)]
+    );
+    db.delete_turns_and_items_from(&f.sid, "c").unwrap();
+    assert_eq!(
+        db.list_turns(&f.sid)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(
+        f.items().into_iter().map(|i| i.id).collect::<Vec<_>>(),
+        ["it_a", "it_b"]
+    );
+}
+
+#[tokio::test]
+async fn h11_archiving_a_running_session_leaves_nothing_running() {
+    let f = start_fixture("h11", true).await;
+    f.start_running_turn("op_h11").await;
+    f.rpc(
+        MethodName::SessionArchive,
+        json!({ "sid": f.sid }),
+        "op_h11_a",
+    )
+    .await
+    .unwrap();
+    // The end of the stopped turn is still being processed; it must not bring the session back.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = f.rt.db.get_session(&f.sid).unwrap().unwrap();
+    assert!(row.archived);
+    assert_eq!(row.summary.control, SessionControl::Archived);
+    assert_eq!(row.summary.status, SessionStatus::Idle);
+    f.rpc(
+        MethodName::SessionUnarchive,
+        json!({ "sid": f.sid }),
+        "op_h11_u",
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.row().control, SessionControl::Resumable);
+    f.send("go", "now", "op_h11_s").await;
+    assert_eq!(f.shared.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn h12_message_for_a_busy_desktop_is_retried_until_it_is_handed_over() {
+    let f = start_fixture("h12", true).await;
+    make_external(&f, None).await;
+    f.queue_input(json!({ "text": "later" }), "op_h12").await;
+    f.shared.external.lock().unwrap().clear();
+    let opens = f.shared.opens.load(Ordering::SeqCst);
+    f.shared.open_fails.store(1, Ordering::SeqCst);
+    f.rt.poll_external_activity().await.unwrap();
+    f.wait_until("first try", |f| {
+        f.shared.opens.load(Ordering::SeqCst) == opens + 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.queue_ids().len(), 1);
+    assert_eq!(f.rt.db.desktop_drain_pending().unwrap().len(), 1);
+    f.rt.poll_external_activity().await.unwrap();
+    f.wait_until("sent", |f| f.shared.sent().len() == 1).await;
+    f.wait_until("nothing waits any more", |f| {
+        f.queue_ids().is_empty() && f.rt.db.desktop_drain_pending().unwrap().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn h12_queue_for_the_desktop_runs_without_any_client() {
+    let mut tuning = fast_tuning();
+    tuning.enable_maintenance_loop = true;
+    let f = start_fixture_with("h12-alone", true, HarnessId::Codex, tuning).await;
+    make_external(&f, None).await;
+    f.queue_input(json!({ "text": "later" }), "op_h12a").await;
+    f.shared.external.lock().unwrap().clear();
+    assert_eq!(f.rt.active_connection_count(), 0);
+    f.wait_long("sent", |f| !f.shared.sent().is_empty()).await;
+    f.rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h13_claude_on_the_computer_is_never_signalled() {
+    let f = start_fixture_with("h13", true, HarnessId::Claude, fast_tuning()).await;
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    make_external(&f, Some(child.id())).await;
+    let err = f
+        .rpc(MethodName::TurnInterrupt, json!({ "sid": f.sid }), "op_h13")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+    assert_eq!(err.data.unwrap()["hint"], "origin");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(child.try_wait().unwrap().is_none(), "still running");
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_repo(f: &Fixture) -> PathBuf {
+    let dir = f.root.join("demo");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "first"]);
+    dir
+}
+
+#[tokio::test]
+async fn h20_a_session_whose_first_message_fails_is_taken_back() {
+    let f = start_fixture("h20", true).await;
+    let dir = init_repo(&f);
+    let wt_base = f.data.join("wt");
+    f.rt.config.write().unwrap().worktree_dir = wt_base.to_string_lossy().into_owned();
+    let before = f.rt.db.list_sessions().unwrap().len();
+    let params = json!({
+        "harness": "codex", "root": f.root, "path": "demo",
+        "worktree": { "enabled": true, "branch": "agent/try" },
+        "first": { "text": "go" }
+    });
+    for (op, spawn) in [("op_h20_send", false), ("op_h20_open", true)] {
+        if spawn {
+            f.shared.open_fails.store(1, Ordering::SeqCst);
+        } else {
+            *f.shared.fail_next.lock().unwrap() = Some(FailWith::Protocol);
+        }
+        f.rpc(MethodName::SessionCreate, params.clone(), op)
+            .await
+            .unwrap_err();
+        assert_eq!(f.rt.db.list_sessions().unwrap().len(), before);
+        let branches = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["branch", "--list", "agent/*"])
+            .output()
+            .unwrap();
+        assert!(branches.stdout.is_empty(), "branch and worktree are gone");
+    }
+    // The same request works once the engine does.
+    let ok = f
+        .rpc(MethodName::SessionCreate, params, "op_h20_ok")
+        .await
+        .unwrap();
+    assert!(ok["sid"].is_string());
+    assert_eq!(f.rt.db.list_sessions().unwrap().len(), before + 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h21_stop_while_the_checkpoint_is_made_keeps_the_message_as_interrupted() {
+    let f = start_fixture("h21", true).await;
+    let dir = init_repo(&f);
+    // Staging the changed file for the checkpoint takes a second.
+    git(&dir, &["config", "filter.slow.clean", "sleep 1; cat"]);
+    fs::write(dir.join(".gitattributes"), "*.txt filter=slow\n").unwrap();
+    fs::write(dir.join("a.txt"), "two\n").unwrap();
+    let send = {
+        let (rt, ctx, sid) = (Arc::clone(&f.rt), f.ctx.clone(), f.sid.clone());
+        tokio::spawn(async move {
+            rt.dispatch_rpc(
+                &ctx,
+                MethodName::TurnSend,
+                json!({ "sid": sid, "input": { "text": "wait", "refs": ["a.txt"] }, "when": "now" }),
+                Some("op_h21".into()),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!send.is_finished(), "the checkpoint is still being made");
+    let stop = f
+        .rpc(
+            MethodName::TurnInterrupt,
+            json!({ "sid": f.sid }),
+            "op_h21_stop",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop["state"], "requested");
+    let res = send.await.unwrap().unwrap();
+    assert!(f.shared.sent().is_empty(), "the engine never got it");
+    let turns = f.rt.db.list_turns(&f.sid).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].id, res["turn"].as_str().unwrap());
+    assert_eq!(turns[0].status, TurnStatus::Interrupted);
+    assert!(f.items().iter().any(|i| i.turn == turns[0].id
+        && matches!(&i.payload, ItemPayload::User { text, .. } if text == "wait")));
+    assert_eq!(f.row().status, SessionStatus::Idle);
+    f.send("second", "now", "op_h21_2").await;
+    assert_eq!(f.shared.sent().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h22_concurrent_events_reach_a_client_in_seq_order() {
+    let f = start_fixture("h22", true).await;
+    let outbound = f.watch();
+    // A large event takes long to serialize for the connections; small ones must not overtake it.
+    let mut tasks = Vec::new();
+    for (count, size) in [(40, 500_000), (400, 1), (400, 1)] {
+        let (rt, sid) = (Arc::clone(&f.rt), f.sid.clone());
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let body = json!({ "id": "x", "patch": { "text": "y".repeat(size) } });
+            for _ in 0..count {
+                rt.publish_event(EventKind::ItemUpdated, Some(&sid), body.clone())
+                    .unwrap();
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let seqs: Vec<u64> = frames(&outbound)
+        .await
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs.len(), 840);
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[tokio::test]
+async fn blob_sweep_is_daily_and_never_takes_a_referenced_blob() {
+    let f = start_fixture("blobs", true).await;
+    let day = 24 * 3600 * 1000;
+    let id = |c: char| c.to_string().repeat(64);
+    let add = |c: char, age_days: i64, ref_count: i64| {
+        f.rt.db
+            .upsert_blob(&BlobRow {
+                id: id(c),
+                mime: "image/png".into(),
+                size: 1,
+                name: None,
+                created_at: now_ms() - age_days * day,
+                ref_count,
+                upload_state: "ready".into(),
+            })
+            .unwrap();
+        fs::write(f.rt.blobs.blob_path(&id(c)), "x").unwrap();
+    };
+    add('a', 40, 1); // in a message
+    add('b', 40, 1); // nowhere
+    add('c', 20, 1); // nowhere, but young
+    add('d', 40, 0); // attached to a queued message only
+    add('e', 40, 0); // an upload nobody used
+    f.rt.db
+        .upsert_item(
+            &f.sid,
+            &reply("it", "t", 1, 1, &format!("see {}.", id('a'))),
+        )
+        .unwrap();
+    f.rt.db
+        .enqueue_message(
+            "q",
+            &f.sid,
+            "dev_pad",
+            &hub_proto::SendInput {
+                text: "x".into(),
+                attachments: Some(vec![id('d')]),
+                refs: None,
+                comments: None,
+            },
+            1,
+            None,
+        )
+        .unwrap();
+    assert!(f.rt.sweep_blobs().unwrap());
+    let left: Vec<char> = "abcde"
+        .chars()
+        .filter(|c| f.rt.db.get_blob(&id(*c)).unwrap().is_some())
+        .collect();
+    assert_eq!(left, ['a', 'c', 'd']);
+    assert!(!f.rt.blobs.blob_path(&id('b')).exists());
+    assert!(f.rt.blobs.blob_path(&id('d')).exists());
+    // The expensive part waits a day; expired uploads still go every time.
+    add('b', 40, 1);
+    add('e', 40, 0);
+    assert!(!f.rt.sweep_blobs().unwrap());
+    assert!(f.rt.db.get_blob(&id('b')).unwrap().is_some());
+    assert!(f.rt.db.get_blob(&id('e')).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn zombie_reset_closes_open_items_and_says_why_the_queue_waits() {
+    let f = start_fixture("zombie", true).await;
+    f.start_running_turn("op_z").await;
+    f.shared.emit(AdapterEvent::ApprovalRequested {
+        item_id: "it_apr".into(),
+        turn_id: f.turn_id(),
+        approval_id: "apr".into(),
+        akind: ApprovalKind::Command,
+        title: "t".into(),
+        body: "b".into(),
+        preview: None,
+        options: vec![ApprovalOption::Allow],
+    });
+    f.wait_status(SessionStatus::AwaitingApproval).await;
+    f.queue_input(json!({ "text": "next" }), "op_z_q").await;
+    // The next start after a crash.
+    f.rt.db.reset_zombie_sessions().unwrap();
+    let card = f.rt.db.get_item("it_apr").unwrap().unwrap();
+    assert_eq!(card.status, ItemStatus::Done);
+    assert!(matches!(
+        card.payload,
+        ItemPayload::Approval {
+            state: ApprovalState::Cancelled,
+            ..
+        }
+    ));
+    let q = f.rt.db.list_queue(&f.sid).unwrap();
+    assert_eq!(q[0].last_error.as_deref(), Some("PREVIOUS_TURN_FAILED"));
+}
+
+#[tokio::test]
+async fn login_failure_asks_the_engine_again_and_never_delays_shutdown() {
+    let mut tuning = fast_tuning();
+    tuning.enable_maintenance_loop = true;
+    let f = start_fixture_with("login", true, HarnessId::Codex, tuning).await;
+    let state = |f: &Fixture| {
+        f.rt.harness_infos()
+            .into_iter()
+            .find(|h| h.id == HarnessId::Codex)
+            .unwrap()
+            .state
+    };
+    let login_error = |f: &Fixture| {
+        f.shared.emit(AdapterEvent::Notice {
+            turn_id: "t".into(),
+            level: NoticeLevel::Error,
+            code: NoticeCode::HarnessError,
+            data: Some(json!({ "code": "HARNESS_NOT_LOGGED_IN", "message": "expired" })),
+        });
+    };
+    // The engine itself says it is fine: a key that is wrong in one project proves nothing.
+    let probes = f.shared.probes.load(Ordering::SeqCst);
+    login_error(&f);
+    f.wait_long("asked again", |f| {
+        f.shared.probes.load(Ordering::SeqCst) > probes
+    })
+    .await;
+    assert_eq!(state(&f), HarnessState::Ready);
+    f.shared.signed_out.store(true, Ordering::SeqCst);
+    login_error(&f);
+    f.wait_long("signed out", |f| state(f) == HarnessState::Error)
+        .await;
+
+    f.shared.slow_probe.store(true, Ordering::SeqCst);
+    let probes = f.shared.probes.load(Ordering::SeqCst);
+    login_error(&f);
+    f.wait_long("probe under way", |f| {
+        f.shared.probes.load(Ordering::SeqCst) > probes
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(8), f.rt.shutdown())
+        .await
+        .expect("a hanging probe does not hold up quitting");
 }

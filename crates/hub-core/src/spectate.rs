@@ -121,9 +121,28 @@ fn file_inode(_path: &Path) -> Option<u64> {
     None
 }
 
+/// How long the events of one transcript change are collected before they are applied together.
+const SPECTATE_BATCH_WINDOW: Duration = Duration::from_millis(40);
+/// Most item events one batch sends one by one. A larger one (a transcript replayed from its start) is
+/// stored and announced with a single `sync.reset`: each connection only holds 1024 frames.
+const SPECTATE_BATCH_MAX_EVENTS: usize = 64;
+
 struct ActiveSpectate {
     _handle: SpectateHandle,
+    pump: tokio::task::JoinHandle<()>,
     stop_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ActiveSpectate {
+    fn drop(&mut self) {
+        // What the adapter still has queued must not reach a session the Hub now runs itself.
+        self.pump.abort();
+    }
+}
+
+enum SpectateOut {
+    Event(EventKind, serde_json::Value),
+    Delta(String, usize, String),
 }
 
 /// Tracks active spectate tasks for `external` sessions (03-hub.md section 12).
@@ -206,10 +225,45 @@ impl HubRuntime {
             let (tx, mut rx) = mpsc::unbounded_channel();
             match adapter.spectate(&row.native_id, tx).await {
                 Ok(handle) => {
+                    // Pump spectated events into SQLite items + detail events
+                    let rt_pump = Arc::clone(self);
+                    let pump = tokio::spawn(async move {
+                        // Adapters replay the whole transcript first. Bring the cache up to date with it
+                        // before, so that the replay is mostly known, and learn which entries are the Hub's
+                        // own turns: the cache has those under other ids.
+                        let force = rt_pump
+                            .db
+                            .list_turns(&row.sid)
+                            .is_ok_and(|turns| !turns.is_empty());
+                        let hub_made = Arc::new(
+                            rt_pump
+                                .sync_history(&row.sid, &row, force)
+                                .await
+                                .map(|sync| sync.hub_made)
+                                .unwrap_or_default(),
+                        );
+                        while let Some(first) = rx.recv().await {
+                            let mut batch = vec![first];
+                            tokio::time::sleep(SPECTATE_BATCH_WINDOW).await;
+                            while let Ok(ev) = rx.try_recv() {
+                                batch.push(ev);
+                            }
+                            if rt_pump.sessions.contains(&row.sid).await {
+                                continue;
+                            }
+                            let (rt, sid) = (Arc::clone(&rt_pump), row.sid.clone());
+                            let hub_made = Arc::clone(&hub_made);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                rt.apply_spectate_batch(&sid, batch, &hub_made)
+                            })
+                            .await;
+                        }
+                    });
                     self.spectate.active.lock().await.insert(
                         sid.clone(),
                         ActiveSpectate {
                             _handle: handle,
+                            pump,
                             stop_task: None,
                         },
                     );
@@ -222,15 +276,6 @@ impl HubRuntime {
                         })
                         .unwrap_or_else(|_| json!({ "active": true })),
                     );
-
-                    // Pump spectated events into SQLite items + detail events
-                    let rt_pump = Arc::clone(self);
-                    let sid_pump = sid.clone();
-                    tokio::spawn(async move {
-                        while let Some(ev) = rx.recv().await {
-                            rt_pump.handle_spectate_event(&sid_pump, ev);
-                        }
-                    });
                 }
                 Err(_) => {
                     let _ = self.publish_event(
@@ -279,9 +324,49 @@ impl HubRuntime {
         }
     }
 
-    fn handle_spectate_event(&self, sid: &str, ev: AdapterEvent) {
+    fn apply_spectate_batch(
+        &self,
+        sid: &str,
+        batch: Vec<AdapterEvent>,
+        hub_made: &HashSet<String>,
+    ) {
+        let mut out = Vec::new();
+        for ev in batch {
+            self.apply_spectate_event(sid, ev, hub_made, &mut out);
+        }
+        let events = out
+            .iter()
+            .filter(|o| matches!(o, SpectateOut::Event(..)))
+            .count();
+        if events > SPECTATE_BATCH_MAX_EVENTS {
+            let _ = self.publish_event(EventKind::SyncReset, Some(sid), json!({}));
+            return;
+        }
+        for o in out {
+            match o {
+                SpectateOut::Event(kind, val) => {
+                    let _ = self.publish_event(kind, Some(sid), val);
+                }
+                SpectateOut::Delta(id, off, text) => {
+                    self.publish_ephemeral_delta(sid, &id, off, text);
+                }
+            }
+        }
+    }
+
+    /// Stores one spectated event and adds what clients have to hear about it to `out`.
+    fn apply_spectate_event(
+        &self,
+        sid: &str,
+        ev: AdapterEvent,
+        hub_made: &HashSet<String>,
+        out: &mut Vec<SpectateOut>,
+    ) {
         match ev {
             AdapterEvent::ItemStarted { mut item } => {
+                if hub_made.contains(&item.id) {
+                    return;
+                }
                 item.seq = self
                     .db
                     .get_item(&item.id)
@@ -292,16 +377,22 @@ impl HubRuntime {
                 self.blobs.adopt_tool_images(&self.db, &item);
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
-                    let _ = self.publish_event(EventKind::ItemStarted, Some(sid), val);
+                    out.push(SpectateOut::Event(EventKind::ItemStarted, val));
                 }
             }
             AdapterEvent::ItemUpdated { id, patch } => {
+                if hub_made.contains(&id) {
+                    return;
+                }
                 let _ = self.db.patch_item(sid, &id, &patch);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemUpdatedEvent { id, patch }) {
-                    let _ = self.publish_event(EventKind::ItemUpdated, Some(sid), val);
+                    out.push(SpectateOut::Event(EventKind::ItemUpdated, val));
                 }
             }
             AdapterEvent::ItemCompleted { mut item } => {
+                if hub_made.contains(&item.id) {
+                    return;
+                }
                 let existing = self.db.get_item(&item.id).ok().flatten();
                 item.seq = existing
                     .as_ref()
@@ -317,11 +408,13 @@ impl HubRuntime {
                 self.blobs.adopt_tool_images(&self.db, &item);
                 let _ = self.db.upsert_item(sid, &item);
                 if let Ok(val) = serde_json::to_value(hub_proto::ItemEvent { item }) {
-                    let _ = self.publish_event(EventKind::ItemCompleted, Some(sid), val);
+                    out.push(SpectateOut::Event(EventKind::ItemCompleted, val));
                 }
             }
             AdapterEvent::ItemDelta { id, off, text } => {
-                self.publish_ephemeral_delta(sid, &id, off, text);
+                if !hub_made.contains(&id) {
+                    out.push(SpectateOut::Delta(id, off, text));
+                }
             }
             AdapterEvent::Notice {
                 turn_id,
@@ -339,20 +432,31 @@ impl HubRuntime {
     /// non-managed sessions between `resumable` and `external` (03-hub.md section 7.2).
     pub async fn poll_external_activity(self: &Arc<Self>) -> HubResult<()> {
         let mut busy_native: HashSet<(hub_proto::HarnessId, String)> = HashSet::new();
+        // A harness that could not answer says nothing about its sessions: they stay as they are.
+        let mut unknown: HashSet<hub_proto::HarnessId> = HashSet::new();
         for (&harness_id, adapter) in &self.adapters {
-            if let Ok(list) = adapter.external_activity().await {
-                for act in list {
-                    if act.busy {
-                        busy_native.insert((harness_id, act.native_id));
-                    }
+            match adapter.external_activity().await {
+                Ok(list) => busy_native.extend(
+                    list.into_iter()
+                        .filter(|act| act.busy)
+                        .map(|act| (harness_id, act.native_id)),
+                ),
+                Err(_) => {
+                    unknown.insert(harness_id);
                 }
             }
         }
 
-        let sessions = self.db.list_sessions()?;
+        let db = self.db.clone();
+        let sessions = tokio::task::spawn_blocking(move || db.list_sessions())
+            .await
+            .map_err(|e| HubError::Internal(e.to_string()))??;
         let now = now_ms();
         for mut row in sessions {
-            if row.archived || self.sessions.contains(&row.sid).await {
+            if row.archived
+                || unknown.contains(&row.harness)
+                || self.sessions.contains(&row.sid).await
+            {
                 continue;
             }
             let is_busy_ext = busy_native.contains(&(row.harness, row.native_id.clone()));
@@ -386,21 +490,16 @@ impl HubRuntime {
                     NoticeCode::ExternalFinished,
                     None,
                 );
-                if self
-                    .db
-                    .list_queue(&row.sid)
-                    .map(|q| !q.is_empty())
-                    .unwrap_or(false)
-                {
-                    let rt_drain = Arc::clone(self);
-                    let sid_drain = row.sid.clone();
-                    tokio::spawn(async move {
-                        rt_drain.try_auto_drain_external_queue(&sid_drain).await;
-                    });
+                if self.db.count_queue(&row.sid).unwrap_or(0) > 0 {
+                    let _ = self.db.set_desktop_drain_pending(&row.sid);
                 }
             }
         }
 
+        self.drain_desktop_queues(|harness, native_id| {
+            unknown.contains(&harness) || busy_native.contains(&(harness, native_id.to_string()))
+        })
+        .await?;
         self.sync_spectate_watchers().await;
         Ok(())
     }
