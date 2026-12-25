@@ -71,7 +71,7 @@ RD Agent Hub captures your interactive login shell `PATH` once at startup (macOS
 ### Harness shows `HARNESS_NOT_LOGGED_IN`
 RD Agent Hub **never** reads, stores, or refreshes agent credentials. Sign in directly in the harness's own CLI on your computer, then click **Re-detect** in RD Agent Hub:
 - **Codex**: run `codex` (or `codex login`) in Terminal.
-- **Claude Code**: run `claude` and complete its login flow.
+- **Claude Code**: expand its row in the popover, click **Sign in** and finish in the browser within 5 minutes (the Hub runs `claude auth login`; a paired device cannot start this). Or run `claude` in Terminal and complete its login flow. With an API key or another provider set for the CLI there is nothing to sign in to. A provider set only in a project's `.claude/settings.json` is not visible to `claude auth status`: the row may say **Not signed in** until the first answered turn, and messages can be sent all the same.
 - **pi**: configure your provider inside `pi` locally.
 - **Antigravity (`agy`)**: sign in via the Antigravity CLI/IDE on this computer.
 - **DSH**: sign in / configure your provider via `dsh` locally.

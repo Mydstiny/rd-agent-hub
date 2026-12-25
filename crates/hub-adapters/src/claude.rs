@@ -966,6 +966,18 @@ impl HarnessAdapter for ClaudeAdapter {
         }
         Ok(trimmed.to_string())
     }
+
+    fn supports_sign_in(&self) -> bool {
+        true
+    }
+
+    async fn sign_in(&self, open_url: Box<dyn Fn(String) + Send + Sync>) -> AdapterResult<()> {
+        let env = self.last_env.lock().unwrap().clone();
+        let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        run_claude_sign_in(&exe, &env, open_url.as_ref()).await?;
+        *self.turn_login.lock().unwrap() = None;
+        Ok(())
+    }
 }
 
 pub fn parse_claude_agents_json(stdout: &str) -> Vec<ExternalActivity> {
@@ -1677,6 +1689,97 @@ async fn claude_signed_in(exe: &Path, env: &LoginEnv) -> Option<bool> {
         .ok()?
         .ok()?;
     parse_claude_auth_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Time to finish signing in in the browser.
+const SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Ends the sign-in process gently, also when the sign-in is cancelled by dropping it: at that
+/// moment the CLI may be storing the login it has just received.
+struct SignInProcess(Option<tokio::process::Child>);
+
+impl Drop for SignInProcess {
+    fn drop(&mut self) {
+        if let (Some(child), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(finish_helper_process(None, child, HELPER_EXIT_GRACE));
+        }
+    }
+}
+
+/// The first `https` address in a line of terminal output (it may sit inside a hyperlink escape).
+fn first_https_url(line: &str) -> Option<&str> {
+    let rest = &line[line.find("https://")?..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Runs `claude auth login`: the CLI opens the browser and waits for the browser's answer itself.
+/// Its output holds one-time codes: it is neither logged nor put into errors.
+async fn run_claude_sign_in(
+    exe: &Path,
+    env: &LoginEnv,
+    open_url: &(dyn Fn(String) + Send + Sync),
+) -> AdapterResult<()> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["auth", "login", "--claudeai"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if env.get("PATH").is_some() {
+        cmd.env_clear();
+        for (k, v) in env.iter() {
+            cmd.env(k, v);
+        }
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AdapterError::SpawnFailed(e.to_string()))?;
+    let stdout = child.stdout.take();
+    let mut process = SignInProcess(Some(child));
+    let run = async {
+        if let Some(stdout) = stdout {
+            let mut lines = LineReader::new(stdout);
+            // The address printed next to "Opening browser" leads to a page that shows a code to
+            // paste, which nobody could: opening it as well would only confuse.
+            let mut page_shown = false;
+            while let Ok(Some(line)) = lines.next_line_lossy().await {
+                if line.to_ascii_lowercase().contains("opening browser") {
+                    page_shown = true;
+                }
+                if !page_shown && let Some(url) = first_https_url(&line) {
+                    page_shown = true;
+                    open_url(url.to_string());
+                }
+            }
+        }
+        if let Some(child) = process.0.as_mut() {
+            let _ = child.wait().await;
+        }
+    };
+    let finished = tokio::time::timeout(SIGN_IN_TIMEOUT, run).await.is_ok();
+    if let Some(child) = process.0.take() {
+        finish_helper_process(None, child, HELPER_EXIT_GRACE).await;
+    }
+    // Only the CLI's own word counts, not how the process ended.
+    if claude_signed_in(exe, env).await == Some(true) {
+        return Ok(());
+    }
+    Err(AdapterError::Protocol(
+        if finished {
+            "claude sign-in did not finish"
+        } else {
+            "claude sign-in timed out"
+        }
+        .to_string(),
+    ))
 }
 
 pub(crate) fn parse_claude_auth_status(stdout: &str) -> Option<bool> {
