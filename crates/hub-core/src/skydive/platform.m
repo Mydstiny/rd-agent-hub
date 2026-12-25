@@ -5,6 +5,7 @@
 #import <Security/Security.h>
 #import <stdatomic.h>
 #import <dlfcn.h>
+#import <os/log.h>
 #import <unistd.h>
 
 static NSString *const bundle = @"com.openai.sky.dive";
@@ -233,19 +234,67 @@ static void collectTextAreas(id element, pid_t pid, int depth, int *visited, NSM
     for (id child in children) collectTextAreas(child, pid, depth + 1, visited, found);
 }
 
-// The composer: the one enabled text area Skydive shows. With several of them nobody can say which one is meant.
+static void addRoot(NSMutableArray *roots, id element, pid_t pid) {
+    if (owned(element, pid) && roots.count < 32 && ![roots containsObject:element]) [roots addObject:element];
+}
+
+// Every window of Skydive that Accessibility gives away. An app that is not the active one may leave its floating
+// panels out of its list of windows; those are asked for by where the window server draws them.
+static NSArray *windowsOf(id app, pid_t pid) {
+    NSMutableArray *roots = [NSMutableArray array];
+    for (NSString *key in @[@"AXWindows", @"AXChildren"]) {
+        NSArray *list = attr(app, (__bridge CFStringRef)key);
+        if (![list isKindOfClass:NSArray.class]) continue;
+        for (id e in list) if ([attr(e, kAXRoleAttribute) isEqual:@"AXWindow"]) addRoot(roots, e, pid);
+    }
+    addRoot(roots, attr(app, kAXFocusedWindowAttribute), pid);
+    NSArray *shown = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *w in shown) {
+        CGRect r;
+        if ([w[(id)kCGWindowOwnerPID] intValue] != pid || [w[(id)kCGWindowLayer] intValue] <= 0) continue;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
+        // The panel is mostly empty glass: a few points along its middle line reach what is drawn in it.
+        for (int i = 1; i <= 5; i++) {
+            AXUIElementRef hit = NULL;
+            CGFloat x = CGRectGetMinX(r) + CGRectGetWidth(r) * (0.3 + 0.08 * i), y = CGRectGetMinY(r) + 58;
+            if (AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)app, x, y, &hit) != kAXErrorSuccess || !hit) continue;
+            id element = CFBridgingRelease(hit);
+            for (int up = 0; up < 12 && owned(element, pid); up++) {
+                NSString *role = attr(element, kAXRoleAttribute);
+                if ([role isEqual:@"AXWindow"]) { addRoot(roots, element, pid); break; }
+                id parent = attr(element, kAXParentAttribute);
+                if (!owned(parent, pid) || [attr(parent, kAXRoleAttribute) isEqual:@"AXApplication"]) {
+                    addRoot(roots, element, pid);
+                    break;
+                }
+                element = parent;
+            }
+        }
+    }
+    return roots;
+}
+
+// The composer: the one text area Skydive shows. With several of them nobody can say which one is meant.
 static id composerIn(id app, pid_t pid, id __strong *host) {
-    NSArray *windows = attr(app, kAXWindowsAttribute);
-    if (![windows isKindOfClass:NSArray.class] || windows.count > 24) return nil;
+    NSArray *windows = windowsOf(app, pid);
     NSMutableArray *found = [NSMutableArray array];
     int visited = 0;
     for (id window in windows) {
-        NSUInteger before = found.count;
-        collectTextAreas(window, pid, 0, &visited, found);
-        if (host && found.count > before) *host = window;
+        NSMutableArray *here = [NSMutableArray array];
+        collectTextAreas(window, pid, 0, &visited, here);
+        for (id area in here) {
+            if ([found containsObject:area]) continue;
+            [found addObject:area];
+            if (host) *host = window;
+        }
     }
-    if (found.count != 1 || ![attr(found.firstObject, kAXEnabledAttribute) boolValue]) return nil;
-    return found.firstObject;
+    id enabled = attr(found.firstObject, kAXEnabledAttribute);
+    bool usable = found.count == 1 && (!enabled || [enabled boolValue]);
+    if (!usable)
+        os_log(OS_LOG_DEFAULT, "skydive composer not usable: windows=%d areas=%d elements=%d enabled=%d",
+               (int)windows.count, (int)found.count, visited, enabled ? [enabled boolValue] : -1);
+    return usable ? found.firstObject : nil;
 }
 
 static id composer(id app, pid_t pid) { return composerIn(app, pid, NULL); }
@@ -285,7 +334,7 @@ static bool launch(void) {
 // What Skydive shows around its composer: a usage limit, a question, an error, each with its buttons. The composer's
 // own row (placeholder, microphone, stop, close) is told apart by where it is, not by words, which depend on the language.
 static NSString *wordsOf(id element, bool button) {
-    for (NSString *key in button ? @[@"AXTitle", @"AXDescription"] : @[@"AXValue", @"AXTitle", @"AXDescription"]) {
+    for (NSString *key in button ? @[@"AXTitle", @"AXDescription", @"AXHelp"] : @[@"AXValue", @"AXTitle", @"AXDescription"]) {
         NSString *s = attr(element, (__bridge CFStringRef)key);
         if (![s isKindOfClass:NSString.class]) continue;
         s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -295,8 +344,9 @@ static NSString *wordsOf(id element, bool button) {
 }
 
 static bool isStop(NSString *label) {
+    if (![label isKindOfClass:NSString.class]) return false;
     NSString *s = label.lowercaseString;
-    return [@[@"stop skydive", @"停止 skydive", @"停止skydive"] containsObject:s];
+    return [s hasPrefix:@"stop skydive"] || [s hasPrefix:@"停止 skydive"] || [s hasPrefix:@"停止skydive"];
 }
 
 static void collectNotice(id element, pid_t pid, CGRect row, int depth, int *visited, NSMutableArray *texts,
@@ -309,7 +359,11 @@ static void collectNotice(id element, pid_t pid, CGRect row, int depth, int *vis
         CGRect at;
         NSString *words = wordsOf(element, button);
         if (!words || !frameOf(element, &at)) return;
-        if (button && isStop(words)) { [stops addObject:element]; return; }
+        // Its label may be only one of several it carries.
+        if (button && (isStop(words) || isStop(attr(element, kAXDescriptionAttribute)) || isStop(attr(element, kAXHelpAttribute)))) {
+            [stops addObject:element];
+            return;
+        }
         CGFloat middle = CGRectGetMidY(at);
         if (middle >= CGRectGetMinY(row) - 14 && middle <= CGRectGetMaxY(row) + 14) return;
         if (button && buttons.count < 6 && [attr(element, kAXEnabledAttribute) boolValue]) [buttons addObject:@[words, element]];
