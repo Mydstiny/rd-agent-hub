@@ -483,6 +483,74 @@ async fn claude_text_without_stream_events_is_shown_once() {
 
 // --- 19: background work ------------------------------------------------------------------------
 
+/// WorkBuddy now and then cuts one reply into two text blocks (the last full stop alone in the second),
+/// with an empty thinking block between them.
+#[tokio::test]
+async fn one_reply_in_two_text_blocks_is_one_item_and_empty_blocks_are_none() {
+    let ev = |event: Value| say(json!({ "type": "stream_event", "event": event }));
+    let start = |i: u64, kind: &str| {
+        ev(json!({ "type": "content_block_start", "index": i, "content_block": { "type": kind } }))
+    };
+    let delta = |i: u64, key: &str, t: &str| {
+        ev(json!({ "type": "content_block_delta", "index": i, "delta": { key: t } }))
+    };
+    let stop = |i: u64| ev(json!({ "type": "content_block_stop", "index": i }));
+    let mut steps = take_prompt(HarnessId::Claude);
+    steps.extend([
+        ev(json!({ "type": "message_start", "message": { "id": "m1" } })),
+        start(0, "text"),
+        delta(0, "text", "a hash table is a structure"),
+        stop(0),
+        start(1, "thinking"),
+        delta(1, "thinking", ""),
+        stop(1),
+        start(2, "text"),
+        delta(2, "text", "."),
+        stop(2),
+        ev(json!({ "type": "message_stop" })),
+        say(
+            json!({ "type": "assistant", "uuid": "u1", "message": { "id": "m1", "content": [
+            { "type": "text", "text": "a hash table is a structure." }] } }),
+        ),
+        // The next message is a reply of its own.
+        ev(json!({ "type": "message_start", "message": { "id": "m2" } })),
+        start(0, "thinking"),
+        delta(0, "thinking", "hm"),
+        stop(0),
+        start(1, "text"),
+        delta(1, "text", "Done."),
+        stop(1),
+        ev(json!({ "type": "message_stop" })),
+        say(result_ok()),
+    ]);
+    let mut live = Live::open(HarnessId::Claude, steps).await;
+    live.sess.send(text("go"), SendMode::New).await.unwrap();
+    let events = live
+        .until(|e| matches!(e, AdapterEvent::TurnCompleted { .. }))
+        .await;
+    assert_eq!(
+        assistant_texts(&events),
+        ["a hash table is a structure.", "Done."]
+    );
+    let thoughts = events
+        .iter()
+        .filter(|e| {
+            matches!(e, AdapterEvent::ItemStarted { item }
+                if matches!(item.payload, ItemPayload::Reasoning { .. }))
+        })
+        .count();
+    assert_eq!(thoughts, 1, "an empty thinking block is not shown");
+    // The second block goes on where the first one ended.
+    let offs: Vec<usize> = events
+        .iter()
+        .filter_map(|e| match e {
+            AdapterEvent::ItemDelta { off, text, .. } if text == "." => Some(*off),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offs, ["a hash table is a structure".chars().count()]);
+}
+
 #[tokio::test]
 async fn claude_background_shells_are_reported() {
     let mut live = Live::open(

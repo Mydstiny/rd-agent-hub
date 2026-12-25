@@ -1659,11 +1659,68 @@ impl ShownText {
 }
 
 struct StreamingBlockState {
+    /// Empty until the block has text.
     item_id: String,
     is_thinking: bool,
     text: String,
     off: usize,
     seq: u64,
+    /// Where the current block begins in `text` (an item can be made of several blocks).
+    block_start: usize,
+}
+
+impl StreamingBlockState {
+    fn new(is_thinking: bool) -> Self {
+        Self {
+            item_id: String::new(),
+            is_thinking,
+            text: String::new(),
+            off: 0,
+            seq: 0,
+            block_start: 0,
+        }
+    }
+
+    fn item(&self, turn_id: &str, status: ItemStatus, text: String) -> Item {
+        Item {
+            id: self.item_id.clone(),
+            turn: turn_id.to_string(),
+            seq: self.seq,
+            ts: now_ms(),
+            status,
+            agent: None,
+            payload: if self.is_thinking {
+                ItemPayload::Reasoning { text }
+            } else {
+                ItemPayload::Assistant { text }
+            },
+        }
+    }
+
+    fn start(&mut self, ctx: &ClaudeReaderCtx, turn_id: &str) {
+        self.item_id = make_id("it");
+        self.seq = ctx.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let item = self.item(turn_id, ItemStatus::Running, String::new());
+        let _ = ctx.sink.send(AdapterEvent::ItemStarted { item });
+    }
+
+    fn finish(self, ctx: &ClaudeReaderCtx, turn_id: &str) {
+        let item = self.item(turn_id, ItemStatus::Done, self.text.clone());
+        let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+    }
+}
+
+fn finish_held_text(
+    held: &mut Option<StreamingBlockState>,
+    ctx: &ClaudeReaderCtx,
+    turn_id: &str,
+    shown: &mut ShownText,
+) {
+    if let Some(state) = held.take() {
+        // The whole reply is known as shown too: the engine repeats it in one piece afterwards.
+        shown.texts.push(state.text.clone());
+        state.finish(ctx, turn_id);
+    }
 }
 
 /// How long a helper `claude` process may take to leave after its input ends.
@@ -1942,6 +1999,8 @@ async fn run_claude_reader(
 ) {
     let mut reader = LineReader::new(stdout);
     let mut blocks: HashMap<u64, StreamingBlockState> = HashMap::new();
+    // A finished text block, kept open until it is clear that the next one does not continue it.
+    let mut held: Option<StreamingBlockState> = None;
     let mut tools_by_use_id: HashMap<String, Item> = HashMap::new();
     let mut last_call_context_used: Option<u64> = None;
     let mut shown = ShownText::default();
@@ -2187,6 +2246,7 @@ async fn run_claude_reader(
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
                     match ev_type {
                         "message_start" => {
+                            finish_held_text(&mut held, &ctx, &turn_id, &mut shown);
                             if let Some(id) = ev.pointer("/message/id").and_then(Value::as_str) {
                                 shown.message_ids.insert(id.to_string());
                             }
@@ -2198,39 +2258,10 @@ async fn run_claude_reader(
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             if btype == "text" || btype == "thinking" {
-                                let is_thinking = btype == "thinking";
-                                let item_id = make_id("it");
-                                let seq_num = ctx.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                                let payload = if is_thinking {
-                                    ItemPayload::Reasoning {
-                                        text: String::new(),
-                                    }
-                                } else {
-                                    ItemPayload::Assistant {
-                                        text: String::new(),
-                                    }
-                                };
-                                let _ = ctx.sink.send(AdapterEvent::ItemStarted {
-                                    item: Item {
-                                        id: item_id.clone(),
-                                        turn: turn_id,
-                                        seq: seq_num,
-                                        ts: now_ms(),
-                                        status: ItemStatus::Running,
-                                        agent: None,
-                                        payload,
-                                    },
-                                });
-                                blocks.insert(
-                                    idx,
-                                    StreamingBlockState {
-                                        item_id,
-                                        is_thinking,
-                                        text: String::new(),
-                                        off: 0,
-                                        seq: seq_num,
-                                    },
-                                );
+                                // Its item starts with its first text: engines open blocks they leave empty.
+                                blocks.insert(idx, StreamingBlockState::new(btype == "thinking"));
+                            } else {
+                                finish_held_text(&mut held, &ctx, &turn_id, &mut shown);
                             }
                         }
                         "content_block_delta" => {
@@ -2244,6 +2275,21 @@ async fn run_claude_reader(
                                     })
                                     .unwrap_or("");
                                 if !delta_text.is_empty() {
+                                    if state.item_id.is_empty() {
+                                        match held.take() {
+                                            // One reply cut into two text blocks (WorkBuddy, now and then
+                                            // before the last full stop) stays one item.
+                                            Some(prev) if !state.is_thinking => *state = prev,
+                                            prev => {
+                                                held = prev;
+                                                finish_held_text(
+                                                    &mut held, &ctx, &turn_id, &mut shown,
+                                                );
+                                                state.start(&ctx, &turn_id);
+                                            }
+                                        }
+                                        state.block_start = state.text.len();
+                                    }
                                     let off = state.off;
                                     state.off += delta_text.chars().count();
                                     state.text.push_str(delta_text);
@@ -2256,25 +2302,21 @@ async fn run_claude_reader(
                             }
                         }
                         "content_block_stop" => {
-                            if let Some(state) = blocks.remove(&idx) {
-                                shown.texts.push(state.text.clone());
-                                let payload = if state.is_thinking {
-                                    ItemPayload::Reasoning { text: state.text }
+                            if let Some(state) = blocks.remove(&idx)
+                                && !state.item_id.is_empty()
+                            {
+                                shown
+                                    .texts
+                                    .push(state.text[state.block_start..].to_string());
+                                if state.is_thinking {
+                                    state.finish(&ctx, &turn_id);
                                 } else {
-                                    ItemPayload::Assistant { text: state.text }
-                                };
-                                let _ = ctx.sink.send(AdapterEvent::ItemCompleted {
-                                    item: Item {
-                                        id: state.item_id,
-                                        turn: turn_id,
-                                        seq: state.seq,
-                                        ts: now_ms(),
-                                        status: ItemStatus::Done,
-                                        agent: None,
-                                        payload,
-                                    },
-                                });
+                                    held = Some(state);
+                                }
                             }
+                        }
+                        "message_stop" => {
+                            finish_held_text(&mut held, &ctx, &turn_id, &mut shown);
                         }
                         _ => {}
                     }
@@ -2332,6 +2374,7 @@ async fn run_claude_reader(
                                 if let Some(id) = message_id {
                                     shown.frames.insert(format!("{id}:{text}"));
                                 }
+                                finish_held_text(&mut held, &ctx, &turn_id, &mut shown);
                                 let text = text.to_string();
                                 let payload = if is_thinking {
                                     ItemPayload::Reasoning { text }
@@ -2343,6 +2386,7 @@ async fn run_claude_reader(
                             }
                         }
                         if btype == "tool_use" {
+                            finish_held_text(&mut held, &ctx, &turn_id, &mut shown);
                             let use_id = block
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -2469,6 +2513,7 @@ async fn run_claude_reader(
                 }
             }
             "result" => {
+                finish_held_text(&mut held, &ctx, &turn_id, &mut shown);
                 // A gateway may leave `usage` out, or send null or zeros: the last known context
                 // then stays as it is.
                 let total = msg.get("usage").map_or(0, |u| ctx.flavor.usage_tokens(u));
