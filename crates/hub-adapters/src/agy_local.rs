@@ -111,6 +111,17 @@ pub(crate) fn summary_of(native_id: &str) -> Option<AgySummary> {
         .next()
 }
 
+/// The app a conversation belongs to; `None` when no record names it.
+pub(crate) fn owner_app(native_id: &str) -> Option<hub_proto::HarnessApp> {
+    summary_of(native_id).map(|s| {
+        if s.app_data_dir == DESKTOP_APP_DATA_DIR {
+            hub_proto::HarnessApp::Desktop
+        } else {
+            hub_proto::HarnessApp::Cli
+        }
+    })
+}
+
 /// Whether the conversation belongs to the desktop app (the CLI's ACP server cannot load it).
 pub(crate) fn is_desktop_app_conversation(native_id: &str) -> bool {
     summary_of(native_id).is_some_and(|s| s.app_data_dir == DESKTOP_APP_DATA_DIR)

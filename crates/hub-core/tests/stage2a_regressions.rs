@@ -654,7 +654,12 @@ async fn p1_02_monotonic_seq_item_patch_approval_rollback_and_per_device_cap() {
     for attempt in 0..40 {
         let op = format!("op_rel1_{attempt}");
         match rt
-            .dispatch_rpc(&ctx, MethodName::SessionRelease, json!({ "sid": sid }), Some(op))
+            .dispatch_rpc(
+                &ctx,
+                MethodName::SessionRelease,
+                json!({ "sid": sid }),
+                Some(op),
+            )
             .await
         {
             Ok(v) => {
@@ -741,6 +746,7 @@ async fn p1_03_sync_local_sessions_and_history_fallback() {
                 fast: None,
             },
             archived: false,
+            app: None,
         });
     mock.history_items.lock().unwrap().push(Item {
         id: "hist_1".into(),
@@ -804,7 +810,68 @@ fn desktop_meta(native_id: &str, cwd: &Path, title: &str) -> NativeSessionMeta {
             fast: None,
         },
         archived: false,
+        app: None,
     }
+}
+
+/// Choosing the command line or the desktop app hides the other one's conversations, keeps those of
+/// unknown origin, and choosing both brings them back.
+#[tokio::test]
+async fn source_choice_filters_the_session_list() {
+    use hub_proto::{HarnessApp, HarnessSource};
+    let base = make_temp_dir("source-choice");
+    let proj = base.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let mock = MockAdapter::new(HarnessId::Codex);
+    for (id, app) in [
+        ("cli", Some(HarnessApp::Cli)),
+        ("desk", Some(HarnessApp::Desktop)),
+        ("old", None),
+    ] {
+        let mut meta = desktop_meta(id, &proj, id);
+        meta.app = app;
+        mock.desktop_sessions.lock().unwrap().push(meta);
+    }
+    let paths = HubPaths::from_root(base.join("hub"));
+    let rt = HubRuntime::start_with_adapters(paths, fast_tuning(), vec![mock.clone()])
+        .await
+        .unwrap();
+    rt.add_root(&proj).unwrap();
+    rt.sync_local_sessions().await.unwrap();
+    let ctx = make_ctx(&seed_device(&rt, "source", "Pad", None));
+
+    for (n, source, want) in [
+        (0, HarnessSource::Both, vec!["cli", "desk", "old"]),
+        (1, HarnessSource::Cli, vec!["cli", "old"]),
+        (2, HarnessSource::Desktop, vec!["desk", "old"]),
+        (3, HarnessSource::Both, vec!["cli", "desk", "old"]),
+    ] {
+        let set = rt
+            .dispatch_rpc(
+                &ctx,
+                MethodName::HarnessSetSource,
+                json!({ "harness": "codex", "source": source }),
+                Some(format!("op-source-{n}")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set["harness"]["source"], json!(source));
+        let listed = rt
+            .dispatch_rpc(&ctx, MethodName::SessionList, json!({}), None)
+            .await
+            .unwrap();
+        let mut titles: Vec<&str> = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["title"].as_str().unwrap())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, want, "{source:?}");
+    }
+
+    rt.close_all_sessions().await;
+    let _ = fs::remove_dir_all(&base);
 }
 
 /// Codex guardian reviewers and spawned subagents that older listings cached (titled with the
@@ -912,6 +979,7 @@ async fn start_external_history_runtime(
                 fast: None,
             },
             archived: false,
+            app: None,
         });
     {
         let mut hist = mock.history_items.lock().unwrap();

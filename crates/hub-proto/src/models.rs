@@ -195,6 +195,9 @@ pub struct HubFeatures {
     /// with `CAPABILITY_UNAVAILABLE` instead of claiming a stop it cannot deliver.
     #[serde(default)]
     pub interrupt_by_turn: bool,
+    /// `harness.setSource` and `session.openInApp` are available.
+    #[serde(default)]
+    pub harness_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -470,6 +473,39 @@ pub struct HarnessInfo {
     pub caps: Capabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelInfo>>,
+    /// Which of the engine's apps are on this computer. Older Hubs omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<HarnessApp>,
+    /// Whose conversations are listed, and whose program is preferred (`harness.setSource`).
+    #[serde(default)]
+    pub source: HarnessSource,
+}
+
+/// One of the apps an engine comes as: its command line tool, or its desktop app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessApp {
+    Cli,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessSource {
+    #[default]
+    Both,
+    Cli,
+    Desktop,
+}
+
+impl HarnessSource {
+    /// Whether conversations of `app` are shown. One whose app is not known always is.
+    pub fn shows(self, app: Option<HarnessApp>) -> bool {
+        !matches!(
+            (self, app),
+            (Self::Cli, Some(HarnessApp::Desktop)) | (Self::Desktop, Some(HarnessApp::Cli))
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -604,6 +640,9 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<SessionChange>,
     pub spectatable: bool,
+    /// The app the conversation belongs to; absent for those started from a phone or tablet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<HarnessApp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

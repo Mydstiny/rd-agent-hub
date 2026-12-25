@@ -397,6 +397,8 @@ export interface HandoffCarry {
   worktree: boolean;
 }
 
+export type HarnessApp = 'cli' | 'desktop';
+
 export interface HarnessError {
   code: HarnessErrorCode;
 }
@@ -406,12 +408,14 @@ export type HarnessErrorCode = 'HARNESS_NOT_LOGGED_IN' | 'HARNESS_SPAWN_FAILED' 
 export type HarnessId = 'codex' | 'claude' | 'pi' | 'agy' | 'dsh' | 'workbuddy' | 'echo';
 
 export interface HarnessInfo {
+  apps?: HarnessApp[];
   caps: Capabilities;
   enabled: boolean;
   error?: HarnessError;
   id: HarnessId;
   installed: boolean;
   models?: ModelInfo[];
+  source?: HarnessSource;
   state: HarnessState;
   untested?: boolean;
   version?: string;
@@ -425,6 +429,17 @@ export interface HarnessModelsParams {
 export interface HarnessModelsResult {
   models: ModelInfo[];
 }
+
+export interface HarnessSetSourceParams {
+  harness: HarnessId;
+  source: HarnessSource;
+}
+
+export interface HarnessSetSourceResult {
+  harness: HarnessInfo;
+}
+
+export type HarnessSource = 'both' | 'cli' | 'desktop';
 
 export type HarnessState = 'ready' | 'starting' | 'error' | 'missing';
 
@@ -462,6 +477,7 @@ export interface HubDefaults {
 
 export interface HubFeatures {
   gh: boolean;
+  harnessSource?: boolean;
   interruptByTurn?: boolean;
   queueDispatchState?: boolean;
   queuePromote?: boolean;
@@ -676,7 +692,7 @@ export interface ItemUpdatedEvent {
   patch: unknown;
 }
 
-export type MethodName = 'hub.hello' | 'blob.begin' | 'hub.state' | 'hub.setCap' | 'op.read' | 'device.renew' | 'device.rename' | 'harness.models' | 'quota.read' | 'project.list' | 'project.browse' | 'fs.list' | 'fs.read' | 'fs.search' | 'session.list' | 'session.read' | 'session.watch' | 'session.create' | 'session.take' | 'session.release' | 'session.rename' | 'session.archive' | 'session.unarchive' | 'session.fork' | 'session.compact' | 'session.config' | 'session.handoff' | 'session.agents' | 'session.agentItems' | 'session.artifacts' | 'session.bg' | 'session.bgStop' | 'session.env' | 'turn.send' | 'turn.interrupt' | 'queue.remove' | 'approval.answer' | 'question.answer' | 'git.state' | 'git.diff' | 'git.draft' | 'git.commit' | 'git.push' | 'git.pr' | 'worktree.remove' | 'checkpoint.list' | 'checkpoint.restore' | 'texthelper.bind' | 'texthelper.snapshot' | 'texthelper.release' | 'queue.promote';
+export type MethodName = 'hub.hello' | 'blob.begin' | 'hub.state' | 'hub.setCap' | 'harness.setSource' | 'session.openInApp' | 'op.read' | 'device.renew' | 'device.rename' | 'harness.models' | 'quota.read' | 'project.list' | 'project.browse' | 'fs.list' | 'fs.read' | 'fs.search' | 'session.list' | 'session.read' | 'session.watch' | 'session.create' | 'session.take' | 'session.release' | 'session.rename' | 'session.archive' | 'session.unarchive' | 'session.fork' | 'session.compact' | 'session.config' | 'session.handoff' | 'session.agents' | 'session.agentItems' | 'session.artifacts' | 'session.bg' | 'session.bgStop' | 'session.env' | 'turn.send' | 'turn.interrupt' | 'queue.remove' | 'approval.answer' | 'question.answer' | 'git.state' | 'git.diff' | 'git.draft' | 'git.commit' | 'git.push' | 'git.pr' | 'worktree.remove' | 'checkpoint.list' | 'checkpoint.restore' | 'texthelper.bind' | 'texthelper.snapshot' | 'texthelper.release' | 'queue.promote';
 
 export interface ModeInfo {
   id: string;
@@ -1122,6 +1138,7 @@ export interface SessionRenameParams {
 export type SessionStatus = 'idle' | 'running' | 'awaiting_approval' | 'awaiting_input' | 'error';
 
 export interface SessionSummary {
+  app?: HarnessApp;
   change?: SessionChange;
   config: SessionConfig;
   control: SessionControl;
@@ -1342,6 +1359,8 @@ export interface RpcParamsMap {
   'blob.begin': BlobBeginParams;
   'hub.state': Record<string, never>;
   'hub.setCap': HubSetCapParams;
+  'harness.setSource': HarnessSetSourceParams;
+  'session.openInApp': SidParams;
   'op.read': OpReadParams;
   'device.renew': DeviceRenewParams;
   'device.rename': DeviceRenameParams;
@@ -1396,6 +1415,8 @@ export interface RpcResultMap {
   'blob.begin': BlobBeginResult;
   'hub.state': HubStateResult;
   'hub.setCap': HubSetCapResult;
+  'harness.setSource': HarnessSetSourceResult;
+  'session.openInApp': Record<string, never>;
   'op.read': OpReadResult;
   'device.renew': DeviceRenewResult;
   'device.rename': Record<string, never>;

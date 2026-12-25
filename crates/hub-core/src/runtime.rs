@@ -23,14 +23,15 @@ use hub_proto::{
     BlobBeginParams, ConnectionScope, DEVICE_CERT_RENEW_WINDOW_DAYS, DeviceAuthErrorCode,
     DeviceRenameParams, DeviceRenewParams, DeviceRenewResult, DeviceRole, ErrorBody, ErrorCode,
     EventKind, EventTag, HarnessErrorCode, HarnessId, HarnessInfo, HarnessModelsParams,
-    HarnessModelsResult, HarnessUpdatedEvent, HelloDeviceSummary, HelloResumeResult, HubDefaults,
-    HubFeatures, HubHelloParams, HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult,
-    HubStateResult, HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams,
-    OpReadResult, OpState, PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams,
+    HarnessModelsResult, HarnessSetSourceParams, HarnessSetSourceResult, HarnessSource,
+    HarnessUpdatedEvent, HelloDeviceSummary, HelloResumeResult, HubDefaults, HubFeatures,
+    HubHelloParams, HubHelloResult, HubInfo, HubSetCapParams, HubSetCapResult, HubStateResult,
+    HubUpdatedEvent, MAX_WATCHED_SESSIONS, MethodName, NormMode, OpReadParams, OpReadResult,
+    OpState, PROTOCOL_VERSION, PairAddress, ProjectBrowseEntry, ProjectBrowseParams,
     ProjectBrowseResult, ProjectListResult, ProtocolRange, QueueMode, QuotaReadParams, ResponseTag,
-    ServerFrame, SessionRemovedEvent, SessionSummary, SessionUpsertedEvent, SessionWatchParams,
-    WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED, WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS,
-    WS_PING_INTERVAL_SECS,
+    ServerFrame, SessionControl, SessionOrigin, SessionRemovedEvent, SessionSummary,
+    SessionUpsertedEvent, SessionWatchParams, WS_CLOSE_BACKPRESSURE, WS_CLOSE_REPLACED,
+    WS_CLOSE_REVOKED, WS_HUB_IDLE_TIMEOUT_SECS, WS_PING_INTERVAL_SECS,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -348,6 +349,16 @@ impl Drop for SignInGuard {
     }
 }
 
+fn apply_preferred_paths(config: &HubConfig, paths: &hub_adapters::SharedManualPaths) {
+    let mut map = paths.write().unwrap();
+    map.clear();
+    for id in crate::probe::REAL_HARNESSES {
+        if let Some(p) = config.preferred_harness_path(id) {
+            map.insert(id, p);
+        }
+    }
+}
+
 impl HubRuntime {
     pub async fn start(paths: HubPaths, tuning: RuntimeTuning) -> HubResult<Arc<Self>> {
         Self::start_with_adapters(paths, tuning, Vec::new()).await
@@ -403,14 +414,7 @@ impl HubRuntime {
         };
 
         let manual_paths = hub_adapters::new_shared_manual_paths();
-        {
-            let mut mp = manual_paths.write().unwrap();
-            for hid in crate::probe::REAL_HARNESSES {
-                if let Some(p) = config.manual_harness_path(hid) {
-                    mp.insert(hid, expand_tilde(p));
-                }
-            }
-        }
+        apply_preferred_paths(&config, &manual_paths);
 
         let mut adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>> = HashMap::new();
         adapters.insert(
@@ -782,6 +786,8 @@ impl HubRuntime {
             *self.login_env.write().unwrap() = fresh_env;
         }
         let cfg = self.config.read().unwrap().clone();
+        // An app update moves the engine it carries.
+        apply_preferred_paths(&cfg, &self.manual_paths);
         let env = self.login_env.read().unwrap().clone();
         let (infos, reports) = probe_all_harnesses(&cfg, &self.compat, &env, &self.adapters).await;
 
@@ -837,6 +843,7 @@ impl HubRuntime {
             if slot.state == fresh.state
                 && slot.error.as_ref().map(|e| e.code) == fresh.error.as_ref().map(|e| e.code)
                 && slot.version == fresh.version
+                && slot.apps == fresh.apps
             {
                 return;
             }
@@ -1394,6 +1401,56 @@ impl HubRuntime {
         Ok(())
     }
 
+    /// Whether the user chose not to see conversations of the app this one belongs to. One the Hub
+    /// holds stays visible.
+    pub(crate) fn is_hidden_by_source(&self, summary: &SessionSummary) -> bool {
+        summary.origin == SessionOrigin::Desktop
+            && summary.control != SessionControl::Managed
+            && !self
+                .config
+                .read()
+                .unwrap()
+                .harness_source(summary.harness)
+                .shows(summary.app)
+    }
+
+    /// `harness.setSource`: command line, desktop app, or both.
+    pub async fn set_harness_source(
+        &self,
+        id: HarnessId,
+        source: HarnessSource,
+    ) -> HubResult<HarnessInfo> {
+        let current = self.get_harness_info(id).await?;
+        let cfg = {
+            let mut guard = self.config.write().unwrap();
+            let key = HubConfig::harness_key(id).to_string();
+            guard.harness.entry(key).or_default().source = source;
+            guard.clone()
+        };
+        cfg.save(&self.paths)?;
+        if current.source == source {
+            return Ok(current);
+        }
+        apply_preferred_paths(&cfg, &self.manual_paths);
+        let harness = {
+            let mut cache = self.harness_cache.write().unwrap();
+            let slot = cache.iter_mut().find(|h| h.id == id);
+            slot.map(|h| {
+                h.source = source;
+                h.clone()
+            })
+            .unwrap_or(HarnessInfo { source, ..current })
+        };
+        let val = serde_json::to_value(HarnessUpdatedEvent {
+            harness: harness.clone(),
+        })?;
+        let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
+        self.notify_ui_changed();
+        // The other program may be another version, or signed in differently.
+        self.reprobe_harness(id).await;
+        self.get_harness_info(id).await
+    }
+
     pub async fn set_harness_path(&self, id: HarnessId, path: String) -> HubResult<()> {
         let trimmed = path.trim().to_string();
         if !trimmed.is_empty() {
@@ -1413,14 +1470,6 @@ impl HubRuntime {
             guard.clone()
         };
         cfg.save(&self.paths)?;
-        {
-            let mut mp = self.manual_paths.write().unwrap();
-            if trimmed.is_empty() {
-                mp.remove(&id);
-            } else {
-                mp.insert(id, expand_tilde(&trimmed));
-            }
-        }
         self.refresh_probes().await;
         if let Ok(harness) = self.get_harness_info(id).await {
             let val = serde_json::to_value(HarnessUpdatedEvent { harness })?;
@@ -1506,6 +1555,7 @@ impl HubRuntime {
                 queue_promote: true,
                 queue_dispatch_state: true,
                 interrupt_by_turn: true,
+                harness_source: true,
             },
             queue_mode: cfg.queue_mode,
         }
@@ -1769,6 +1819,9 @@ impl HubRuntime {
     }
 
     pub fn publish_session_upserted(&self, summary: &SessionSummary) -> HubResult<()> {
+        if self.is_hidden_by_source(summary) {
+            return Ok(());
+        }
         let val = serde_json::to_value(SessionUpsertedEvent {
             session: summary.clone(),
         })?;
@@ -2390,6 +2443,15 @@ impl HubRuntime {
             MethodName::HubSetCap => {
                 let p: HubSetCapParams = parse_params(params)?;
                 Ok(serde_json::to_value(self.handle_hub_set_cap(ctx, p)?)?)
+            }
+            MethodName::HarnessSetSource => {
+                let p: HarnessSetSourceParams = parse_params(params)?;
+                let harness = self.set_harness_source(p.harness, p.source).await?;
+                Ok(serde_json::to_value(HarnessSetSourceResult { harness })?)
+            }
+            MethodName::SessionOpenInApp => {
+                let p: hub_proto::SidParams = parse_params(params)?;
+                self.handle_session_open_in_app(p).await
             }
             MethodName::OpRead => {
                 let p: OpReadParams = parse_params(params)?;

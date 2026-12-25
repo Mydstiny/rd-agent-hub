@@ -252,6 +252,7 @@ async fn start(
             fast: None,
         },
         archived: false,
+        app: None,
     });
     {
         let mut hist = adapter.history.lock().unwrap();
@@ -362,6 +363,30 @@ async fn read_seq_and_items_come_from_one_snapshot() {
 
     rt.close_all_sessions().await;
     let _ = fs::remove_dir_all(&base);
+}
+
+/// Steps of subagents are not part of the conversation's pages: a page of them alone looked empty.
+#[tokio::test]
+async fn pages_leave_out_what_subagents_did() {
+    let (base, rt, _adapter, _ctx, sid) = start("subagents").await;
+    for seq in 1..=200u64 {
+        let mut item = assistant(&format!("i{seq}"), "turn_1", seq, seq as i64, "x".into());
+        if seq > 20 {
+            item.agent = Some("agent-a".to_string());
+        }
+        rt.db.upsert_item(&sid, &item).unwrap();
+    }
+    let page = rt
+        .db
+        .read_session_snapshot(&sid, None, 15, 1 << 20, false)
+        .unwrap()
+        .unwrap();
+    let ids: Vec<&str> = page.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!((ids.len(), ids[0], ids[14]), (15, "i6", "i20"));
+    assert!(page.more);
+
+    rt.close_all_sessions().await;
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 fn seed_large_history(rt: &HubRuntime, sid: &str, count: u64, item_bytes: usize) {

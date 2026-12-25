@@ -50,6 +50,8 @@ pub fn generate_typescript_defs() -> String {
   'blob.begin': BlobBeginParams;
   'hub.state': Record<string, never>;
   'hub.setCap': HubSetCapParams;
+  'harness.setSource': HarnessSetSourceParams;
+  'session.openInApp': SidParams;
   'op.read': OpReadParams;
   'device.renew': DeviceRenewParams;
   'device.rename': DeviceRenameParams;
@@ -104,6 +106,8 @@ export interface RpcResultMap {
   'blob.begin': BlobBeginResult;
   'hub.state': HubStateResult;
   'hub.setCap': HubSetCapResult;
+  'harness.setSource': HarnessSetSourceResult;
+  'session.openInApp': Record<string, never>;
   'op.read': OpReadResult;
   'device.renew': DeviceRenewResult;
   'device.rename': Record<string, never>;

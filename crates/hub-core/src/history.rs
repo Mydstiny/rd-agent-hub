@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// 解析规则版本：改动任一 harness 的历史解析结果时加一，已缓存的外部会话会在下次打开时按新规则重写。
-pub(crate) const ITEM_PARSER_REV: &str = "8";
+pub(crate) const ITEM_PARSER_REV: &str = "9";
 
 /// The same message is stamped by the Hub and by the harness at slightly different moments.
 const TWIN_WINDOW_MS: i64 = 15 * 60 * 1000;

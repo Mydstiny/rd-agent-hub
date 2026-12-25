@@ -13,9 +13,9 @@ use hub_adapters::{
 use hub_proto::{
     ApprovalAnswerParams, ApprovalKind, ApprovalOption, ApprovalPendingEvent,
     ApprovalResolvedEvent, ApprovalState, BgQueueItem, BgState, EnvUpdatedEvent, ErrorCode,
-    EventKind, HarnessId, HarnessInfo, HarnessState, Item, ItemDeltaEvent, ItemEvent, ItemPayload,
-    ItemStatus, ItemUpdatedEvent, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_TEXT_BYTES, ModeInfo,
-    NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PendingResolutionKind, PlanState,
+    EventKind, HarnessApp, HarnessId, HarnessInfo, HarnessState, Item, ItemDeltaEvent, ItemEvent,
+    ItemPayload, ItemStatus, ItemUpdatedEvent, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_TEXT_BYTES,
+    ModeInfo, NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PendingResolutionKind, PlanState,
     QuestionAnswerParams, QuestionState, QueueMode, QueueRemoveParams, SendInput, SendWhen,
     SessionAgentItemsParams, SessionAgentItemsResult, SessionAgentsResult, SessionArtifactsResult,
     SessionBgStopParams, SessionConfig, SessionConfigParams, SessionConfigResult, SessionControl,
@@ -331,9 +331,13 @@ impl HubRuntime {
             .unwrap()
             .iter()
             .filter(|h| {
-                h.installed
+                // Antigravity's desktop conversations are read from its files, without `agy`.
+                let files_only =
+                    h.id == HarnessId::Agy && !h.installed && h.apps.contains(&HarnessApp::Desktop);
+                (h.installed || files_only)
                     && h.enabled
-                    && (h.state == HarnessState::Ready
+                    && (files_only
+                        || h.state == HarnessState::Ready
                         || h.error.as_ref().is_some_and(|e| {
                             e.code == hub_proto::HarnessErrorCode::HarnessNotLoggedIn
                         }))
@@ -439,6 +443,10 @@ impl HubRuntime {
                         continue;
                     }
                     let mut changed = false;
+                    if meta.app.is_some() && existing.summary.app != meta.app {
+                        existing.summary.app = meta.app;
+                        changed = true;
+                    }
                     // Capability upgrades (e.g. Antigravity transcripts became spectatable).
                     if existing.summary.spectatable != h_info.caps.spectate {
                         existing.summary.spectatable = h_info.caps.spectate;
@@ -564,6 +572,7 @@ impl HubRuntime {
                     queued: 0,
                     change: None,
                     spectatable: h_info.caps.spectate,
+                    app: meta.app,
                 };
                 self.db.upsert_session(&meta.native_id, &summary, false)?;
                 let _ = self.publish_session_upserted(&summary);
@@ -654,7 +663,9 @@ impl HubRuntime {
         let filtered: Vec<SessionSummary> = all
             .into_iter()
             .filter(|row| {
-                if !allowed_project_ids.contains(&row.project_id) {
+                if !allowed_project_ids.contains(&row.project_id)
+                    || self.is_hidden_by_source(&row.summary)
+                {
                     return false;
                 }
                 if let Some(ref f) = params.filter {
@@ -1068,6 +1079,7 @@ impl HubRuntime {
             queued: 0,
             change: None,
             spectatable: harness_info.caps.spectate,
+            app: None,
         };
 
         self.db.upsert_session(&native_id, &summary, false)?;
@@ -1413,6 +1425,41 @@ impl HubRuntime {
         self.db
             .upsert_session(&managed.native_id, &summary, false)?;
         self.publish_session_upserted(&summary)?;
+        Ok(json!({}))
+    }
+
+    /// `session.openInApp`: shows a conversation in its desktop app, on this computer's screen.
+    pub(crate) async fn handle_session_open_in_app(&self, params: SidParams) -> HubResult<Value> {
+        let _ = self.resolve_session_paths(&params.sid)?;
+        let row = self
+            .db
+            .get_session(&params.sid)?
+            .ok_or_else(|| HubError::protocol(ErrorCode::NotFound, "session not found"))?;
+        let link = hub_adapters::desktop_apps::is_installed(row.harness)
+            .then(|| hub_adapters::desktop_apps::conversation_link(row.harness, &row.native_id))
+            .flatten()
+            .ok_or_else(|| {
+                HubError::protocol(
+                    ErrorCode::CapabilityUnavailable,
+                    "this engine has no desktop app here",
+                )
+            })?;
+        let mut cmd = if cfg!(target_os = "macos") {
+            tokio::process::Command::new("/usr/bin/open")
+        } else if cfg!(windows) {
+            let mut c = tokio::process::Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        } else {
+            tokio::process::Command::new("xdg-open")
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(10), cmd.arg(link).status()).await;
+        if !matches!(opened, Ok(Ok(s)) if s.success()) {
+            return Err(HubError::protocol(
+                ErrorCode::CapabilityUnavailable,
+                "the desktop app could not be opened",
+            ));
+        }
         Ok(json!({}))
     }
 
@@ -4940,14 +4987,21 @@ fn scan_agy_summary_db_at(db_path: &Path) -> Vec<hub_adapters::NativeSessionMeta
     ) else {
         return Vec::new();
     };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT conversation_id, title, workspace_uris, \
-         COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER) * 1000, 0), \
-         COALESCE(step_count, 0) \
-         FROM conversation_summaries \
-         WHERE COALESCE(parent_conversation_id, '') = '' \
-         ORDER BY last_modified_time DESC LIMIT 1000",
-    ) else {
+    // Older versions have no `app_data_dir`.
+    let sql = |owner: &str| {
+        format!(
+            "SELECT conversation_id, title, workspace_uris, \
+             COALESCE(CAST(strftime('%s', last_modified_time) AS INTEGER) * 1000, 0), \
+             COALESCE(step_count, 0), {owner} \
+             FROM conversation_summaries \
+             WHERE COALESCE(parent_conversation_id, '') = '' \
+             ORDER BY last_modified_time DESC LIMIT 1000"
+        )
+    };
+    let Ok(mut stmt) = conn
+        .prepare(&sql("COALESCE(app_data_dir, '')"))
+        .or_else(|_| conn.prepare(&sql("''")))
+    else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
@@ -4957,6 +5011,7 @@ fn scan_agy_summary_db_at(db_path: &Path) -> Vec<hub_adapters::NativeSessionMeta
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
         ))
     }) else {
         return Vec::new();
@@ -4964,7 +5019,7 @@ fn scan_agy_summary_db_at(db_path: &Path) -> Vec<hub_adapters::NativeSessionMeta
 
     let mut out = Vec::new();
     for item in rows.flatten() {
-        let (id, title, uris_raw, updated_ms, steps) = item;
+        let (id, title, uris_raw, updated_ms, steps, app_data_dir) = item;
         if id.trim().is_empty() || uris_raw.trim().is_empty() {
             continue;
         }
@@ -5013,6 +5068,11 @@ fn scan_agy_summary_db_at(db_path: &Path) -> Vec<hub_adapters::NativeSessionMeta
                 fast: None,
             },
             archived: false,
+            app: match app_data_dir.as_str() {
+                "" => None,
+                "antigravity" => Some(HarnessApp::Desktop),
+                _ => Some(HarnessApp::Cli),
+            },
         });
     }
     out

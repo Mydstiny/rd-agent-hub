@@ -20,9 +20,9 @@ use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgState, Capabilities, ChangeOp,
     ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvState, HarnessId, HarnessState,
     ImageCap, Item, ItemPayload, ItemStatus, ModeInfo, ModelInfo, NativeQueueCap, NormMode,
-    NoticeCode, NoticeLevel, Quota, QuotaState, ReadCap, RewindCap, SessionConfig, SessionUsage,
-    StreamingCap, TodoEntry, TodoItemState, ToolCategory, ToolOutput, TurnStatus, UsageCap,
-    UserVia,
+    NoticeCode, NoticeLevel, Quota, QuotaState, QuotaWindow, QuotaWindowKind, ReadCap, RewindCap,
+    SessionConfig, SessionUsage, StreamingCap, TodoEntry, TodoItemState, ToolCategory, ToolOutput,
+    TurnStatus, UsageCap, UserVia,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -38,10 +38,6 @@ pub fn agy_capabilities() -> Capabilities {
     reasons.insert(
         "subagents".to_string(),
         "cap.agy.subagents_read_only".to_string(),
-    );
-    reasons.insert(
-        "quotaWindows".to_string(),
-        "cap.agy.private_quota".to_string(),
     );
     reasons.insert("steer".to_string(), "cap.acp.no_steer".to_string());
 
@@ -95,7 +91,7 @@ pub fn agy_capabilities() -> Capabilities {
             commands: true,
         },
         rewind_conversation: RewindCap::Bool(false),
-        quota_windows: false,
+        quota_windows: true,
         usage: UsageCap::Bool(true),
         spectate: true,
         images: ImageCap::Bool(true),
@@ -1710,6 +1706,7 @@ impl HarnessAdapter for AgyAdapter {
                         norm: NormMode::AutoEdit,
                         fast: None,
                     });
+                    let app = allow_brain.then(|| agy_local::owner_app(id)).flatten();
                     items.push(NativeSessionMeta {
                         native_id: id.to_string(),
                         cwd: PathBuf::from(s.get("cwd").and_then(Value::as_str).unwrap_or(".")),
@@ -1722,6 +1719,7 @@ impl HarnessAdapter for AgyAdapter {
                         turn_count: 0,
                         config,
                         archived: false,
+                        app,
                     });
                 }
             }
@@ -2171,6 +2169,23 @@ impl HarnessAdapter for AgyAdapter {
     }
 
     async fn quota(&self) -> AdapterResult<QuotaSnapshot> {
+        // `agy usage` reads the account's limits without a prompt or a conversation (agy 1.6 and newer).
+        let env = self.last_env.lock().unwrap().clone();
+        let reason = match self.resolve_exe(&env) {
+            None => None,
+            Some(exe) => {
+                let args = ["usage".to_string(), "--json".to_string()];
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                match run_cli_oneshot(&exe, &args, &home, &env, &[], AGY_USAGE_TIMEOUT_SECS).await {
+                    Ok(out) => match parse_agy_usage(&out) {
+                        Some(quota) => return Ok(QuotaSnapshot { quota }),
+                        None => Some("probe_failed".to_string()),
+                    },
+                    Err(AdapterError::NotLoggedIn) => Some("not_logged_in".to_string()),
+                    Err(_) => Some("probe_failed".to_string()),
+                }
+            }
+        };
         Ok(QuotaSnapshot {
             quota: Quota {
                 harness: HarnessId::Agy,
@@ -2180,7 +2195,7 @@ impl HarnessAdapter for AgyAdapter {
                 usage: None,
                 state: QuotaState::Unavailable,
                 limited: None,
-                reason: None,
+                reason,
             },
         })
     }
@@ -2227,6 +2242,55 @@ impl HarnessAdapter for AgyAdapter {
         }
         Ok(trimmed.to_string())
     }
+}
+
+const AGY_USAGE_TIMEOUT_SECS: u64 = 20;
+
+/// `agy usage --json`: per model group, the part of each limit that is left.
+fn parse_agy_usage(stdout: &str) -> Option<Quota> {
+    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let mut windows = Vec::new();
+    for group in v.pointer("/command/data/groups")?.as_array()? {
+        let first = windows.len();
+        let label = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|n| n.trim_end_matches(" Models").trim_end_matches(" models"));
+        for b in group.get("buckets").and_then(Value::as_array)? {
+            let Some(left) = b.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            windows.push(QuotaWindow {
+                kind: match b.get("window").and_then(Value::as_str) {
+                    Some("5h") => QuotaWindowKind::FiveHours,
+                    Some("weekly") => QuotaWindowKind::Week,
+                    Some("monthly") => QuotaWindowKind::Month,
+                    _ => QuotaWindowKind::Other,
+                },
+                label: label.map(ToString::to_string),
+                used_percent: ((1.0 - left.clamp(0.0, 1.0)) * 1000.0).round() / 10.0,
+                resets_at: b
+                    .get("reset_time")
+                    .and_then(Value::as_str)
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .map(|t| t.timestamp_millis()),
+            });
+        }
+        windows[first..].sort_by_key(|w| w.kind != QuotaWindowKind::FiveHours);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(Quota {
+        harness: HarnessId::Agy,
+        plan: None,
+        updated_at: now_ms(),
+        windows,
+        usage: None,
+        state: QuotaState::Ok,
+        limited: None,
+        reason: None,
+    })
 }
 
 fn parse_agy_models_cli_output(stdout: &str) -> Vec<ModelInfo> {
@@ -2477,5 +2541,44 @@ impl LiveSession for AgySession {
             .await;
         self.daemon.routes.lock().unwrap().remove(&self.native_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn usage_command_becomes_one_window_per_group_and_period() {
+        let out = r#"{"command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.52,"reset_time":"2026-12-28T09:00:00Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.93,"reset_time":"2026-12-25T14:00:00Z"}]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
+                {"id":"3p-5h","window":"5h"}]}]}}}"#;
+        let quota = parse_agy_usage(out).unwrap();
+        let got: Vec<_> = quota
+            .windows
+            .iter()
+            .map(|w| {
+                (
+                    w.kind,
+                    w.label.as_deref().unwrap(),
+                    w.used_percent,
+                    w.resets_at.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (QuotaWindowKind::FiveHours, "Gemini", 7.0, true),
+                (QuotaWindowKind::Week, "Gemini", 48.0, true),
+                (QuotaWindowKind::Week, "Claude and GPT", 0.0, false),
+            ]
+        );
+        assert!(parse_agy_usage("Unknown command: usage").is_none());
+        assert!(parse_agy_usage(r#"{"command":{"data":{"groups":[]}}}"#).is_none());
     }
 }

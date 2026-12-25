@@ -55,10 +55,17 @@ export interface QuotaDto {
   limited?: { resetsAt?: number };
 }
 
+export type EngineApp = 'cli' | 'desktop';
+export type EngineSource = 'both' | 'cli' | 'desktop';
+
 export interface EngineRowDto {
   id: string;
   displayName: string;
   installed: boolean;
+  /** Which of its apps are on this computer. */
+  apps: EngineApp[];
+  /** Whose conversations devices see. */
+  source: EngineSource;
   enabled: boolean;
   version?: string | null;
   untested: boolean;

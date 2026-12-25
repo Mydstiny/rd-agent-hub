@@ -947,7 +947,10 @@ impl Database {
                 )
             } else {
                 (
+                    // What subagents did is read with `session.agentItems`; here it would fill whole
+                    // pages with items the conversation does not show.
                     "SELECT body_json FROM items WHERE sid = ?1 AND seq < ?2
+                     AND json_extract(body_json, '$.agent') IS NULL
                      ORDER BY seq DESC LIMIT ?3",
                     (limit.max(1) + 1) as i64,
                 )

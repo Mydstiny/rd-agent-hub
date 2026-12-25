@@ -99,6 +99,8 @@ pub struct HubProtocolV2Schema {
     pub harness_models_params: HarnessModelsParams,
     pub harness_models_result: HarnessModelsResult,
     pub hub_set_cap_params: HubSetCapParams,
+    pub harness_set_source_params: HarnessSetSourceParams,
+    pub harness_set_source_result: HarnessSetSourceResult,
     pub hub_set_cap_result: HubSetCapResult,
     pub quota_read_params: QuotaReadParams,
     pub quota_read_result: QuotaReadResult,

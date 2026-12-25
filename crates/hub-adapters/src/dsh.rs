@@ -893,7 +893,7 @@ impl HarnessAdapter for DshAdapter {
                 usage: None,
                 state: QuotaState::Unavailable,
                 limited: None,
-                reason: None,
+                reason: Some("api_billed".to_string()),
             },
         })
     }
@@ -1309,6 +1309,7 @@ fn parse_dsh_session_meta(native_id: &str, path: &Path) -> Option<NativeSessionM
             fast: None,
         },
         archived: false,
+        app: Some(hub_proto::HarnessApp::Cli),
     })
 }
 

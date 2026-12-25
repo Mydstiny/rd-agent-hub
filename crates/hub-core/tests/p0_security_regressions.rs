@@ -860,6 +860,8 @@ async fn p0_03_removed_root_bypass_blocked_and_closes_managed_sessions() {
 async fn p0_04_p0_05_p1_06_permission_caps_and_pi_empty_modes() {
     // 1. Unit checks for validate_mode_against_cap (Codex, Claude, DSH, Pi)
     let codex_info = HarnessInfo {
+        apps: Vec::new(),
+        source: Default::default(),
         id: HarnessId::Codex,
         installed: true,
         enabled: true,
@@ -888,6 +890,8 @@ async fn p0_04_p0_05_p1_06_permission_caps_and_pi_empty_modes() {
 
     // Claude canonical mapping: "auto_edit" resolves to canonical id "acceptEdits"
     let claude_info = HarnessInfo {
+        apps: Vec::new(),
+        source: Default::default(),
         id: HarnessId::Claude,
         installed: true,
         enabled: true,
@@ -912,6 +916,8 @@ async fn p0_04_p0_05_p1_06_permission_caps_and_pi_empty_modes() {
 
     // P1-06: `pi` with empty `modes: []` rejects ONLY under ReadOnly; allows Ask/AutoEdit/Full as "native"
     let pi_info = HarnessInfo {
+        apps: Vec::new(),
+        source: Default::default(),
         id: HarnessId::Pi,
         installed: true,
         enabled: true,
@@ -1448,6 +1454,8 @@ async fn p0_07_read_only_db_single_instance_lock_and_local_ipc() {
 #[test]
 fn p0_04_mode_validation_rejects_arbitrary_unknown_strings_on_non_empty_caps() {
     let custom_info = HarnessInfo {
+        apps: Vec::new(),
+        source: Default::default(),
         id: HarnessId::Dsh,
         installed: true,
         enabled: true,

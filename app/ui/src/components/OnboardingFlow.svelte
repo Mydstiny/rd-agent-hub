@@ -2,7 +2,7 @@
   import type { TransitionConfig } from 'svelte/transition';
   import { fmt, type Dict } from '../lib/i18n';
   import { DUR, EASE, expand, fadeQuick, qrReveal, reducedMotion, rise } from '../lib/motion';
-  import type { FirewallStatusDto, HubSnapshotDto, QrPairDto } from '../lib/types';
+  import type { EngineRowDto, FirewallStatusDto, HubSnapshotDto, QrPairDto } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
   import Toggle from './Toggle.svelte';
@@ -135,6 +135,14 @@
           : dict.onbFwUnknown,
   );
   let axGranted = $derived(snapshot.texthelper.permission === 'granted');
+
+  function appsText(eng: EngineRowDto): string {
+    const cli = eng.apps.includes('cli');
+    const desktop = eng.apps.includes('desktop');
+    if (cli && desktop) return dict.engineBothApps;
+    if (desktop) return dict.engineSourceDesktop;
+    return eng.installed ? dict.engineSourceCli : dict.engineMissing;
+  }
 </script>
 
 <div class="onb-wrap">
@@ -198,11 +206,17 @@
                 <div class="onb-row-text">
                   <div class="onb-row-name">{eng.displayName}</div>
                   <div class="onb-row-sub tnum">
-                    {eng.installed ? (eng.version ?? dict.engineReady) : dict.engineMissing}
+                    {appsText(eng)}{eng.version ? ` · ${eng.version}` : ''}
                   </div>
                 </div>
-                <span class="onb-pill" class:ok={eng.installed}>
-                  {eng.installed ? dict.engineReady : dict.engineMissing}
+                <span class="onb-pill" class:ok={eng.installed && !eng.signedOut}>
+                  {!eng.installed
+                    ? eng.apps.length > 0
+                      ? dict.engineDesktopOnly
+                      : dict.engineMissing
+                    : eng.signedOut
+                      ? dict.engineSignedOut
+                      : dict.engineReady}
                 </span>
               </div>
             {/each}

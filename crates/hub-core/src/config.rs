@@ -1,11 +1,13 @@
 use crate::error::{HubError, HubResult};
 use crate::paths::{HubPaths, write_private_file};
-use hub_proto::{DEFAULT_MAX_MANAGED_SESSIONS, DEFAULT_PORT, HarnessId, NormMode, QueueMode};
+use hub_proto::{
+    DEFAULT_MAX_MANAGED_SESSIONS, DEFAULT_PORT, HarnessId, HarnessSource, NormMode, QueueMode,
+};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Persistent Hub configuration (`config.toml`, 03-hub.md section 21).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ impl Default for ModulesConfig {
 pub struct HarnessConfigEntry {
     pub enabled: bool,
     pub path: String,
+    /// Whose conversations are listed and whose program is preferred.
+    pub source: HarnessSource,
 }
 
 impl Default for HarnessConfigEntry {
@@ -52,6 +56,7 @@ impl Default for HarnessConfigEntry {
         Self {
             enabled: true,
             path: String::new(),
+            source: HarnessSource::Both,
         }
     }
 }
@@ -135,6 +140,24 @@ impl HubConfig {
         self.harness
             .get(Self::harness_key(id))
             .is_none_or(|e| e.enabled)
+    }
+
+    pub fn harness_source(&self, id: HarnessId) -> HarnessSource {
+        self.harness
+            .get(Self::harness_key(id))
+            .map(|e| e.source)
+            .unwrap_or_default()
+    }
+
+    /// The program an adapter should try first: the user's own path, else the desktop app's engine
+    /// when the user chose the desktop app.
+    pub fn preferred_harness_path(&self, id: HarnessId) -> Option<PathBuf> {
+        if let Some(p) = self.manual_harness_path(id) {
+            return Some(crate::paths::expand_tilde(p));
+        }
+        (self.harness_source(id) == HarnessSource::Desktop)
+            .then(|| hub_adapters::desktop_apps::bundled_engine(id))
+            .flatten()
     }
 
     pub fn manual_harness_path(&self, id: HarnessId) -> Option<&str> {

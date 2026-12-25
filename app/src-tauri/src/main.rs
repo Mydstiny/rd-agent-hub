@@ -866,6 +866,7 @@ fn main() {
             commands::check_for_updates,
             commands::check_firewall_status,
             commands::set_harness_enabled,
+            commands::set_harness_source,
             commands::harness_sign_in,
             commands::set_harness_path,
             commands::refresh_engines,

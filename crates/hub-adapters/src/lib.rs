@@ -5,6 +5,7 @@ pub mod claude;
 mod claude_live;
 pub mod codex;
 pub mod common;
+pub mod desktop_apps;
 pub mod dsh;
 mod history_cache;
 pub mod line_reader;
@@ -173,6 +174,8 @@ pub struct NativeSessionMeta {
     pub turn_count: u32,
     pub config: SessionConfig,
     pub archived: bool,
+    /// The app the record comes from, where the record says so.
+    pub app: Option<hub_proto::HarnessApp>,
 }
 
 #[derive(Debug, Clone, Default)]

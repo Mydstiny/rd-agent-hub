@@ -37,6 +37,8 @@ function engine(
     id,
     displayName,
     installed,
+    apps: installed ? ['cli'] : [],
+    source: 'both',
     enabled: installed,
     version: installed ? '1.4.2' : null,
     untested: false,
@@ -109,6 +111,7 @@ const snapshot: HubSnapshotDto = {
       },
     }),
     engine('claude', 'Claude Code', true, {
+      apps: ['cli', 'desktop'],
       quota: {
         harness: 'claude',
         plan: 'Max',
@@ -119,7 +122,22 @@ const snapshot: HubSnapshotDto = {
     }),
     engine('pi', 'pi', true, { version: '0.9.1' }),
     engine('dsh', 'DSH', scenario !== 'empty'),
-    engine('agy', 'Antigravity', false),
+    scenario === 'empty'
+      ? engine('agy', 'Antigravity', false, { apps: ['desktop'] })
+      : engine('agy', 'Antigravity', true, {
+          apps: ['cli', 'desktop'],
+          quota: {
+            harness: 'agy',
+            updatedAt: now - 30_000,
+            state: 'ok',
+            windows: [
+              { kind: '5h', label: 'Gemini', usedPercent: 7, resetsAt: now + 3 * 3600_000 },
+              { kind: 'week', label: 'Gemini', usedPercent: 48, resetsAt: now + 3 * DAY },
+              { kind: '5h', label: 'Claude and GPT', usedPercent: 0 },
+              { kind: 'week', label: 'Claude and GPT', usedPercent: 82, resetsAt: now + 5 * DAY },
+            ],
+          },
+        }),
     engine('workbuddy', 'WorkBuddy', true, { state: 'error', signedOut: true, supportsSignIn: true }),
   ],
   activeSessionsCount: scenario === 'empty' ? 0 : 2,
@@ -281,6 +299,11 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case 'set_harness_enabled': {
       const eng = snapshot.engines.find((e) => e.id === args.id);
       if (eng) eng.enabled = Boolean(args.enabled);
+      return null;
+    }
+    case 'set_harness_source': {
+      const eng = snapshot.engines.find((e) => e.id === args.id);
+      if (eng) eng.source = args.source as typeof eng.source;
       return null;
     }
     case 'harness_sign_in': {

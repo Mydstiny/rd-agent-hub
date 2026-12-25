@@ -45,6 +45,8 @@
     "harnessInfo",
     "harnessModelsParams",
     "harnessModelsResult",
+    "harnessSetSourceParams",
+    "harnessSetSourceResult",
     "harnessUpdatedEvent",
     "hubHelloParams",
     "hubHelloResult",
@@ -247,6 +249,12 @@
     },
     "harnessModelsResult": {
       "$ref": "#/definitions/HarnessModelsResult"
+    },
+    "harnessSetSourceParams": {
+      "$ref": "#/definitions/HarnessSetSourceParams"
+    },
+    "harnessSetSourceResult": {
+      "$ref": "#/definitions/HarnessSetSourceResult"
     },
     "harnessUpdatedEvent": {
       "$ref": "#/definitions/HarnessUpdatedEvent"
@@ -2077,6 +2085,14 @@
         }
       }
     },
+    "HarnessApp": {
+      "description": "One of the apps an engine comes as: its command line tool, or its desktop app.",
+      "type": "string",
+      "enum": [
+        "cli",
+        "desktop"
+      ]
+    },
     "HarnessError": {
       "type": "object",
       "required": [
@@ -2120,6 +2136,13 @@
         "state"
       ],
       "properties": {
+        "apps": {
+          "description": "Which of the engine's apps are on this computer. Older Hubs omit it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessApp"
+          }
+        },
         "caps": {
           "$ref": "#/definitions/Capabilities"
         },
@@ -2150,6 +2173,15 @@
           "items": {
             "$ref": "#/definitions/ModelInfo"
           }
+        },
+        "source": {
+          "description": "Whose conversations are listed, and whose program is preferred (`harness.setSource`).",
+          "default": "both",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HarnessSource"
+            }
+          ]
         },
         "state": {
           "$ref": "#/definitions/HarnessState"
@@ -2198,6 +2230,41 @@
           }
         }
       }
+    },
+    "HarnessSetSourceParams": {
+      "description": "`harness.setSource`: whose conversations of an engine are listed on this computer.",
+      "type": "object",
+      "required": [
+        "harness",
+        "source"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "source": {
+          "$ref": "#/definitions/HarnessSource"
+        }
+      }
+    },
+    "HarnessSetSourceResult": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessInfo"
+        }
+      }
+    },
+    "HarnessSource": {
+      "type": "string",
+      "enum": [
+        "both",
+        "cli",
+        "desktop"
+      ]
     },
     "HarnessState": {
       "type": "string",
@@ -2316,6 +2383,11 @@
       ],
       "properties": {
         "gh": {
+          "type": "boolean"
+        },
+        "harnessSource": {
+          "description": "`harness.setSource` and `session.openInApp` are available.",
+          "default": false,
           "type": "boolean"
         },
         "interruptByTurn": {
@@ -3160,6 +3232,8 @@
             "blob.begin",
             "hub.state",
             "hub.setCap",
+            "harness.setSource",
+            "session.openInApp",
             "op.read",
             "device.renew",
             "device.rename",
@@ -5075,6 +5149,17 @@
         "updatedAt"
       ],
       "properties": {
+        "app": {
+          "description": "The app the conversation belongs to; absent for those started from a phone or tablet.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessApp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "change": {
           "anyOf": [
             {

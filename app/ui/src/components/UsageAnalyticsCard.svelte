@@ -185,16 +185,15 @@
       maxDaily,
       cacheHit,
       models,
-      windows: windows.slice(0, 2),
+      windows: scope === 'all' ? windows.slice(0, 2) : windows,
       hasAny,
     };
   });
 
   function windowLabel(w: QuotaWindow): string {
-    if (w.kind === '5h') return dict.fiveHours;
-    if (w.kind === 'week') return dict.week;
-    if (w.kind === 'month') return dict.month;
-    return w.label ?? w.kind;
+    const period =
+      w.kind === '5h' ? dict.fiveHours : w.kind === 'week' ? dict.week : w.kind === 'month' ? dict.month : '';
+    return [w.label, period].filter(Boolean).join(' · ') || w.kind;
   }
 </script>
 

@@ -201,6 +201,7 @@ pub fn session_meta(path: &Path) -> Option<NativeSessionMeta> {
             fast: None,
         },
         archived: false,
+        app: Some(hub_proto::HarnessApp::Desktop),
     })
 }
 

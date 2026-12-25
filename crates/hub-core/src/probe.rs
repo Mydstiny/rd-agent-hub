@@ -1,7 +1,7 @@
 use crate::config::{CompatMatrix, HubConfig};
 use crate::paths::HubPaths;
 use hub_adapters::{HarnessAdapter, LoginEnv, ProbeResult};
-use hub_proto::{Capabilities, HarnessError, HarnessId, HarnessInfo, HarnessState};
+use hub_proto::{Capabilities, HarnessApp, HarnessError, HarnessId, HarnessInfo, HarnessState};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -226,7 +226,7 @@ pub async fn probe_one_harness(
         untested: pr.untested,
         state: pr.state,
     };
-    (probe_result_to_info(pr, enabled), report)
+    (probe_result_to_info(pr, config, env), report)
 }
 
 /// Passively probes all real harnesses and any registered adapters (such as `EchoAdapter` in `dev-echo`).
@@ -280,6 +280,8 @@ pub async fn probe_all_harnesses(
                 error: None,
                 caps: Capabilities::default(),
                 models: None,
+                apps: Vec::new(),
+                source: config.harness_source(id),
             });
         }
     }
@@ -298,17 +300,43 @@ pub async fn probe_all_harnesses(
             untested: false,
             state: pr.state,
         });
-        infos.push(probe_result_to_info(pr, enabled));
+        infos.push(probe_result_to_info(pr, config, env));
     }
 
     (infos, reports)
 }
 
-fn probe_result_to_info(pr: ProbeResult, enabled: bool) -> HarnessInfo {
+/// Which of the engine's apps are on this computer.
+fn installed_apps(
+    id: HarnessId,
+    executable: Option<&Path>,
+    config: &HubConfig,
+    env: &LoginEnv,
+) -> Vec<HarnessApp> {
+    let mut apps = Vec::new();
+    let on_path = harness_binary_name(id)
+        .and_then(|bin| locate_binary(bin, config.manual_harness_path(id), env))
+        .or_else(|| {
+            executable
+                .filter(|_| harness_binary_name(id).is_some())
+                .map(Path::to_path_buf)
+        });
+    if on_path.is_some() && on_path != hub_adapters::desktop_apps::bundled_engine(id) {
+        apps.push(HarnessApp::Cli);
+    }
+    if hub_adapters::desktop_apps::is_installed(id) {
+        apps.push(HarnessApp::Desktop);
+    }
+    apps
+}
+
+fn probe_result_to_info(pr: ProbeResult, config: &HubConfig, env: &LoginEnv) -> HarnessInfo {
     HarnessInfo {
+        apps: installed_apps(pr.id, pr.executable.as_deref(), config, env),
+        source: config.harness_source(pr.id),
         id: pr.id,
         installed: pr.installed,
-        enabled,
+        enabled: config.is_harness_enabled(pr.id),
         version: pr.version,
         untested: if pr.untested { Some(true) } else { None },
         state: pr.state,

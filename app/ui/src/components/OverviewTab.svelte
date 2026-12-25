@@ -13,6 +13,7 @@
   } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
+  import SegmentedControl from './SegmentedControl.svelte';
   import Toggle from './Toggle.svelte';
   import UsageAnalyticsCard from './UsageAnalyticsCard.svelte';
 
@@ -24,6 +25,7 @@
     onRescanEngines,
     onRefreshUsage,
     onToggleEngine,
+    onSetEngineSource,
     onSaveEnginePath,
     onSignIn,
     onGoPair,
@@ -37,6 +39,7 @@
     onRescanEngines: () => void;
     onRefreshUsage?: () => void;
     onToggleEngine: (engine: EngineRowDto, enabled: boolean) => void;
+    onSetEngineSource: (engineId: string, source: string) => void;
     onSaveEnginePath: (engineId: string, path: string) => void;
     onSignIn: (engineId: string, cancel: boolean) => void;
     onGoPair: () => void;
@@ -154,8 +157,16 @@
     return w.label ?? w.kind;
   }
 
+  function fullWindowLabel(w: QuotaWindow): string {
+    return w.label && w.kind !== 'other' ? `${w.label} · ${windowLabel(w)}` : windowLabel(w);
+  }
+
+  function desktopOnly(eng: EngineRowDto): boolean {
+    return !eng.installed && eng.apps.includes('desktop');
+  }
+
   function windowTitle(w: QuotaWindow): string {
-    const head = `${windowLabel(w)} · ${Math.round(w.usedPercent)}%`;
+    const head = `${fullWindowLabel(w)} · ${Math.round(w.usedPercent)}%`;
     return w.resetsAt ? `${head} · ${fmt(dict.quotaResetsAt, { time: formatReset(w.resetsAt) })}` : head;
   }
 
@@ -329,7 +340,7 @@
 
               <div class="engine-meta">
                 {#if !eng.installed}
-                  <span class="subtle">{dict.engineMissing}</span>
+                  <span class="subtle">{desktopOnly(eng) ? dict.engineDesktopOnly : dict.engineMissing}</span>
                 {:else if eng.signedOut}
                   <span class="meta-err truncate">{dict.engineSignedOut}</span>
                 {:else if eng.state === 'error'}
@@ -402,11 +413,50 @@
                     </button>
                   </div>
                 {/if}
+                {#if eng.id === 'agy' && desktopOnly(eng)}
+                  <div class="pi-hint">
+                    <Icon name="shield" size={12} />
+                    <span>{dict.engineAgyDesktopHint}</span>
+                  </div>
+                {/if}
+                {#if qv.kind === 'bars' && eng.quota && eng.quota.windows.length > 2}
+                  <div class="drawer-quota">
+                    {#each eng.quota.windows as w (w.kind + (w.label ?? ''))}
+                      <div class="drawer-quota-row" title={windowTitle(w)}>
+                        <span class="path-label truncate">{fullWindowLabel(w)}</span>
+                        <div class="quota-bar">
+                          <div
+                            class={`quota-fill ${barTone(w.usedPercent)}`}
+                            style={`transform: scaleX(${Math.min(100, Math.max(0, w.usedPercent)) / 100})`}
+                          ></div>
+                        </div>
+                        <span class="quota-pct mono">{Math.round(w.usedPercent)}%</span>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+                {#if eng.apps.length > 1}
+                  <div class="drawer-path">
+                    <span class="path-label">{dict.engineSourceLabel}</span>
+                    <SegmentedControl
+                      options={[
+                        { value: 'cli', label: dict.engineSourceCli },
+                        { value: 'desktop', label: dict.engineSourceDesktop },
+                        { value: 'both', label: dict.engineSourceBoth },
+                      ]}
+                      value={eng.source}
+                      compact={true}
+                      ariaLabel={`${dict.engineSourceLabel} · ${eng.displayName}`}
+                      keyboardSelects={false}
+                      onchange={(v) => onSetEngineSource(eng.id, v)}
+                    />
+                  </div>
+                {/if}
                 <div class="drawer-row">
                   <span class="drawer-label">{dict.engineAllowMobile}</span>
                   <Toggle
                     checked={eng.enabled}
-                    disabled={!eng.installed}
+                    disabled={!eng.installed && !desktopOnly(eng)}
                     ariaLabel={`${dict.engineAllowMobile} · ${eng.displayName}`}
                     onchange={(next) => onToggleEngine(eng, next)}
                   />
@@ -851,6 +901,18 @@
   .drawer-label {
     font-size: var(--fs-body);
     color: var(--text-1);
+  }
+
+  .drawer-quota {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .drawer-quota-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 72px 32px;
+    align-items: center;
+    gap: 8px;
   }
 
   .drawer-path {

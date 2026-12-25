@@ -350,6 +350,7 @@ impl ClaudeAdapter {
             .get(&HarnessId::Claude)
             .map(|p| p.to_string_lossy().into_owned());
         locate_binary("claude", manual.as_deref(), env)
+            .or_else(|| crate::desktop_apps::bundled_engine(HarnessId::Claude))
     }
 
     fn find_session_file(&self, native_id: &str) -> Option<PathBuf> {
@@ -3473,25 +3474,22 @@ fn parse_claude_session_meta_with_defaults(
     let mut summary_title = None;
     let mut first_user_title = None;
     let mut turns = 0u32;
-    let mut head_model: Option<String> = None;
-    let mut head_mode: Option<String> = None;
+    let mut app = None;
 
     for v in &entries {
+        if app.is_none()
+            && let Some(e) = v.get("entrypoint").and_then(Value::as_str)
+        {
+            app = Some(if e.contains("desktop") {
+                hub_proto::HarnessApp::Desktop
+            } else {
+                hub_proto::HarnessApp::Cli
+            });
+        }
         if cwd.is_none()
             && let Some(c) = v.get("cwd").and_then(Value::as_str)
         {
             cwd = Some(PathBuf::from(c));
-        }
-        if let Some(m) = claude_entry_model(v) {
-            head_model = Some(m);
-        }
-        if let Some(pm) = v
-            .get("permissionMode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            head_mode = Some(pm.to_string());
         }
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         if ty == "custom-title"
@@ -3534,13 +3532,14 @@ fn parse_claude_session_meta_with_defaults(
         .unwrap_or(mtime_ms)
         .max(created_at);
 
-    let (mode, norm) = match head_mode.as_deref().or(defaults.mode.as_deref()) {
-        Some(m) => {
-            let (id, n) = map_claude_mode(m);
-            (id.to_string(), n)
-        }
-        None => ("acceptEdits".to_string(), NormMode::AutoEdit),
-    };
+    // A long conversation may have switched model or permission mode since its first lines.
+    let config = claude_session_tail_config(path, defaults).unwrap_or_else(|| SessionConfig {
+        model: None,
+        effort: None,
+        mode: "acceptEdits".to_string(),
+        norm: NormMode::AutoEdit,
+        fast: None,
+    });
 
     Some(NativeSessionMeta {
         native_id,
@@ -3549,27 +3548,47 @@ fn parse_claude_session_meta_with_defaults(
         created_at,
         updated_at,
         turn_count: turns,
-        config: SessionConfig {
-            model: head_model.or_else(|| defaults.model.clone()),
-            effort: defaults.effort.clone(),
-            mode,
-            norm,
-            fast: defaults.fast,
-        },
+        config,
         archived: false,
+        app,
     })
 }
 
 pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult<Vec<Item>> {
-    let mut items = parse_claude_file_to_items(path, native_id, None)?;
-    let sub_items = parse_claude_subagent_items(path, native_id);
-    let mut next_seq = items.last().map(|i| i.seq).unwrap_or(0);
-    for mut it in sub_items {
-        next_seq += 1;
-        it.seq = next_seq;
-        items.push(it);
+    let items = parse_claude_file_to_items(path, native_id, None)?;
+    Ok(merge_subagent_items(
+        items,
+        parse_claude_subagent_items(path, native_id),
+    ))
+}
+
+/// Puts what subagents did where it happened in the conversation. Behind it, the newest page of a
+/// conversation held nothing but old subagent steps.
+fn merge_subagent_items(main: Vec<Item>, sub_items: Vec<Item>) -> Vec<Item> {
+    let mut last_ts = 0;
+    let mut subs: Vec<(i64, Item)> = sub_items
+        .into_iter()
+        .map(|it| {
+            if it.ts > 0 {
+                last_ts = it.ts;
+            }
+            (last_ts, it)
+        })
+        .collect();
+    subs.sort_by_key(|(ts, _)| *ts);
+    let mut subs = subs.into_iter().peekable();
+    let mut out: Vec<Item> = Vec::with_capacity(main.len() + subs.len());
+    for it in main {
+        while let Some((_, sub)) = subs.next_if(|(ts, _)| !out.is_empty() && it.ts > *ts) {
+            out.push(sub);
+        }
+        out.push(it);
     }
-    Ok(items)
+    out.extend(subs.map(|(_, sub)| sub));
+    for (seq, it) in (1u64..).zip(out.iter_mut()) {
+        it.seq = seq;
+    }
+    out
 }
 
 fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Item> {
@@ -4210,6 +4229,53 @@ pub(crate) fn make_uuid_v4() -> String {
 
 #[cfg(test)]
 mod session_time_tests {
+    use super::*;
+
+    fn step(id: &str, ts: i64, turn: &str, agent: Option<&str>) -> Item {
+        let mut it: Item = serde_json::from_value(json!({
+            "id": id, "turn": turn, "seq": 0, "ts": ts, "status": "done", "kind": "assistant", "text": id
+        }))
+        .unwrap();
+        it.agent = agent.map(ToString::to_string);
+        it
+    }
+
+    #[test]
+    fn subagent_steps_sit_where_they_happened() {
+        let main = vec![
+            step("ask", 10, "turn_1", None),
+            step("start", 20, "turn_1", None),
+            step("later", 90, "turn_2", None),
+        ];
+        let subs = vec![
+            step("b1", 40, "turn_1", Some("b")),
+            step("b2", 0, "turn_1", Some("b")),
+            step("a1", 30, "turn_1", Some("a")),
+            step("c1", 95, "turn_1", Some("c")),
+        ];
+        let out = merge_subagent_items(main, subs);
+        let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["ask", "start", "a1", "b1", "b2", "later", "c1"]);
+        assert!(out.iter().map(|i| i.seq).eq(1..=7));
+    }
+
+    #[test]
+    fn a_listed_session_shows_the_model_and_app_it_uses_now() {
+        let dir = std::env::temp_dir().join(format!("rdhub-claude-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("21111111-2222-3333-4444-555555555555.jsonl");
+        let line = |model: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"entrypoint\":\"claude-desktop\",\"timestamp\":\"2026-11-27T12:00:05.000Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"{model}\",\"content\":[]}}}}\n"
+            )
+        };
+        std::fs::write(&p, line("claude-fable-5-2") + &line("claude-opus-5-6")).unwrap();
+        let meta = parse_claude_session_meta(&p).unwrap();
+        assert_eq!(meta.config.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(meta.app, Some(hub_proto::HarnessApp::Desktop));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bookkeeping_tail_does_not_bump_updated_at() {
         let dir = std::env::temp_dir().join(format!("rdhub-claude-ts-{}", std::process::id()));

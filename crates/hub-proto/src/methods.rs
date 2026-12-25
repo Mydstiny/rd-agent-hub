@@ -7,8 +7,8 @@ use crate::errors::ErrorBody;
 use crate::events::EventKind;
 use crate::models::{
     ApprovalOption, BgState, BlobRef, Checkpoint, DeviceRole, EnvState, FsEntry, GitPr, GitState,
-    HarnessId, HarnessInfo, HubInfo, Item, ModelInfo, NormMode, Project, ProtocolRange,
-    QuestionAnswer, Quota, SessionConfig, SessionControl, SessionSummary, Turn,
+    HarnessId, HarnessInfo, HarnessSource, HubInfo, Item, ModelInfo, NormMode, Project,
+    ProtocolRange, QuestionAnswer, Quota, SessionConfig, SessionControl, SessionSummary, Turn,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -40,6 +40,10 @@ pub enum MethodName {
     HubState,
     #[serde(rename = "hub.setCap")]
     HubSetCap,
+    #[serde(rename = "harness.setSource")]
+    HarnessSetSource,
+    #[serde(rename = "session.openInApp")]
+    SessionOpenInApp,
     #[serde(rename = "op.read")]
     OpRead,
     #[serde(rename = "device.renew")]
@@ -144,6 +148,8 @@ impl MethodName {
         "blob.begin",
         "hub.state",
         "hub.setCap",
+        "harness.setSource",
+        "session.openInApp",
         "op.read",
         "device.renew",
         "device.rename",
@@ -198,6 +204,8 @@ impl MethodName {
             self,
             Self::BlobBegin
                 | Self::HubSetCap
+                | Self::HarnessSetSource
+                | Self::SessionOpenInApp
                 | Self::DeviceRenew
                 | Self::DeviceRename
                 | Self::SessionCreate
@@ -424,6 +432,20 @@ pub struct HarnessModelsParams {
 #[serde(rename_all = "camelCase")]
 pub struct HarnessModelsResult {
     pub models: Vec<ModelInfo>,
+}
+
+/// `harness.setSource`: whose conversations of an engine are listed on this computer.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSetSourceParams {
+    pub harness: HarnessId,
+    pub source: HarnessSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSetSourceResult {
+    pub harness: HarnessInfo,
 }
 
 /// `hub.setCap` params: the new global permission cap for the computer (persisted to

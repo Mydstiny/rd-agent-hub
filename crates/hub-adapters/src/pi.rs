@@ -852,7 +852,7 @@ impl HarnessAdapter for PiAdapter {
                 usage: None,
                 state: QuotaState::Unavailable,
                 limited: None,
-                reason: None,
+                reason: Some("api_billed".to_string()),
             },
         })
     }
@@ -1375,6 +1375,7 @@ impl LiveSession for PiSession {
             turn_count: self.turn_index.load(Ordering::SeqCst) as u32,
             config: self.config.clone(),
             archived: false,
+            app: Some(hub_proto::HarnessApp::Cli),
         })
     }
 
@@ -2361,6 +2362,7 @@ fn parse_pi_session_meta(path: &Path) -> Option<NativeSessionMeta> {
             fast: None,
         },
         archived: false,
+        app: Some(hub_proto::HarnessApp::Cli),
     })
 }
 

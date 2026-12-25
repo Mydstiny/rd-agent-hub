@@ -5,8 +5,8 @@ use hub_core::{
     ApprovedBinding, HubRuntime, MdnsAdvertiser, PendingTextBinding, PermissionState, StorageStats,
 };
 use hub_proto::{
-    DeviceKind, DeviceRole, HarnessErrorCode, HarnessId, HarnessState, NormMode, PairAddress,
-    QueueMode, Quota, SessionStatus,
+    DeviceKind, DeviceRole, HarnessApp, HarnessErrorCode, HarnessId, HarnessSource, HarnessState,
+    NormMode, PairAddress, QueueMode, Quota, SessionStatus,
 };
 use qrcode::{Color, QrCode};
 use serde::Serialize;
@@ -37,6 +37,10 @@ pub struct EngineRowDto {
     pub id: String,
     pub display_name: String,
     pub installed: bool,
+    /// Which of its apps are here: command line, desktop app.
+    pub apps: Vec<HarnessApp>,
+    /// Whose conversations devices see.
+    pub source: HarnessSource,
     pub enabled: bool,
     pub version: Option<String>,
     pub untested: bool,
@@ -422,6 +426,12 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
                 id: engine_id_str(rep.id).to_string(),
                 display_name: engine_display_name(rep.id).to_string(),
                 installed: rep.installed,
+                apps: infos
+                    .iter()
+                    .find(|h| h.id == rep.id)
+                    .map(|h| h.apps.clone())
+                    .unwrap_or_default(),
+                source: cfg.harness_source(rep.id),
                 enabled: rep.enabled,
                 version: rep.version,
                 untested: rep.untested,
@@ -1062,6 +1072,24 @@ pub fn set_harness_enabled(
     state
         .runtime
         .set_harness_enabled(hid, enabled)
+        .map_err(|e| e.to_string())?;
+    emit_state_changed(&app);
+    Ok(())
+}
+
+/// Whose conversations of an engine devices see: its command line, its desktop app, or both.
+#[tauri::command]
+pub async fn set_harness_source(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    id: String,
+    source: HarnessSource,
+) -> Result<(), String> {
+    let hid = parse_engine_id(&id)?;
+    state
+        .runtime
+        .set_harness_source(hid, source)
+        .await
         .map_err(|e| e.to_string())?;
     emit_state_changed(&app);
     Ok(())

@@ -587,6 +587,8 @@
               onRefreshUsage={() => runAction('usage', () => ipc.refreshUsageStats())}
               onToggleEngine={(eng: EngineRowDto, enabled: boolean) =>
                 runAction(`eng-${eng.id}`, () => ipc.setEngineEnabled(eng.id, enabled))}
+              onSetEngineSource={(id: string, source: string) =>
+                runAction(`source-${id}`, () => ipc.setEngineSource(id, source))}
               onSaveEnginePath={(id: string, path: string) =>
                 runAction(`path-${id}`, () => ipc.setEnginePath(id, path))}
               onSignIn={(id: string, cancel: boolean) => void signIn(id, cancel)}

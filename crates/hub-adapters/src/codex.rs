@@ -443,6 +443,7 @@ impl CodexAdapter {
             .get(&HarnessId::Codex)
             .map(|p| p.to_string_lossy().into_owned());
         locate_binary("codex", manual.as_deref(), env)
+            .or_else(|| crate::desktop_apps::bundled_engine(HarnessId::Codex))
     }
 
     /// Whether another Codex (terminal, editor, desktop app) runs a turn in this thread.
@@ -1852,6 +1853,7 @@ impl LiveSession for CodexSession {
             turn_count: self.route.turn_index.load(Ordering::SeqCst) as u32,
             config: self.config.clone(),
             archived: false,
+            app: None,
         })
     }
 
@@ -3409,7 +3411,23 @@ fn parse_codex_thread_meta(
             .unwrap_or(0),
         config,
         archived: false,
+        app: codex_thread_app(entry),
     })
+}
+
+/// The app a thread was started in. Codex Desktop signs its records; the editor extension and the desktop app share
+/// the `vscode` source.
+fn codex_thread_app(meta: &Value) -> Option<hub_proto::HarnessApp> {
+    use hub_proto::HarnessApp::{Cli, Desktop};
+    let text = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or("");
+    if text("originator").contains("Desktop") {
+        return Some(Desktop);
+    }
+    match text("source") {
+        "vscode" | "appServer" => Some(Desktop),
+        "cli" | "exec" => Some(Cli),
+        _ => None,
+    }
 }
 
 fn parse_codex_rollout_meta(path: &Path) -> Option<NativeSessionMeta> {
@@ -3493,6 +3511,7 @@ fn parse_codex_rollout_head(
     let mut turns = 0u32;
     let mut head_config: Option<SessionConfig> = None;
     let mut subagent = false;
+    let mut app = None;
 
     for v in &lines {
         match v.get("type").and_then(Value::as_str) {
@@ -3505,6 +3524,7 @@ fn parse_codex_rollout_head(
                     cwd = Some(PathBuf::from(c));
                 }
                 subagent |= codex_thread_is_subagent(p);
+                app = codex_thread_app(p).or(app);
             }
             Some("turn_context") => {
                 if let Some(p) = v.get("payload") {
@@ -3565,6 +3585,7 @@ fn parse_codex_rollout_head(
             turn_count: turns,
             config,
             archived: false,
+            app,
         },
         subagent,
     })

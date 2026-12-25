@@ -73,6 +73,8 @@ export const ipc = {
   checkFirewallStatus: () => call<FirewallStatusDto>('check_firewall_status'),
   setEngineEnabled: (id: string, enabled: boolean) =>
     call<void>('set_harness_enabled', { id, enabled }),
+  setEngineSource: (id: string, source: string) =>
+    call<void>('set_harness_source', { id, source }),
   setEnginePath: (id: string, path: string) => call<void>('set_harness_path', { id, path }),
   /** Resolves when the sign-in finished or was cancelled; `cancel` stops the one in progress. */
   harnessSignIn: (id: string, cancel = false) => call<void>('harness_sign_in', { id, cancel }),

@@ -191,6 +191,7 @@ impl HarnessAdapter for EchoAdapter {
             turn_count: 0,
             config: config.clone(),
             archived: false,
+            app: None,
         };
         self.sessions.lock().unwrap().push(meta);
 
@@ -545,6 +546,7 @@ impl LiveSession for EchoSession {
             turn_count: self.turn_counter.load(Ordering::SeqCst) as u32,
             config: self.config.clone(),
             archived: false,
+            app: None,
         };
         self.sessions_store.lock().unwrap().push(meta.clone());
         Ok(meta)
