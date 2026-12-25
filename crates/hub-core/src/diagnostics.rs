@@ -13,6 +13,8 @@ use std::path::Path;
 const MAX_DIAGNOSTIC_LOG_FILES: usize = 3;
 const MAX_LOG_FILE_EXCERPT_BYTES: usize = 256 * 1024;
 const UNREFERENCED_BLOB_TTL_MS: i64 = 3600 * 1000;
+const BLOB_SWEEP_KEY: &str = "blob_sweep_at";
+const BLOB_SWEEP_INTERVAL_MS: i64 = 24 * 3600 * 1000;
 const ARCHIVED_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,18 +372,52 @@ impl HubRuntime {
     }
 
     /// Removes unreferenced blobs older than 1 hour and archived-session exclusive blobs
-    /// older than 30 days from disk and SQLite (02-protocol.md section 9).
+    /// older than 30 days from disk and SQLite (02-protocol.md section 9). Reads every item body:
+    /// call it from a blocking thread. The maintenance loop uses [`HubRuntime::sweep_blobs`].
     pub fn cleanup_unused_blobs(&self) -> HubResult<usize> {
         let now = now_ms();
-        let unref_cutoff = now.saturating_sub(UNREFERENCED_BLOB_TTL_MS);
-        let mut ids = self.db.delete_stale_unreferenced_blobs(unref_cutoff)?;
-        let archived_cutoff = now.saturating_sub(ARCHIVED_RETENTION_MS);
-        let archived_ids = self.db.delete_archived_exclusive_blobs(archived_cutoff)?;
-        ids.extend(archived_ids);
-        for id in &ids {
-            let _ = fs::remove_file(self.blobs.blob_path(id));
-        }
+        // Recorded before the work: a sweep that keeps failing must not retry every minute.
+        self.db.set_meta(BLOB_SWEEP_KEY, &now.to_string())?;
+        let mut ids = self
+            .db
+            .delete_stale_unreferenced_blobs(now.saturating_sub(UNREFERENCED_BLOB_TTL_MS))?;
+        ids.extend(
+            self.db
+                .delete_archived_exclusive_blobs(now.saturating_sub(ARCHIVED_RETENTION_MS))?,
+        );
+        self.remove_blob_files(&ids)?;
         Ok(ids.len())
+    }
+
+    /// What the maintenance loop runs every minute: expired uploads each time, the rest of
+    /// [`HubRuntime::cleanup_unused_blobs`] once a day. Returns whether the daily part ran.
+    pub fn sweep_blobs(&self) -> HubResult<bool> {
+        let now = now_ms();
+        let last = self
+            .db
+            .get_meta(BLOB_SWEEP_KEY)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        // `abs`: a clock that was set back must not stop the sweep for good.
+        if (now - last).abs() >= BLOB_SWEEP_INTERVAL_MS {
+            self.cleanup_unused_blobs()?;
+            return Ok(true);
+        }
+        let ids = self
+            .db
+            .delete_stale_unreferenced_blobs(now.saturating_sub(UNREFERENCED_BLOB_TTL_MS))?;
+        self.remove_blob_files(&ids)?;
+        Ok(false)
+    }
+
+    fn remove_blob_files(&self, ids: &[String]) -> HubResult<()> {
+        for id in ids {
+            // Stored again in the meantime: the file is in use.
+            if self.db.get_blob(id)?.is_none() {
+                let _ = fs::remove_file(self.blobs.blob_path(id));
+            }
+        }
+        Ok(())
     }
 
     /// Removes checkpoints older than 30 days from SQLite and their git refs.

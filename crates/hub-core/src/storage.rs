@@ -17,6 +17,11 @@ pub const EVENT_RETENTION_MAX_AGE_MS: i64 = 48 * 3600 * 1000;
 pub const EVENT_RETENTION_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const RECEIPT_RETENTION_MAX_AGE_MS: i64 = 24 * 3600 * 1000;
 pub const RECEIPT_RETENTION_MAX_PER_DEVICE: usize = 5_000;
+/// `last_error` of a queue head that waits because the turn before it failed.
+pub const QUEUE_HELD_ERROR: &str = "PREVIOUS_TURN_FAILED";
+const DRAIN_PENDING_PREFIX: &str = "desktop_drain:";
+/// Item bodies read per step while looking for blob references.
+const BLOB_SCAN_BATCH: i64 = 200;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -356,6 +361,7 @@ impl Database {
         let now = now_ms();
         let mut count = 0usize;
         for (sid, summary_json) in rows {
+            settle_open_items(&tx, &sid)?;
             if let Ok(mut summary) = serde_json::from_str::<SessionSummary>(&summary_json) {
                 if summary.control == SessionControl::Managed {
                     summary.control = SessionControl::Resumable;
@@ -368,6 +374,7 @@ impl Database {
                 ) {
                     summary.status = SessionStatus::Idle;
                     summary.status_since = now;
+                    hold_queue(&tx, &sid)?;
                 }
                 summary.live = None;
                 summary.pending = SessionPending::default();
@@ -430,6 +437,12 @@ impl Database {
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?;
         Ok(val)
+    }
+
+    pub fn delete_meta(&self, key: &str) -> HubResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> HubResult<()> {
@@ -1024,10 +1037,13 @@ pub struct SessionSnapshot {
     pub seq: u64,
 }
 
+/// Turns of a session, oldest first. Adapters used to restart their numbering with every process, so stored
+/// `idx` values can repeat: the order is `(started_at, rowid)` and a repeated index is lifted above the one
+/// before it, which leaves correctly numbered sessions unchanged.
 fn query_turns(conn: &Connection, sid: &str) -> HubResult<Vec<Turn>> {
     let mut stmt = conn.prepare(
         "SELECT id, idx, started_at, ended_at, status, checkpoint
-         FROM turns WHERE sid = ?1 ORDER BY idx ASC",
+         FROM turns WHERE sid = ?1 ORDER BY started_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map([sid], |r| {
         let status_s: String = r.get(4)?;
@@ -1040,9 +1056,13 @@ fn query_turns(conn: &Connection, sid: &str) -> HubResult<Vec<Turn>> {
             checkpoint: r.get(5)?,
         })
     })?;
-    let mut out = Vec::new();
+    let mut out: Vec<Turn> = Vec::new();
     for r in rows {
-        out.push(r?);
+        let mut turn = r?;
+        if let Some(prev) = out.last() {
+            turn.index = turn.index.max(prev.index + 1);
+        }
+        out.push(turn);
     }
     Ok(out)
 }
@@ -1190,27 +1210,22 @@ impl Database {
     }
 
     pub fn list_turns(&self, sid: &str) -> HubResult<Vec<Turn>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, idx, started_at, ended_at, status, checkpoint
-             FROM turns WHERE sid = ?1 ORDER BY idx ASC",
-        )?;
-        let rows = stmt.query_map([sid], |r| {
-            let status_s: String = r.get(4)?;
-            Ok(Turn {
-                id: r.get(0)?,
-                index: r.get::<_, i64>(1)? as u32,
-                started_at: r.get(2)?,
-                ended_at: r.get(3)?,
-                status: decode_turn_status(&status_s),
-                checkpoint: r.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        query_turns(&self.conn.lock().unwrap(), sid)
+    }
+
+    /// Stores `turn`, numbering it after every turn the session already has (the index an adapter reports
+    /// restarts with its process). A turn that is already stored keeps its index. Returns the index used.
+    pub fn insert_turn_numbered(&self, sid: &str, turn: &mut Turn) -> HubResult<u32> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let turns = query_turns(&conn, sid)?;
+            turn.index = match turns.iter().find(|t| t.id == turn.id) {
+                Some(known) => known.index,
+                None => turns.last().map_or(1, |t| t.index + 1),
+            };
         }
-        Ok(out)
+        self.upsert_turn(sid, turn)?;
+        Ok(turn.index)
     }
 
     pub fn upsert_item(&self, sid: &str, item: &Item) -> HubResult<()> {
@@ -1598,6 +1613,51 @@ impl Database {
             }
         }
         Ok(n > 0)
+    }
+
+    /// The queue stops because the turn before it failed: its head says so (`failed`,
+    /// [`QUEUE_HELD_ERROR`]) until the user acts or a later turn completes. Returns whether a row changed.
+    pub fn hold_queue_after_failed_turn(&self, sid: &str) -> HubResult<bool> {
+        hold_queue(&self.conn.lock().unwrap(), sid)
+    }
+
+    /// Undoes [`Database::hold_queue_after_failed_turn`].
+    pub fn resume_held_queue(&self, sid: &str) -> HubResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE queue SET state = 'queued', last_error = NULL
+             WHERE sid = ?1 AND state = 'failed' AND last_error = ?2",
+            params![sid, QUEUE_HELD_ERROR],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remembers (across restarts) that `sid` has messages waiting for its desktop turn to end.
+    pub fn set_desktop_drain_pending(&self, sid: &str) -> HubResult<()> {
+        self.set_meta(&format!("{DRAIN_PENDING_PREFIX}{sid}"), "1")
+    }
+
+    pub fn clear_desktop_drain_pending(&self, sid: &str) -> HubResult<()> {
+        self.delete_meta(&format!("{DRAIN_PENDING_PREFIX}{sid}"))
+    }
+
+    /// Sessions whose queue is waiting for the desktop: marked ones, and external sessions with a queue
+    /// written by an older Hub.
+    pub fn desktop_drain_pending(&self) -> HubResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT substr(key, {}) FROM meta WHERE key GLOB '{DRAIN_PENDING_PREFIX}*'
+             UNION
+             SELECT q.sid FROM queue q JOIN sessions s ON s.sid = q.sid
+              WHERE s.control = 'external' AND s.archived = 0 AND q.state = 'queued'",
+            DRAIN_PENDING_PREFIX.len() + 1
+        ))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn count_queue(&self, sid: &str) -> HubResult<u32> {
@@ -2277,24 +2337,37 @@ impl Database {
     pub fn delete_turns_and_items_from(&self, sid: &str, turn_id: &str) -> HubResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let target_idx: Option<i64> = tx
+        let target: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT idx FROM turns WHERE sid = ?1 AND id = ?2",
+                "SELECT started_at, rowid FROM turns WHERE sid = ?1 AND id = ?2",
                 params![sid, turn_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(idx) = target_idx {
+        if let Some((started_at, rowid)) = target {
+            let first_seq: Option<i64> = tx.query_row(
+                "SELECT MIN(seq) FROM items WHERE sid = ?1 AND turn = ?2",
+                params![sid, turn_id],
+                |r| r.get(0),
+            )?;
             tx.execute(
                 "DELETE FROM items WHERE sid = ?1 AND turn IN (
-                    SELECT id FROM turns WHERE sid = ?1 AND idx >= ?2
+                    SELECT id FROM turns WHERE sid = ?1 AND (started_at, rowid) >= (?2, ?3)
                  )",
-                params![sid, idx],
+                params![sid, started_at, rowid],
             )?;
             tx.execute(
-                "DELETE FROM turns WHERE sid = ?1 AND idx >= ?2",
-                params![sid, idx],
+                "DELETE FROM turns WHERE sid = ?1 AND (started_at, rowid) >= (?2, ?3)",
+                params![sid, started_at, rowid],
             )?;
+            // Work done on the computer after that point belongs to no Hub turn.
+            if let Some(first_seq) = first_seq {
+                tx.execute(
+                    "DELETE FROM items WHERE sid = ?1 AND seq >= ?2 AND kind != 'notice'
+                       AND turn NOT IN (SELECT id FROM turns WHERE sid = ?1)",
+                    params![sid, first_seq],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -2314,6 +2387,9 @@ impl Database {
                 ids.push(r?);
             }
         }
+        // An attachment is only counted once its message is handed to the engine; until then the queue
+        // entry is the reference.
+        drop_queued_blobs(&tx, &mut ids)?;
         for id in &ids {
             tx.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
         }
@@ -2323,48 +2399,86 @@ impl Database {
 
     /// Deletes blobs older than `older_than_ms` (e.g. 30 days) that are NOT referenced by any
     /// active (non-archived) or recently archived session's items (P2-01).
+    ///
+    /// Reads every live item body, so it is for a daily background run on a blocking thread. Bodies are read
+    /// in small batches through a read-only connection of its own and never kept, so nothing else waits for it.
     pub fn delete_archived_exclusive_blobs(&self, older_than_ms: i64) -> HubResult<Vec<String>> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let candidate_ids: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM blobs WHERE created_at < ?1")?;
-            let rows = stmt.query_map([older_than_ms], |r| r.get::<_, String>(0))?;
-            let mut out = Vec::new();
+        let mut candidates: std::collections::HashMap<String, i64> = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare("SELECT id, ref_count FROM blobs WHERE created_at < ?1")?;
+            let rows = stmt.query_map([older_than_ms], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut out = std::collections::HashMap::new();
             for r in rows {
-                out.push(r?);
+                let (id, refs): (String, i64) = r?;
+                // Only content hashes can be looked for below; leave anything else alone.
+                if crate::blobs::is_valid_sha256_hex(&id) {
+                    out.insert(id, refs);
+                }
             }
             out
         };
-        if candidate_ids.is_empty() {
+        let own = {
+            let conn = self.read_conn();
+            conn.path().map(Path::new).and_then(open_reader_connection)
+        }
+        .map(Mutex::new);
+        let mut after = 0i64;
+        while !candidates.is_empty() {
+            let conn = match &own {
+                Some(own) => own.lock().unwrap(),
+                None => self.read_conn(),
+            };
+            // CROSS JOIN keeps `items` as the outer loop, so each batch continues at `rowid`.
+            let mut stmt = conn.prepare_cached(
+                "SELECT i.rowid, i.body_json
+                 FROM items i CROSS JOIN sessions s ON s.sid = i.sid
+                 WHERE i.rowid > ?1 AND (s.archived = 0 OR s.updated_at >= ?2)
+                 ORDER BY i.rowid LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![after, older_than_ms, BLOB_SCAN_BATCH])?;
+            let mut n = 0;
+            while let Some(row) = rows.next()? {
+                n += 1;
+                after = row.get(0)?;
+                let body = row.get_ref(1)?.as_bytes().unwrap_or_default();
+                forget_referenced_blobs(body, &mut candidates);
+            }
+            if n < BLOB_SCAN_BATCH {
+                break;
+            }
+        }
+        if candidates.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Collect body_json of all items belonging to non-archived or recently-updated sessions.
-        let active_bodies: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT i.body_json
-                 FROM items i
-                 JOIN sessions s ON s.sid = i.sid
-                 WHERE s.archived = 0 OR s.updated_at >= ?1",
-            )?;
-            let rows = stmt.query_map([older_than_ms], |r| r.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            out
-        };
-
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut ids: Vec<String> = candidates.keys().cloned().collect();
+        drop_queued_blobs(&tx, &mut ids)?;
         let mut deleted = Vec::new();
-        for id in candidate_ids {
-            let still_referenced = active_bodies.iter().any(|body| body.contains(&id));
-            if !still_referenced {
-                tx.execute("DELETE FROM blobs WHERE id = ?1", [&id])?;
+        for id in ids {
+            // Used again while the scan ran: a new use refreshes `created_at` or raises `ref_count`.
+            let n = tx.execute(
+                "DELETE FROM blobs WHERE id = ?1 AND created_at < ?2 AND ref_count = ?3",
+                params![id, older_than_ms, candidates[&id]],
+            )?;
+            if n > 0 {
                 deleted.push(id);
             }
         }
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// Marks a stored blob as used now, so a cleanup that is running does not take it.
+    pub fn touch_blob(&self, id: &str) -> HubResult<()> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE blobs SET created_at = ?2 WHERE id = ?1 AND created_at < ?3",
+            params![id, now, now - 24 * 3600 * 1000],
+        )?;
+        Ok(())
     }
 
     pub fn table_row_counts(&self) -> HubResult<std::collections::BTreeMap<String, usize>> {
@@ -2615,6 +2729,114 @@ fn decode_text_protocol(s: &str) -> hub_proto::TextHelperProtocol {
         "moonlight" => hub_proto::TextHelperProtocol::Moonlight,
         _ => hub_proto::TextHelperProtocol::Rustdesk,
     }
+}
+
+/// Takes out of `candidates` every blob id that `body` mentions.
+fn forget_referenced_blobs(body: &[u8], candidates: &mut std::collections::HashMap<String, i64>) {
+    const ID_LEN: usize = 64;
+    let mut run = 0usize;
+    for (i, b) in body.iter().enumerate() {
+        if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            run = 0;
+            continue;
+        }
+        run += 1;
+        if run >= ID_LEN
+            && let Ok(id) = std::str::from_utf8(&body[i + 1 - ID_LEN..=i])
+        {
+            candidates.remove(id);
+        }
+    }
+}
+
+/// Drops from `ids` the blobs attached to messages that are still in a queue.
+fn drop_queued_blobs(conn: &Connection, ids: &mut Vec<String>) -> HubResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("SELECT input_json FROM queue")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let input = row?;
+        ids.retain(|id| !input.contains(id.as_str()));
+    }
+    Ok(())
+}
+
+fn hold_queue(conn: &Connection, sid: &str) -> HubResult<bool> {
+    let n = conn.execute(
+        "UPDATE queue SET state = 'failed', last_error = ?2
+         WHERE state = 'queued' AND rowid = (
+             SELECT rowid FROM queue WHERE sid = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1)",
+        params![sid, QUEUE_HELD_ERROR],
+    )?;
+    Ok(n > 0)
+}
+
+/// Ends an item nothing will finish any more. Requests nobody can answer become `cancelled`, everything else
+/// takes `status`; `partial` is streamed text that was never stored. Returns `false` when it was not open.
+pub(crate) fn settle_open_item(
+    item: &mut Item,
+    status: hub_proto::ItemStatus,
+    partial: Option<String>,
+) -> bool {
+    use hub_proto::{ApprovalState, ItemPayload, ItemStatus, QuestionState, SubagentState};
+    if item.status != ItemStatus::Running {
+        return false;
+    }
+    item.status = status;
+    match &mut item.payload {
+        ItemPayload::Approval { state, .. } => {
+            item.status = ItemStatus::Done;
+            if *state == ApprovalState::Pending {
+                *state = ApprovalState::Cancelled;
+            }
+        }
+        ItemPayload::Question { state, .. } => {
+            item.status = ItemStatus::Done;
+            if *state == QuestionState::Pending {
+                *state = QuestionState::Cancelled;
+            }
+        }
+        ItemPayload::Subagent { state, .. } if *state == SubagentState::Running => {
+            *state = SubagentState::Cancelled;
+        }
+        ItemPayload::Assistant { text } | ItemPayload::Reasoning { text } => {
+            if let Some(partial) = partial.filter(|p| p.len() > text.len()) {
+                *text = partial;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn settle_open_items(conn: &Connection, sid: &str) -> HubResult<Vec<Item>> {
+    let bodies: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT body_json FROM items WHERE sid = ?1 AND status = 'running'")?;
+        let rows = stmt.query_map([sid], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut settled = Vec::new();
+    for body in bodies {
+        let Ok(mut item) = serde_json::from_str::<Item>(&body) else {
+            continue;
+        };
+        if settle_open_item(&mut item, hub_proto::ItemStatus::Cancelled, None) {
+            conn.execute(
+                "UPDATE items SET status = ?1, body_json = ?2 WHERE id = ?3 AND sid = ?4",
+                params![
+                    encode_item_status(item.status),
+                    serde_json::to_string(&item)?,
+                    item.id,
+                    sid
+                ],
+            )?;
+            settled.push(item);
+        }
+    }
+    Ok(settled)
 }
 
 /// Opens the secondary read-only connection used by [`Database::read_conn`]. Failure is not

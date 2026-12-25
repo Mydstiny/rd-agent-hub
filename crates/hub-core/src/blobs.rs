@@ -242,6 +242,7 @@ impl BlobStore {
     /// gets. This moves one onto disk; `true` when the blob is in the store afterwards.
     pub fn adopt_tool_image(&self, db: &Database, id: &str) -> bool {
         if matches!(db.get_blob(id), Ok(Some(_))) {
+            let _ = db.touch_blob(id);
             return true;
         }
         let Some(spooled) = hub_adapters::tool_results::take_spooled_tool_image(id) else {
