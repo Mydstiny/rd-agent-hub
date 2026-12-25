@@ -1484,6 +1484,31 @@ async fn h08_attached_files_reach_the_engine_and_the_message_stays_as_written() 
 }
 
 #[tokio::test]
+async fn an_unnamed_session_is_named_after_its_first_message() {
+    let f = start_fixture("untitled", true).await;
+    let created = f
+        .rpc(
+            MethodName::SessionCreate,
+            json!({ "harness": HarnessId::Codex, "root": f.root, "path": "demo" }),
+            "op_untitled_new",
+        )
+        .await
+        .unwrap();
+    let sid = created["sid"].as_str().unwrap().to_string();
+    let title = |f: &Fixture| f.rt.db.get_session(&sid).unwrap().unwrap().summary.title;
+    assert_eq!(title(&f), "");
+    f.rpc(
+        MethodName::TurnSend,
+        json!({ "sid": sid, "input": { "text": "\n  fix the login page  \nplease" }, "when": "now" }),
+        "op_untitled_send",
+    )
+    .await
+    .unwrap();
+    f.wait_until("named", |f| title(f) == "fix the login page")
+        .await;
+}
+
+#[tokio::test]
 async fn h09_requests_of_a_finished_turn_are_cancelled() {
     let f = start_fixture("h09", true).await;
     f.start_running_turn("op_h09").await;

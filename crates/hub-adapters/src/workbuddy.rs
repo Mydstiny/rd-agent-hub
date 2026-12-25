@@ -359,7 +359,14 @@ impl WorkBuddyAdapter {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let models: Vec<ModelInfo> = raw.iter().filter_map(parse_model).collect();
+        // The app's own default leads: clients start new sessions with the first model of the list.
+        let is_default = |m: &&Value| m.get("isDefault").and_then(Value::as_bool) == Some(true);
+        let models: Vec<ModelInfo> = raw
+            .iter()
+            .filter(is_default)
+            .chain(raw.iter().filter(|m| !is_default(m)))
+            .filter_map(parse_model)
+            .collect();
         if models.is_empty() {
             return;
         }

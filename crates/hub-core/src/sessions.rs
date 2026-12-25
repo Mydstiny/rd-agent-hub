@@ -79,6 +79,16 @@ pub(crate) struct ManagedSession {
     pub turn_done_notify: Notify,
 }
 
+/// The first line of a message with something on it, short enough for a list row.
+fn title_from_message(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    truncate_chars(line, 60)
+}
+
 /// How long an idle session with background work (a dev server, a build) is kept open.
 const BACKGROUND_WORK_GRACE: Duration = Duration::from_secs(6 * 3600);
 
@@ -3078,6 +3088,10 @@ impl HubRuntime {
             }
             st.dispatching = true;
             st.interrupted_preserves_queue = false;
+            // Named after its first message until the engine gives it a title (some never do over this protocol).
+            if st.summary.title.trim().is_empty() {
+                st.summary.title = title_from_message(&input.shown);
+            }
             st.summary.status = SessionStatus::Running;
             st.summary.status_since = now_ms();
             st.last_activity = Instant::now();
