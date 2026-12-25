@@ -79,6 +79,9 @@ pub(crate) struct ManagedSession {
     pub turn_done_notify: Notify,
 }
 
+/// How long an idle session with background work (a dev server, a build) is kept open.
+const BACKGROUND_WORK_GRACE: Duration = Duration::from_secs(6 * 3600);
+
 impl ManagedSession {
     /// Cleanly closes the underlying `LiveSession`: optionally sends `interrupt()` and waits
     /// up to 5s for an active turn to finish before taking ownership and awaiting `close()`.
@@ -263,7 +266,13 @@ impl HubRuntime {
                         || st.summary.status == SessionStatus::Error)
                         && !st.dispatching
                         && st.current_turn_id.is_none();
-                    if is_idle && st.last_activity.elapsed() >= idle_for {
+                    // Closing the session ends what it left running in the background: wait for that, within reason.
+                    let limit = if st.last_bg.terminals.is_empty() {
+                        idle_for
+                    } else {
+                        idle_for.max(BACKGROUND_WORK_GRACE)
+                    };
+                    if is_idle && st.last_activity.elapsed() >= limit {
                         Some(sid.clone())
                     } else {
                         None
@@ -4225,7 +4234,9 @@ impl HubRuntime {
                                 || st.summary.status == SessionStatus::Error)
                                 && !st.dispatching
                             {
-                                Some((sid.clone(), st.last_activity))
+                                // One with background work goes only when nothing else can.
+                                let working = !st.last_bg.terminals.is_empty();
+                                Some((sid.clone(), (working, st.last_activity)))
                             } else {
                                 None
                             }
@@ -4276,7 +4287,8 @@ impl HubRuntime {
                         || st.summary.status == SessionStatus::Error)
                         && !st.dispatching
                     {
-                        Some((sid.clone(), st.last_activity))
+                        let working = !st.last_bg.terminals.is_empty();
+                        Some((sid.clone(), (working, st.last_activity)))
                     } else {
                         None
                     }
