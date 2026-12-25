@@ -3337,6 +3337,12 @@ impl HubRuntime {
                 };
 
                 match ev {
+                    AdapterEvent::Exited { reason } => {
+                        tracing::warn!(sid = %managed.sid, ?reason, "harness process behind the session exited");
+                        flush_all_deltas(&rt, &managed.sid, &mut pending_deltas);
+                        rt.handle_unexpected_session_eof(&managed).await;
+                        break;
+                    }
                     AdapterEvent::ItemDelta { id, off, text } => {
                         {
                             let mut st = managed.state.lock().unwrap();
@@ -4131,7 +4137,8 @@ impl HubRuntime {
                 }
                 let _ = self.emit_notice_item(&sid, &turn_id, level, code, data);
             }
-            AdapterEvent::ItemDelta { .. } => {}
+            // Both are handled by the pump itself.
+            AdapterEvent::ItemDelta { .. } | AdapterEvent::Exited { .. } => {}
         }
     }
 

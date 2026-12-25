@@ -310,6 +310,11 @@ pub struct BgSnapshot {
 /// Normalized events emitted by adapters into hub-core (04-adapters.md section 1).
 #[derive(Debug, Clone)]
 pub enum AdapterEvent {
+    /// The process or daemon behind this live session is gone (not sent after an intentional `close()`).
+    /// The channel itself may stay open: the live session object holds a sender too.
+    Exited {
+        reason: Option<String>,
+    },
     TurnStarted {
         turn_id: String,
         index: u32,
