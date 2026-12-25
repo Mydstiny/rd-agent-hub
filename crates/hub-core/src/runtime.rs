@@ -321,6 +321,8 @@ pub struct HubRuntime {
     auth_recheck_wake: Arc<Notify>,
     pub(crate) usage_scanner: Arc<crate::usage_scanner::UsageScanner>,
     pub(crate) ui_notify_tx: broadcast::Sender<()>,
+    /// A paired device asked for the Accessibility guide; the menu-bar app takes it and shows it.
+    access_guide_asked: std::sync::atomic::AtomicBool,
     server_status: RwLock<(bool, Option<String>)>,
     pub(crate) maintenance_shutdown: watch::Sender<bool>,
     maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -507,6 +509,7 @@ impl HubRuntime {
             auth_recheck_wake: Arc::new(Notify::new()),
             usage_scanner: Arc::new(crate::usage_scanner::UsageScanner::default_os()),
             ui_notify_tx,
+            access_guide_asked: std::sync::atomic::AtomicBool::new(false),
             server_status: RwLock::new((false, None)),
             maintenance_shutdown,
             maintenance_handle: Mutex::new(None),
@@ -761,6 +764,19 @@ impl HubRuntime {
 
     pub fn subscribe_ui_updates(&self) -> broadcast::Receiver<()> {
         self.ui_notify_tx.subscribe()
+    }
+
+    /// Shows the Accessibility guide on this computer, for a paired device that needs the permission.
+    pub(crate) fn ask_access_guide(&self) {
+        self.access_guide_asked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify_ui_changed();
+    }
+
+    /// True once after [`Self::ask_access_guide`].
+    pub fn take_access_guide_request(&self) -> bool {
+        self.access_guide_asked
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn notify_ui_changed(&self) {
@@ -1323,6 +1339,16 @@ impl HubRuntime {
     pub fn revoke_text_binding(&self, binding_id: &str) -> HubResult<bool> {
         self.texthelper.release_for_binding(binding_id);
         self.db.delete_text_binding(binding_id)
+    }
+
+    pub fn accessibility_granted(&self) -> bool {
+        hub_texthelper::is_accessibility_trusted(false)
+    }
+
+    /// Drops this app's own Accessibility entry, which an update can leave switched on but void, and asks again.
+    pub fn renew_accessibility_request(&self) -> HubResult<()> {
+        hub_texthelper::renew_accessibility_request()
+            .map_err(|msg| HubError::protocol(ErrorCode::CapabilityUnavailable, msg))
     }
 
     pub fn open_accessibility_settings(&self) -> HubResult<()> {

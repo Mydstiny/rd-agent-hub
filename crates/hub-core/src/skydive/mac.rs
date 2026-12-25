@@ -17,6 +17,9 @@ pub(super) enum Request {
     Status {},
     #[serde(rename = "open")]
     Open {},
+    /// Opens the Accessibility settings and the Hub's guide on this Mac. The person there switches it on.
+    #[serde(rename = "authorize")]
+    Authorize {},
     #[serde(rename = "send")]
     Send { op_id: String, text: String },
     #[serde(rename = "mic.start")]
@@ -289,6 +292,20 @@ impl Bridge {
                 Ok(body)
             }
             Request::Open {} => self.command(rt, lease, "", ""),
+            Request::Authorize {} => {
+                // Nobody can use the settings of a locked Mac, and a granted permission needs nothing.
+                let mut status = Status::default();
+                if !unsafe { rd_sky_status(&mut status) } {
+                    return Err("LOCKED");
+                }
+                lease.check(rt)?;
+                if !status.accessibility {
+                    rt.open_accessibility_settings()
+                        .map_err(|_| "OPEN_FAILED")?;
+                    rt.ask_access_guide();
+                }
+                Ok(json!({"ok":true,"code":"OPENED"}))
+            }
             Request::Send { op_id, text } => {
                 validate_send(&op_id, &text)?;
                 self.command(rt, lease, &op_id, &text)
@@ -421,6 +438,7 @@ mod tests {
         assert!(validate_send("x", &"界".repeat(2800)).is_err());
         for bad in [
             r#"{"op":"open","path":"foo"}"#,
+            r#"{"op":"authorize","pane":"foo"}"#,
             r#"{"op":"send","text":"x"}"#,
             r#"{"op":"mic.data","seq":0,"streamId":"id","pcm":"abc","device":"default"}"#,
         ] {

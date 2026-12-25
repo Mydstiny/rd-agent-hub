@@ -295,6 +295,22 @@ pub fn is_accessibility_trusted(prompt: bool) -> bool {
     }
 }
 
+/// The app's own bundle id, as in `tauri.conf.json`; the reset below never touches another app's entry.
+const BUNDLE_ID: &str = "com.remotedesktop.agenthub";
+
+pub fn renew_accessibility_request() -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", "Accessibility", BUNDLE_ID])
+        .status()
+        .map_err(|e| format!("failed to run tccutil: {e}"))?;
+    if !status.success() {
+        return Err(format!("tccutil exited with status {status}"));
+    }
+    // Puts the app back in the list, switched off, and shows the system's own question.
+    is_accessibility_trusted(true);
+    open_accessibility_settings()
+}
+
 /// Opens macOS System Settings -> Privacy & Security -> Accessibility.
 pub fn open_accessibility_settings() -> Result<(), String> {
     let status = std::process::Command::new("/usr/bin/open")

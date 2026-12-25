@@ -361,8 +361,7 @@
 
         {#if snapshot.texthelper.permission !== 'granted'}
           <button type="button" class="btn ghost sm" onclick={onOpenAxSettings}>
-            {dict.openAxSettings}
-            <Icon name="external" size={11} />
+            {dict.permAxGuide}
           </button>
         {/if}
       </div>
@@ -384,6 +383,13 @@
             onchange={onToggleSkydive}
           />
         </div>
+        {#if snapshot.skydiveEnabled && snapshot.texthelper.permission === 'denied'}
+          <div class="group-divider"></div>
+          <div class="perm-row">
+            <span class="perm-pill warn"><Icon name="alert" size={11.5} /> {dict.permDenied}</span>
+            <button type="button" class="btn ghost sm" onclick={onOpenAxSettings}>{dict.permAxGuide}</button>
+          </div>
+        {/if}
       </div>
     </section>
   {/if}

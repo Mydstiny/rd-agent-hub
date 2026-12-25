@@ -55,6 +55,8 @@ static POPOVER_REVEAL_PENDING: AtomicBool = AtomicBool::new(false);
 /// menu-bar icon blurs the popover on mouse-down, before the tray `Click` (mouse-up) arrives; that
 /// click must count as "close", not reopen the popover that is fading out.
 static POPOVER_BLUR_HIDE_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// The Accessibility guide is on screen: the popover stays while the user works in System Settings.
+pub(crate) static ACCESS_GUIDE_OPEN: AtomicBool = AtomicBool::new(false);
 /// A tray click this soon after a blur-close belongs to the same gesture.
 const TRAY_CLICK_AFTER_BLUR_MS: u64 = 400;
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 3600;
@@ -410,6 +412,7 @@ fn begin_hide_popover(win: &WebviewWindow) -> bool {
     if POPOVER_HIDING.swap(true, Ordering::SeqCst) {
         return true;
     }
+    ACCESS_GUIDE_OPEN.store(false, Ordering::SeqCst);
     let _ = win.emit("hub-popover-hiding", ());
     animate_popover_alpha(win, 0.0, POPOVER_FADE_OUT_MS, true, true);
     true
@@ -428,6 +431,7 @@ fn attach_popover_handlers(win: &WebviewWindow, life: &PopoverLifecycle) {
             if !life_clone.show_window_on_start
                 && !life_clone.window_fallback_mode
                 && !life_clone.in_modal_dialog.load(Ordering::SeqCst)
+                && !ACCESS_GUIDE_OPEN.load(Ordering::SeqCst)
                 && popover_is_open(&win_clone)
                 && begin_hide_popover(&win_clone)
             {
@@ -878,6 +882,10 @@ fn main() {
             commands::revoke_device,
             commands::set_texthelper_enabled,
             commands::open_accessibility_settings,
+            commands::accessibility_granted,
+            commands::renew_accessibility_request,
+            commands::set_access_guide_open,
+            commands::access_guide_open,
             commands::set_paused,
             commands::export_diagnostics,
             commands::hide_popover,
@@ -1152,6 +1160,11 @@ fn main() {
                     let new_th = cur_th_ids.iter().any(|id| !prev_th_ids.contains(id));
                     if new_sas || new_th {
                         show_popover(&app_handle, &life_events, None);
+                    }
+                    if rt_events.take_access_guide_request() {
+                        ACCESS_GUIDE_OPEN.store(true, Ordering::SeqCst);
+                        show_popover(&app_handle, &life_events, None);
+                        let _ = app_handle.emit("hub-access-guide", ());
                     }
 
                     prev_sas_id = cur_sas_id;

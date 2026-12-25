@@ -339,8 +339,7 @@
                   <span class="perm-status">{axGranted ? dict.permGranted : dict.permDenied}</span>
                   {#if !axGranted && onOpenAxSettings}
                     <button type="button" class="link-action" onclick={onOpenAxSettings}>
-                      <Icon name="external" size={11} />
-                      {dict.openAxSettings}
+                      {dict.permAxGuide}
                     </button>
                   {/if}
                 </div>

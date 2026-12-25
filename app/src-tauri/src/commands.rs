@@ -1239,6 +1239,31 @@ pub fn set_texthelper_enabled(
 }
 
 #[tauri::command]
+pub fn accessibility_granted(state: State<'_, AppHubState>) -> bool {
+    state.runtime.accessibility_granted()
+}
+
+#[tauri::command]
+pub async fn renew_accessibility_request(state: State<'_, AppHubState>) -> Result<(), String> {
+    let runtime = Arc::clone(&state.runtime);
+    tokio::task::spawn_blocking(move || runtime.renew_accessibility_request())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn access_guide_open() -> bool {
+    crate::ACCESS_GUIDE_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// While the Accessibility guide is up the popover stays beside System Settings instead of closing on focus loss.
+#[tauri::command]
+pub fn set_access_guide_open(open: bool) {
+    crate::ACCESS_GUIDE_OPEN.store(open, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
 pub fn open_accessibility_settings(state: State<'_, AppHubState>) -> Result<(), String> {
     state
         .runtime

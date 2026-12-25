@@ -19,6 +19,7 @@ The optional endpoint is `POST /v2/skydive` with JSON up to 32 KiB. The mTLS ide
 | --- | --- |
 | `status` | `installed`, `running`, `accessibility`, `blackHole`, `displayCount`. When available, `x` and `y` are pixel offsets within `displayId` (string) with `width` and `height`. The position is sampled from the current console. Verify the display and account for scaling, crop and letterboxing before following it. |
 | `open` | `OPENED` means macOS accepted the launch request. No window, focus or readiness guarantee. |
+| `authorize` | Opens System Settings at Accessibility and the Hub's own guide beside it. The person at the Mac turns the switch on; nothing is granted remotely. `OPENED` also when it is already granted. |
 | `send` | `opId` and the original `text` (1–8192 UTF-8 bytes). The Hub retains up to 256 in-memory device/operation receipts with a content hash. The bounded cache resets on restart. `SENT` means a unique sibling Send button accepted an Accessibility press. `FILLED` means submit manually. If the effect is unclear, inspect the desktop. |
 | `mic.start` | Requires running, signed Skydive and a compatible BlackHole 2ch output. Returns an exclusive `streamId`. |
 | `mic.data` | Same stream, increasing `seq` from zero and standard base64 `pcm` for mono 16 kHz S16LE, at most 8,000 decoded bytes. Wrong sequence ends the stream. |
