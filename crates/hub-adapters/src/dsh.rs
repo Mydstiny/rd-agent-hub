@@ -5,10 +5,10 @@ use crate::agy::{
 use crate::classify::classify_tool;
 use crate::common::{
     IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
-    RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT, encode_dash_cwd_dir,
-    encode_dsh_project_key, env_dir, file_mtime_ms, file_signature, file_signature_changed,
-    global_downgrade_cache, locate_binary, now_ms, probe_binary_version, read_jsonl_or_zstd,
-    read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
+    RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT, edit_line_counts,
+    encode_dash_cwd_dir, encode_dsh_project_key, env_dir, file_mtime_ms, file_signature,
+    file_signature_changed, global_downgrade_cache, locate_binary, now_ms, probe_binary_version,
+    read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
 };
 use crate::history_cache::HistoryCache;
 use crate::watch::{WatchEmitter, spawn_watch};
@@ -1584,6 +1584,11 @@ pub fn parse_dsh_entries_to_items(entries: &[Value], native_id: &str) -> Vec<Ite
                     tool_index_by_call_id.insert(cid, pos);
                 }
                 if matches!(name.as_str(), "edit" | "write" | "apply_patch") && !target.is_empty() {
+                    let (added, removed) = data
+                        .get("arguments")
+                        .or_else(|| data.get("input"))
+                        .map(edit_line_counts)
+                        .unwrap_or((0, 0));
                     seq += 1;
                     tracked.push((
                         ev_seq,
@@ -1597,8 +1602,8 @@ pub fn parse_dsh_entries_to_items(entries: &[Value], native_id: &str) -> Vec<Ite
                             payload: ItemPayload::Change {
                                 path: target,
                                 op: ChangeOp::Modify,
-                                added: 1,
-                                removed: 0,
+                                added,
+                                removed,
                             },
                         },
                     ));

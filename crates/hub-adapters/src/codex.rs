@@ -2,8 +2,8 @@ use crate::classify::classify_tool;
 use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, IncomingJsonRpc, IncrementalJsonlCursor, InlineSupport,
     JsonRpcClient, ProcessSpawner, ReadyAttachment, RealProcessSpawner, RecentlyClosedTracker,
-    SpawnRequest, env_dir, exit_notice_data, exit_reason, file_mtime_ms, file_signature,
-    file_signature_changed, global_downgrade_cache, is_file_recently_modified,
+    SpawnRequest, count_diff_lines, env_dir, exit_notice_data, exit_reason, file_mtime_ms,
+    file_signature, file_signature_changed, global_downgrade_cache, is_file_recently_modified,
     is_method_unsupported_error, locate_binary, make_id, now_ms, probe_binary_version,
     read_attachments, read_jsonl_or_zstd, read_jsonl_or_zstd_head, rpc_id_key, run_cli_oneshot,
     stable_id, text_with_file_paths, turn_failure_data,
@@ -3001,19 +3001,6 @@ fn convert_codex_item(
         }
         _ => Vec::new(),
     }
-}
-
-fn count_diff_lines(diff: &str) -> (u32, u32) {
-    let mut added = 0u32;
-    let mut removed = 0u32;
-    for line in diff.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            removed += 1;
-        }
-    }
-    (added, removed)
 }
 
 /// 按窗口时长判断是 5 小时、每周还是每月，而不是按 primary / secondary 的位置。

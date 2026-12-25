@@ -3,9 +3,9 @@ use crate::classify::classify_tool;
 use crate::common::{
     IncomingJsonRpc, IncrementalJsonlCursor, InlineSupport, JsonRpcClient, ProcessSpawner,
     ReadyAttachment, RealProcessSpawner, RpcFailure, SpawnRequest, VERSION_PROBE_TIMEOUT,
-    exit_notice_data, exit_reason, file_uri, global_downgrade_cache, locate_binary, make_id,
-    now_ms, probe_binary_version, read_attachments, run_cli_oneshot, text_with_file_paths,
-    turn_failure_data,
+    edit_line_counts, exit_notice_data, exit_reason, file_uri, global_downgrade_cache,
+    locate_binary, make_id, now_ms, probe_binary_version, read_attachments, run_cli_oneshot,
+    text_with_file_paths, turn_failure_data,
 };
 use crate::watch::spawn_watch;
 use crate::{
@@ -679,11 +679,14 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
             }
 
             // Emit Change items if ACP content carries file diffs
-            if finished && let Some(arr) = upd.get("content").and_then(Value::as_array) {
+            if status_str == "completed"
+                && let Some(arr) = upd.get("content").and_then(Value::as_array)
+            {
                 for (i, c) in arr.iter().enumerate() {
                     if c.get("type").and_then(Value::as_str) == Some("diff")
                         && let Some(path) = c.get("path").and_then(Value::as_str)
                     {
+                        let (added, removed) = edit_line_counts(c);
                         let _ = route.sink.send(AdapterEvent::ItemCompleted {
                             item: Item {
                                 id: format!("chg_{call_id}_{i}"),
@@ -695,8 +698,8 @@ pub(crate) fn handle_acp_session_update(route: &AcpSessionRoute, params: &Value)
                                 payload: ItemPayload::Change {
                                     path: path.to_string(),
                                     op: ChangeOp::Modify,
-                                    added: 1,
-                                    removed: 0,
+                                    added,
+                                    removed,
                                 },
                             },
                         });

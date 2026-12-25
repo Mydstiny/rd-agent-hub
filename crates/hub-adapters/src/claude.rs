@@ -4,11 +4,12 @@ use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, IncrementalJsonlCursor, InlineSupport, ProcessIo, ProcessSpawner,
     ProcessTerminator, RPC_REQUEST_TIMEOUT, ReadyAttachment, RealProcessSpawner,
     RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error,
-    encode_claude_project_slug, env_dir, exit_notice_data, exit_reason, file_mtime_ms,
-    file_signature, finish_helper_process, for_each_jsonl_or_zstd, global_downgrade_cache,
-    is_file_recently_modified, locate_binary, make_id, now_ms, probe_binary_version,
-    read_attachments, read_jsonl_or_zstd_head, run_cli_oneshot, settle_stderr, stable_id,
-    text_with_file_paths, truncate_err, turn_failure_data, write_ndjson_line,
+    edit_line_counts, encode_claude_project_slug, env_dir, exit_notice_data, exit_reason,
+    file_mtime_ms, file_signature, finish_helper_process, for_each_jsonl_or_zstd,
+    global_downgrade_cache, is_file_recently_modified, locate_binary, make_id, now_ms,
+    probe_binary_version, read_attachments, read_jsonl_or_zstd_head, run_cli_oneshot,
+    settle_stderr, stable_id, text_with_file_paths, truncate_err, turn_failure_data,
+    write_ndjson_line,
 };
 use crate::history_cache::{HistoryCache, HistoryKey};
 use crate::line_reader::LineReader;
@@ -2002,7 +2003,10 @@ async fn run_claude_reader(
     // A finished text block, kept open until it is clear that the next one does not continue it.
     let mut held: Option<StreamingBlockState> = None;
     let mut tools_by_use_id: HashMap<String, Item> = HashMap::new();
+    // File changes wait for their tool's result: a refused or failed edit changed nothing.
+    let mut changes_by_use_id: HashMap<String, Item> = HashMap::new();
     let mut last_call_context_used: Option<u64> = None;
+    let mut stop_line_seen = false;
     let mut shown = ShownText::default();
     // An API error the CLI wrote as an assistant message; the `result` normally repeats it.
     let mut error_message: Option<String> = None;
@@ -2323,7 +2327,12 @@ async fn run_claude_reader(
                 }
             }
             "assistant" => {
-                if let Some(u) = msg.get("message").and_then(|m| m.get("usage")) {
+                // The line WorkBuddy writes for a stop carries no call of its own.
+                let stop_line = ctx.flavor.is_stop_line(&msg);
+                if stop_line {
+                    stop_line_seen = true;
+                }
+                if !stop_line && let Some(u) = msg.get("message").and_then(|m| m.get("usage")) {
                     let call_ctx = ctx.flavor.usage_tokens(u);
                     if call_ctx > 0 {
                         last_call_context_used = Some(call_ctx);
@@ -2359,7 +2368,7 @@ async fn run_claude_reader(
                             let is_filler = matches!(
                                 text.trim(),
                                 "" | "(no content)" | "No response requested."
-                            );
+                            ) || stop_line;
                             // WorkBuddy does not mark its message about a refused sign-in.
                             let is_refusal = ctx.flavor == StreamFlavor::WorkBuddy
                                 && msg
@@ -2447,6 +2456,7 @@ async fn run_claude_reader(
                             if matches!(name.as_str(), "Edit" | "Write" | "MultiEdit")
                                 && !target.is_empty()
                             {
+                                let (added, removed) = edit_line_counts(&input);
                                 let change_item = Item {
                                     id: format!("chg_{use_id}"),
                                     turn: turn_id.clone(),
@@ -2461,13 +2471,11 @@ async fn run_claude_reader(
                                         } else {
                                             ChangeOp::Modify
                                         },
-                                        added: 1,
-                                        removed: 0,
+                                        added,
+                                        removed,
                                     },
                                 };
-                                let _ = ctx
-                                    .sink
-                                    .send(AdapterEvent::ItemCompleted { item: change_item });
+                                changes_by_use_id.insert(use_id.clone(), change_item);
                             }
                         }
                     }
@@ -2485,7 +2493,15 @@ async fn run_claude_reader(
                             && let Some(mut item) = tools_by_use_id.remove(use_id)
                         {
                             apply_claude_tool_result(&mut item, block);
+                            let done = item.status == ItemStatus::Done;
                             let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+                            if let Some(mut change) = changes_by_use_id.remove(use_id)
+                                && done
+                            {
+                                change.seq = ctx.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                change.ts = now_ms();
+                                let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item: change });
+                            }
                         }
                     }
                 }
@@ -2517,7 +2533,15 @@ async fn run_claude_reader(
                 // A gateway may leave `usage` out, or send null or zeros: the last known context
                 // then stays as it is.
                 let total = msg.get("usage").map_or(0, |u| ctx.flavor.usage_tokens(u));
-                let context_used = last_call_context_used.take().unwrap_or(total);
+                // `total` adds up every call of the turn. For WorkBuddy that is no context size, least of all
+                // after a stop, so an unknown size leaves the last known one standing.
+                let context_used = last_call_context_used.take().unwrap_or_else(|| {
+                    if ctx.flavor == StreamFlavor::Claude {
+                        total
+                    } else {
+                        0
+                    }
+                });
                 if context_used > 0 {
                     let _ = ctx.sink.send(AdapterEvent::UsageUpdated {
                         usage: SessionUsage {
@@ -2533,9 +2557,12 @@ async fn run_claude_reader(
                     });
                 }
 
-                let status = ctx
-                    .flavor
-                    .turn_status(&msg, ctx.live.is_interrupt_requested());
+                let status = if std::mem::take(&mut stop_line_seen) {
+                    TurnStatus::Interrupted
+                } else {
+                    ctx.flavor
+                        .turn_status(&msg, ctx.live.is_interrupt_requested())
+                };
                 let api_error = error_message.take();
                 let mut notice = None;
                 if status == TurnStatus::Failed {

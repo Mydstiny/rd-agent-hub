@@ -13,7 +13,23 @@ pub(crate) enum StreamFlavor {
     WorkBuddy,
 }
 
+/// What WorkBuddy says in the model's place when the user presses stop.
+const WORKBUDDY_STOP_LINE: &str = "Interrupted by user";
+
 impl StreamFlavor {
+    /// An `assistant` frame that only says that the user pressed stop.
+    pub(crate) fn is_stop_line(self, msg: &Value) -> bool {
+        self == Self::WorkBuddy
+            && msg
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks.len() == 1
+                        && blocks[0].get("text").and_then(Value::as_str).map(str::trim)
+                            == Some(WORKBUDDY_STOP_LINE)
+                })
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -145,13 +161,15 @@ impl StreamFlavor {
 
     /// How a `result` frame came out. `stop_requested`: the user pressed stop. Neither CLI has a
     /// subtype for that: Claude Code reports `error_during_execution`, WorkBuddy a success; both
-    /// (Claude Code in newer versions) add `terminal_reason: "aborted_*"`.
+    /// (Claude Code in newer versions) add `terminal_reason: "aborted_*"`, but WorkBuddy not always: then only its
+    /// words tell a stop from an answer (see also `is_stop_line`).
     pub(crate) fn turn_status(self, result: &Value, stop_requested: bool) -> TurnStatus {
         let text = |k: &str| result.get(k).and_then(Value::as_str).unwrap_or("");
         let subtype = text("subtype");
         if text("terminal_reason").starts_with("aborted")
             || subtype == "interrupted"
             || (stop_requested && subtype == "error_during_execution")
+            || (self == Self::WorkBuddy && stop_requested && text("result") == WORKBUDDY_STOP_LINE)
         {
             TurnStatus::Interrupted
         } else if result.get("is_error").and_then(Value::as_bool) == Some(true)

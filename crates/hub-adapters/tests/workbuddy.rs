@@ -722,3 +722,110 @@ async fn stopping_withdraws_the_approval_and_is_no_failure_and_a_crash_is_announ
     .await;
     assert!(matches!(end, AdapterEvent::Exited { reason: Some(r) } if r == "boom"));
 }
+
+/// Seen with the real CLI: a stop came back as a success whose text is "Interrupted by user", with the tokens of the
+/// whole turn. It read as the model's answer, and the context gauge jumped from 30k to 213k.
+#[tokio::test]
+async fn a_stop_reported_as_success_is_still_a_stop() {
+    let s = Setup::new(steps(&[
+        expect_control("initialize"),
+        reply(json!({})),
+        expect_control("get_available_models"),
+        reply(json!({"rawModels":[]})),
+        json!({"dir":"in","expect":{"type":"user"}}),
+        out(json!({"type":"assistant","message":{"id":"m1","usage":{"input_tokens":30000,"output_tokens":5},
+            "content":[{"type":"text","text":"Euler observed"}]}})),
+        expect_control("interrupt"),
+        reply(json!({"interrupted": true})),
+        out(json!({"type":"assistant","message":{"id":"m2","usage":{"input_tokens":213000,"output_tokens":62},
+            "content":[{"type":"text","text":"Interrupted by user"}]}})),
+        out(json!({"type":"result","subtype":"success","is_error":false,"result":"Interrupted by user",
+            "usage":{"input_tokens":213000,"output_tokens":62}})),
+    ]))
+    .signed_in();
+    let (tx, mut rx) = unbounded_channel();
+    let mut sess = s
+        .adapter
+        .open(s.spec(None, ConfigPatch::default()), tx)
+        .await
+        .unwrap();
+    sess.send(text("go"), SendMode::New).await.unwrap();
+    let mut seen = Vec::new();
+    until(&mut rx, &mut seen, |e| {
+        matches!(e, AdapterEvent::ItemCompleted { item } if matches!(item.payload, ItemPayload::Assistant { .. }))
+    })
+    .await;
+    sess.interrupt().await.unwrap();
+    let end = until(&mut rx, &mut seen, |e| {
+        matches!(e, AdapterEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert!(matches!(
+        end,
+        AdapterEvent::TurnCompleted {
+            status: TurnStatus::Interrupted,
+            ..
+        }
+    ));
+    assert!(!format!("{seen:?}").contains("Interrupted by user"));
+    for e in &seen {
+        if let AdapterEvent::UsageUpdated { usage } = e {
+            assert_eq!(usage.context_used, 30_005);
+        }
+    }
+}
+
+/// An edit the user refused changed nothing, and one that went through counts its real lines.
+#[tokio::test]
+async fn a_file_change_is_reported_once_it_happened() {
+    let edit = |id: &str| {
+        json!({"type":"assistant","message":{"id":format!("m-{id}"),"content":[{"type":"tool_use","id":id,
+            "name":"Edit","input":{"file_path":format!("/w/{id}.py"),"old_string":"return a - b",
+            "new_string":"return a + b"}}]}})
+    };
+    let result = |id: &str, failed: bool| {
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,
+            "is_error":failed,"content":"x"}]}})
+    };
+    let s = Setup::new(steps(&[
+        expect_control("initialize"),
+        reply(json!({})),
+        expect_control("get_available_models"),
+        reply(json!({"rawModels":[]})),
+        json!({"dir":"in","expect":{"type":"user"}}),
+        out(edit("refused")),
+        out(result("refused", true)),
+        out(edit("done")),
+        out(result("done", false)),
+        out(json!({"type":"result","subtype":"success","is_error":false})),
+    ]))
+    .signed_in();
+    let (tx, mut rx) = unbounded_channel();
+    let mut sess = s
+        .adapter
+        .open(s.spec(None, ConfigPatch::default()), tx)
+        .await
+        .unwrap();
+    sess.send(text("go"), SendMode::New).await.unwrap();
+    let mut seen = Vec::new();
+    until(&mut rx, &mut seen, |e| {
+        matches!(e, AdapterEvent::TurnCompleted { .. })
+    })
+    .await;
+    let changes: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match e {
+            AdapterEvent::ItemCompleted { item } => match &item.payload {
+                ItemPayload::Change {
+                    path,
+                    added,
+                    removed,
+                    ..
+                } => Some((path.as_str(), *added, *removed)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, vec![("/w/done.py", 1, 1)]);
+}

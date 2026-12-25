@@ -2,8 +2,8 @@ use crate::classify::classify_tool;
 use crate::common::{
     InlineSupport, ProcessSpawner, ProcessTerminator, RPC_REQUEST_TIMEOUT, ReadyAttachment,
     RealProcessSpawner, RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT,
-    classify_harness_error, encode_dash_cwd_dir, env_dir, exit_notice_data, exit_reason,
-    file_mtime_ms, file_signature, file_signature_changed, global_downgrade_cache,
+    classify_harness_error, edit_line_counts, encode_dash_cwd_dir, env_dir, exit_notice_data,
+    exit_reason, file_mtime_ms, file_signature, file_signature_changed, global_downgrade_cache,
     is_file_recently_modified, locate_binary, make_id, now_ms, probe_binary_version,
     read_attachments, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, settle_stderr,
     stable_id, text_with_file_paths, turn_failure_data, write_ndjson_line,
@@ -1461,6 +1461,7 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
     let mut active_text: Option<PiStreamText> = None;
     let mut active_thinking: Option<PiStreamText> = None;
     let mut active_tools: HashMap<String, Item> = HashMap::new();
+    let mut edit_counts: HashMap<String, (u32, u32)> = HashMap::new();
     // How the last answer of the model ended: pi settles a failed turn like any other.
     let mut model_error: Option<String> = None;
     let mut model_aborted = false;
@@ -1939,11 +1940,15 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                         images: None,
                     },
                 };
+                if let Some(args) = msg.get("args") {
+                    edit_counts.insert(call_id.clone(), edit_line_counts(args));
+                }
                 active_tools.insert(call_id, item.clone());
                 let _ = ctx.sink.send(AdapterEvent::ItemStarted { item });
             }
             "tool_execution_end" => {
                 let call_id = msg.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                let (added, removed) = edit_counts.remove(call_id).unwrap_or((0, 0));
                 if let Some(mut item) = active_tools.remove(call_id) {
                     let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
                     item.status = if is_err {
@@ -1980,7 +1985,10 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                         _ => (String::new(), String::new()),
                     };
                     let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
-                    if matches!(tool_name.as_str(), "edit" | "write") && !tool_target.is_empty() {
+                    if !is_err
+                        && matches!(tool_name.as_str(), "edit" | "write")
+                        && !tool_target.is_empty()
+                    {
                         let _ = ctx.sink.send(AdapterEvent::ItemCompleted {
                             item: Item {
                                 id: format!("chg_{call_id}"),
@@ -1996,8 +2004,8 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                                     } else {
                                         ChangeOp::Modify
                                     },
-                                    added: 1,
-                                    removed: 0,
+                                    added,
+                                    removed,
                                 },
                             },
                         });

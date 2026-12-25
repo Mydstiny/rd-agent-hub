@@ -1519,3 +1519,121 @@ mod input_target_tests {
         assert_eq!(input_target(&json!("str")), None);
     }
 }
+
+/// Added and removed lines of a unified diff.
+pub(crate) fn count_diff_lines(diff: &str) -> (u32, u32) {
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Lines added and removed between two texts. Above `LINE_DIFF_CELLS` the changed middle counts as replaced whole.
+pub(crate) fn count_line_changes(old: &str, new: &str) -> (u32, u32) {
+    const LINE_DIFF_CELLS: usize = 4_000_000;
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let a = &a[head..a.len() - tail];
+    let b = &b[head..b.len() - tail];
+    let mut kept = 0usize;
+    if !a.is_empty() && !b.is_empty() && a.len().saturating_mul(b.len()) <= LINE_DIFF_CELLS {
+        let mut row = vec![0usize; b.len() + 1];
+        for x in a {
+            let mut diagonal = 0;
+            for (k, y) in b.iter().enumerate() {
+                let above = row[k + 1];
+                row[k + 1] = if x == y {
+                    diagonal + 1
+                } else {
+                    above.max(row[k])
+                };
+                diagonal = above;
+            }
+        }
+        kept = row[b.len()];
+    }
+    ((b.len() - kept) as u32, (a.len() - kept) as u32)
+}
+
+/// What an edit or write tool call changes, read from its own arguments: replaced text, several edits, a patch, or
+/// a whole file. (0, 0) when the arguments do not say; a made-up number is worse than none.
+pub(crate) fn edit_line_counts(args: &Value) -> (u32, u32) {
+    let text = |v: &Value, keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+            .map(ToString::to_string)
+    };
+    let pair = |v: &Value| -> Option<(u32, u32)> {
+        let new = text(v, &["new_string", "newText", "newString", "new_str"])?;
+        let old = text(v, &["old_string", "oldText", "oldString", "old_str"]).unwrap_or_default();
+        Some(count_line_changes(&old, &new))
+    };
+    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+        return edits
+            .iter()
+            .filter_map(pair)
+            .fold((0, 0), |sum, c| (sum.0 + c.0, sum.1 + c.1));
+    }
+    if let Some(counts) = pair(args) {
+        return counts;
+    }
+    if let Some(patch) = text(args, &["patch", "diff"]) {
+        return count_diff_lines(&patch);
+    }
+    text(args, &["content"])
+        .map(|c| (c.lines().count() as u32, 0))
+        .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod line_count_tests {
+    use super::{count_line_changes, edit_line_counts};
+    use serde_json::json;
+
+    #[test]
+    fn a_replaced_line_is_one_added_and_one_removed() {
+        assert_eq!(
+            count_line_changes(
+                "def add(a, b):\n    return a - b\n",
+                "def add(a, b):\n    return a + b\n"
+            ),
+            (1, 1)
+        );
+        assert_eq!(count_line_changes("a\nb\nc", "a\nx\nb\nc"), (1, 0));
+        assert_eq!(count_line_changes("a\nb\nc\nd", "b\nz\nd"), (1, 2));
+        assert_eq!(count_line_changes("same", "same"), (0, 0));
+    }
+
+    #[test]
+    fn counts_come_from_the_call_itself() {
+        assert_eq!(
+            edit_line_counts(&json!({"old_string": "a", "new_string": "b\nc"})),
+            (2, 1)
+        );
+        assert_eq!(
+            edit_line_counts(&json!({"edits": [
+                {"oldText": "a", "newText": "b"}, {"oldText": "c\nd", "newText": ""}
+            ]})),
+            (1, 3)
+        );
+        assert_eq!(edit_line_counts(&json!({"content": "1\n2\n3\n"})), (3, 0));
+        assert_eq!(
+            edit_line_counts(&json!({"patch": "--- a\n+++ b\n-x\n+y\n+z"})),
+            (2, 1)
+        );
+        assert_eq!(edit_line_counts(&json!({"path": "only"})), (0, 0));
+    }
+}
