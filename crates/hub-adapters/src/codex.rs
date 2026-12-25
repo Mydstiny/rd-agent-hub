@@ -1158,10 +1158,7 @@ impl HarnessAdapter for CodexAdapter {
                 // until it is idle): read the new account's limits from a one-shot app-server.
                 match self.spawn_daemon(Path::new("."), false).await {
                     Ok(once) => {
-                        let res = once
-                            .rpc
-                            .request("account/rateLimits/read", json!({}))
-                            .await;
+                        let res = once.rpc.request("account/rateLimits/read", json!({})).await;
                         once.retired.store(true, Ordering::SeqCst);
                         once.rpc.shutdown().await;
                         res
@@ -4734,7 +4731,8 @@ mod account_switch_tests {
         let auth = home.join("auth.json");
         touch(&auth, 1_700_000_000);
 
-        let spawner = FakeProcessSpawner::from_multiple_scripts(vec![app_server(97.0), app_server(5.0)]);
+        let spawner =
+            FakeProcessSpawner::from_multiple_scripts(vec![app_server(97.0), app_server(5.0)]);
         let adapter = CodexAdapter::with_spawner(
             spawner.clone(),
             PathBuf::from("/fake/codex"),
@@ -4766,10 +4764,16 @@ mod account_switch_tests {
             PathBuf::from("/fake/codex"),
             Some(home.clone()),
         );
-        assert_eq!(adapter.quota().await.unwrap().quota.windows[0].used_percent, 97.0);
+        assert_eq!(
+            adapter.quota().await.unwrap().quota.windows[0].used_percent,
+            97.0
+        );
         touch(&auth, 1_700_000_500);
         let q = adapter.quota().await.unwrap().quota;
-        assert!(q.windows.is_empty(), "stale quota of the previous account: {q:?}");
+        assert!(
+            q.windows.is_empty(),
+            "stale quota of the previous account: {q:?}"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }
@@ -4805,35 +4809,70 @@ mod rollout_watch_tests {
             let ri = |payload: Value, sec: usize| {
                 line(json!({"timestamp": ts(sec), "type": "response_item", "payload": payload}))
             };
-            s += &ri(json!({"type":"message","role":"user","id":format!("u{r}"),
-                "content":[{"type":"input_text","text":format!("第 {r} 轮：检查构建")}]}), 0);
-            s += &ri(json!({"type":"reasoning","id":format!("rs{r}"),
-                "summary":[{"type":"summary_text","text":"先看看目录"}]}), 1);
-            s += &ri(json!({"type":"function_call","name":"exec_command","call_id":format!("ok{r}"),
-                "arguments": json!({"cmd": format!("ls -la dir{r}")}).to_string()}), 2);
-            s += &ri(json!({"type":"function_call_output","call_id":format!("ok{r}"),
-                "output":"Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nfile.txt"}), 3);
-            s += &ri(json!({"type":"custom_tool_call","name":"js","namespace":"mcp__cua_repl",
-                "call_id":format!("shot{r}"),"input":"await tools.screenshot()"}), 4);
-            s += &ri(json!({"type":"custom_tool_call_output","call_id":format!("shot{r}"),
+            s += &ri(
+                json!({"type":"message","role":"user","id":format!("u{r}"),
+                "content":[{"type":"input_text","text":format!("第 {r} 轮：检查构建")}]}),
+                0,
+            );
+            s += &ri(
+                json!({"type":"reasoning","id":format!("rs{r}"),
+                "summary":[{"type":"summary_text","text":"先看看目录"}]}),
+                1,
+            );
+            s += &ri(
+                json!({"type":"function_call","name":"exec_command","call_id":format!("ok{r}"),
+                "arguments": json!({"cmd": format!("ls -la dir{r}")}).to_string()}),
+                2,
+            );
+            s += &ri(
+                json!({"type":"function_call_output","call_id":format!("ok{r}"),
+                "output":"Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nfile.txt"}),
+                3,
+            );
+            s += &ri(
+                json!({"type":"custom_tool_call","name":"js","namespace":"mcp__cua_repl",
+                "call_id":format!("shot{r}"),"input":"await tools.screenshot()"}),
+                4,
+            );
+            s += &ri(
+                json!({"type":"custom_tool_call_output","call_id":format!("shot{r}"),
                 "output":[{"type":"input_text","text":"截图完成"},
-                          {"type":"input_image","image_url": png_data_url(&format!("r{r}"))}]}), 5);
-            s += &ri(json!({"type":"function_call","name":"exec_command","call_id":format!("bad{r}"),
-                "arguments": json!({"cmd":"cargo build"}).to_string()}), 6);
-            s += &ri(json!({"type":"function_call_output","call_id":format!("bad{r}"),
-                "output":"Process exited with code 101\nOutput:\nerror[E0425]"}), 7);
-            s += &ri(json!({"type":"message","role":"assistant","id":format!("a{r}"),
-                "content":[{"type":"output_text","text":"构建失败，原因如下"}]}), 8);
-            s += &line(json!({"timestamp": ts(9), "type":"event_msg","payload":{"type":"task_complete"}}));
-            s += &ri(json!({"type":"function_call","name":"exec_command","call_id":format!("cut{r}"),
-                "arguments": json!({"cmd":"sleep 100"}).to_string()}), 10);
-            s += &line(json!({"timestamp": ts(11), "type":"event_msg","payload":{"type":"turn_aborted"}}));
+                          {"type":"input_image","image_url": png_data_url(&format!("r{r}"))}]}),
+                5,
+            );
+            s += &ri(
+                json!({"type":"function_call","name":"exec_command","call_id":format!("bad{r}"),
+                "arguments": json!({"cmd":"cargo build"}).to_string()}),
+                6,
+            );
+            s += &ri(
+                json!({"type":"function_call_output","call_id":format!("bad{r}"),
+                "output":"Process exited with code 101\nOutput:\nerror[E0425]"}),
+                7,
+            );
+            s += &ri(
+                json!({"type":"message","role":"assistant","id":format!("a{r}"),
+                "content":[{"type":"output_text","text":"构建失败，原因如下"}]}),
+                8,
+            );
+            s += &line(
+                json!({"timestamp": ts(9), "type":"event_msg","payload":{"type":"task_complete"}}),
+            );
+            s += &ri(
+                json!({"type":"function_call","name":"exec_command","call_id":format!("cut{r}"),
+                "arguments": json!({"cmd":"sleep 100"}).to_string()}),
+                10,
+            );
+            s += &line(
+                json!({"timestamp": ts(11), "type":"event_msg","payload":{"type":"turn_aborted"}}),
+            );
         }
         s
     }
 
     fn temp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rdhub-cdx-watch-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rdhub-cdx-watch-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("rollout-2026-12-16T10-00-00-n.jsonl")
@@ -4851,14 +4890,19 @@ mod rollout_watch_tests {
         let mut order: Vec<String> = Vec::new();
         let mut latest: HashMap<String, Item> = HashMap::new();
         let mut events = 0usize;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         for piece in bytes.chunks(step) {
             file.write_all(piece).unwrap();
             file.flush().unwrap();
             for ev in watch.poll() {
                 events += 1;
                 let item = match ev {
-                    AdapterEvent::ItemStarted { item } | AdapterEvent::ItemCompleted { item } => item,
+                    AdapterEvent::ItemStarted { item } | AdapterEvent::ItemCompleted { item } => {
+                        item
+                    }
                     other => panic!("unexpected {other:?}"),
                 };
                 if !latest.contains_key(&item.id) {
@@ -4871,7 +4915,10 @@ mod rollout_watch_tests {
         assert!(watch.poll().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         (
-            order.into_iter().map(|id| latest.remove(&id).unwrap()).collect(),
+            order
+                .into_iter()
+                .map(|id| latest.remove(&id).unwrap())
+                .collect(),
             events,
         )
     }
@@ -4900,43 +4947,63 @@ mod rollout_watch_tests {
         assert_eq!(ok.status, ItemStatus::Done);
         let bad = tool_of(&batch, "bad3");
         assert_eq!(bad.status, ItemStatus::Failed);
-        let ItemPayload::Tool { stats, output, .. } = &bad.payload else { panic!() };
+        let ItemPayload::Tool { stats, output, .. } = &bad.payload else {
+            panic!()
+        };
         assert_eq!(stats.as_ref().unwrap().exit_code, Some(101));
         assert!(output.as_ref().unwrap().text.contains("E0425"));
         assert_eq!(tool_of(&batch, "cut3").status, ItemStatus::Cancelled);
         let shot = tool_of(&batch, "shot3");
-        let ItemPayload::Tool { output, images, .. } = &shot.payload else { panic!() };
+        let ItemPayload::Tool { output, images, .. } = &shot.payload else {
+            panic!()
+        };
         assert_eq!(output.as_ref().unwrap().text, "截图完成");
         let img = &images.as_ref().unwrap()[0];
-        assert_eq!((img.mime.as_str(), img.width, img.height), ("image/png", Some(4), Some(2)));
+        assert_eq!(
+            (img.mime.as_str(), img.width, img.height),
+            ("image/png", Some(4), Some(2))
+        );
         assert_eq!(batch.iter().filter(|i| i.id == "shot3").count(), 1);
     }
 
     #[test]
     fn late_result_updates_the_same_call() {
         let path = temp_path("late");
-        let call = line(json!({"type":"response_item","payload":{"type":"function_call",
-            "name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"make\"}"}}));
-        let out = line(json!({"type":"response_item","payload":{"type":"function_call_output",
-            "call_id":"c1","output":"Process exited with code 0\nOutput:\nbuilt"}}));
+        let call = line(
+            json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"make\"}"}}),
+        );
+        let out = line(
+            json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"c1","output":"Process exited with code 0\nOutput:\nbuilt"}}),
+        );
         std::fs::write(&path, &call).unwrap();
         let mut watch = CodexRolloutWatch::new(path.clone(), "n");
 
         let first = watch.poll();
         assert_eq!(first.len(), 1);
-        let AdapterEvent::ItemStarted { item } = &first[0] else { panic!("{first:?}") };
+        let AdapterEvent::ItemStarted { item } = &first[0] else {
+            panic!("{first:?}")
+        };
         assert_eq!((item.id.as_str(), item.status), ("c1", ItemStatus::Running));
 
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         // Half a line first: nothing until the newline arrives.
         f.write_all(&out.as_bytes()[..20]).unwrap();
         assert!(watch.poll().is_empty());
         f.write_all(&out.as_bytes()[20..]).unwrap();
         let second = watch.poll();
         assert_eq!(second.len(), 1);
-        let AdapterEvent::ItemCompleted { item } = &second[0] else { panic!("{second:?}") };
+        let AdapterEvent::ItemCompleted { item } = &second[0] else {
+            panic!("{second:?}")
+        };
         assert_eq!((item.id.as_str(), item.status), ("c1", ItemStatus::Done));
-        let ItemPayload::Tool { output, .. } = &item.payload else { panic!() };
+        let ItemPayload::Tool { output, .. } = &item.payload else {
+            panic!()
+        };
         assert!(output.as_ref().unwrap().text.ends_with("built"));
         assert!(watch.poll().is_empty());
 
@@ -4955,17 +5022,29 @@ mod rollout_watch_tests {
         let call = json!({"type":"response_item","payload":{"type":"function_call",
             "name":"exec_command","call_id":"slow","arguments":"{\"cmd\":\"cargo build\"}"}});
         let started = parser.push(&call);
-        assert!(matches!(&started[..], [RolloutChange::New(item)] if item.status == ItemStatus::Running));
+        assert!(
+            matches!(&started[..], [RolloutChange::New(item)] if item.status == ItemStatus::Running)
+        );
         let closed = parser.close_open_calls(ItemStatus::Done);
         assert_eq!(closed.len(), 1);
-        assert_eq!((closed[0].id.as_str(), closed[0].status), ("slow", ItemStatus::Done));
+        assert_eq!(
+            (closed[0].id.as_str(), closed[0].status),
+            ("slow", ItemStatus::Done)
+        );
 
         let out = json!({"type":"response_item","payload":{"type":"function_call_output",
             "call_id":"slow","output":"Process exited with code 101\nOutput:\nerror[E0425]"}});
         let late = parser.push(&out);
-        let [RolloutChange::Updated(item)] = &late[..] else { panic!("late output was dropped") };
-        assert_eq!((item.id.as_str(), item.status), ("slow", ItemStatus::Failed));
-        let ItemPayload::Tool { output, .. } = &item.payload else { panic!() };
+        let [RolloutChange::Updated(item)] = &late[..] else {
+            panic!("late output was dropped")
+        };
+        assert_eq!(
+            (item.id.as_str(), item.status),
+            ("slow", ItemStatus::Failed)
+        );
+        let ItemPayload::Tool { output, .. } = &item.payload else {
+            panic!()
+        };
         assert!(output.as_ref().unwrap().text.contains("E0425"));
         // Only once: a duplicate output line finds nothing to update.
         assert!(parser.push(&out).is_empty());
@@ -4995,7 +5074,9 @@ mod rollout_watch_tests {
             ]}
         });
         let items = convert_codex_item(&raw, "t1", &route, ItemStatus::Done);
-        let ItemPayload::Tool { output, images, .. } = &items[0].payload else { panic!() };
+        let ItemPayload::Tool { output, images, .. } = &items[0].payload else {
+            panic!()
+        };
         let output = output.as_ref().unwrap();
         assert!(output.truncated);
         assert!(output.text.len() <= crate::tool_results::TOOL_OUTPUT_MAX_BYTES);
@@ -5006,7 +5087,9 @@ mod rollout_watch_tests {
             "status": "failed", "result": null, "error": {"message": "tool crashed"}});
         let items = convert_codex_item(&failed, "t1", &route, ItemStatus::Done);
         assert_eq!(items[0].status, ItemStatus::Failed);
-        let ItemPayload::Tool { output, .. } = &items[0].payload else { panic!() };
+        let ItemPayload::Tool { output, .. } = &items[0].payload else {
+            panic!()
+        };
         assert_eq!(output.as_ref().unwrap().text, "tool crashed");
     }
 }
