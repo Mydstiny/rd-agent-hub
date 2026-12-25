@@ -814,6 +814,33 @@ fn desktop_meta(native_id: &str, cwd: &Path, title: &str) -> NativeSessionMeta {
     }
 }
 
+/// A device that connects before the first look at the engines is told what was found, once.
+#[tokio::test]
+async fn found_engines_are_announced_when_they_change() {
+    let base = make_temp_dir("engines-announced");
+    let mock = MockAdapter::new(HarnessId::Codex);
+    let paths = HubPaths::from_root(base.join("hub"));
+    let rt = HubRuntime::start_with_adapters(paths, fast_tuning(), vec![mock])
+        .await
+        .unwrap();
+    let announced = |rt: &HubRuntime| {
+        rt.db
+            .events_since(0)
+            .unwrap()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ev| ev.kind == hub_proto::EventKind::HarnessUpdated)
+            .filter(|ev| ev.body["harness"]["id"] == json!("codex"))
+            .count()
+    };
+    assert_eq!(announced(&rt), 1);
+    rt.refresh_probes().await;
+    assert_eq!(announced(&rt), 1, "nothing changed");
+
+    rt.close_all_sessions().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
 /// Choosing the command line or the desktop app hides the other one's conversations, keeps those of
 /// unknown origin, and choosing both brings them back.
 #[tokio::test]

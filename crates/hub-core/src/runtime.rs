@@ -791,17 +791,33 @@ impl HubRuntime {
         let env = self.login_env.read().unwrap().clone();
         let (infos, reports) = probe_all_harnesses(&cfg, &self.compat, &env, &self.adapters).await;
 
-        // Seed initial quotas from registered adapters
+        // Devices that connected while this ran got an empty list: tell them now, before the quotas,
+        // which take seconds more.
+        let changed: Vec<HarnessInfo> = {
+            let mut cache = self.harness_cache.write().unwrap();
+            let changed = infos
+                .iter()
+                .filter(|i| !cache.contains(i))
+                .cloned()
+                .collect();
+            *cache = infos;
+            changed
+        };
+        *self.doctor_cache.write().unwrap() = reports;
+        for harness in changed {
+            if let Ok(val) = serde_json::to_value(HarnessUpdatedEvent { harness }) {
+                let _ = self.publish_event(EventKind::HarnessUpdated, None, val);
+            }
+        }
+        self.notify_ui_changed();
+
         for adapter in self.adapters.values() {
             if let Ok(snap) = adapter.quota().await {
-                let _ = self.db.upsert_quota(&snap.quota);
+                let _ = self.record_quota_snapshot(snap.quota).await;
             }
         }
         // Passively scan local public session logs for model & token usage (CCS-style, read-only)
         self.refresh_local_usage_stats(false).await;
-
-        *self.harness_cache.write().unwrap() = infos;
-        *self.doctor_cache.write().unwrap() = reports;
         self.notify_ui_changed();
     }
 
