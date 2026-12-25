@@ -17,10 +17,12 @@ The optional endpoint is `POST /v2/skydive` with JSON up to 32 KiB. The mTLS ide
 
 | Operation | Request and response |
 | --- | --- |
-| `status` | `installed`, `running`, `accessibility`, `blackHole`, `displayCount`. When available, `x` and `y` are pixel offsets within `displayId` (string) with `width` and `height`. The position is sampled from the current console. Verify the display and account for scaling, crop and letterboxing before following it. |
+| `status` | `installed`, `running`, `accessibility`, `blackHole`, `displayCount`. `notice` (`text`, `buttons`, `canStop`) is what Skydive shows around its composer, such as a usage limit with 「Continue」. When available, `x` and `y` are pixel offsets within `displayId` (string) with `width` and `height`. The position is sampled from the current console. Verify the display and account for scaling, crop and letterboxing before following it. |
 | `open` | `OPENED` means macOS accepted the launch request. No window, focus or readiness guarantee. |
 | `authorize` | Asks for Accessibility on the Mac. From macOS 27.3 on the system itself asks whether the Hub may control Skydive, and only Skydive (`dialog: true`); asked again after 「Not Now」, or on older systems, System Settings opens with a strip that shows the steps. A void entry of an earlier build is dropped first; nothing is granted remotely. `OPENED` also when it is already granted. |
-| `send` | `opId` and the original `text` (1–8192 UTF-8 bytes). The Hub retains up to 256 in-memory device/operation receipts with a content hash. The bounded cache resets on restart. `SENT` means a unique sibling Send button accepted an Accessibility press. `FILLED` means submit manually. If the effect is unclear, inspect the desktop. |
+| `send` | `opId` and the original `text` (1–8192 UTF-8 bytes). The Hub retains up to 256 in-memory device/operation receipts with a content hash. The bounded cache resets on restart. The text goes into the one text area Skydive shows and is submitted with Command-Return, sent to Skydive's process only. `SENT` means the composer emptied afterwards. `FILLED` means it is still there: submit manually. If the effect is unclear, inspect the desktop. |
+| `press` | `label` and `text` of `status.notice`. Presses that button if the same message is still shown (numbers may differ), else `CHANGED`. |
+| `stop` | Presses Skydive's own stop. |
 | `mic.start` | Requires running, signed Skydive and a compatible BlackHole 2ch output. Returns an exclusive `streamId`. |
 | `mic.data` | Same stream, increasing `seq` from zero and standard base64 `pcm` for mono 16 kHz S16LE, at most 8,000 decoded bytes. Wrong sequence ends the stream. |
 | `mic.stop` | Same `streamId`. No implicit restart. The watchdog also closes on invalid access, lock, app exit, three seconds idle or sixty seconds total. |
@@ -66,3 +68,8 @@ Checked after the Hub with this endpoint was installed:
   or a short-lived front end), how that window is brought up (the client text mentions a custom hotkey), and its
   Accessibility tree. This has to be looked at on the Mac with Skydive on screen.
 
+## Sending to the real composer (2026-12-25)
+
+- The composer is a non-activating panel (`Skydive Launcher`, layer 104) with one `AXTextArea`. Skydive is never the active app while it shows, and there is no send button. Requiring both is why nothing could be sent before.
+- `codex://skydive` takes no text, so the instruction is written through Accessibility.
+- A line break written through Accessibility only adds a line; Command-Return as a key event submits.

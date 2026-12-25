@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +23,12 @@ pub(super) enum Request {
     Authorize {},
     #[serde(rename = "send")]
     Send { op_id: String, text: String },
+    /// A button of the message Skydive shows (`status.notice`); `text` is that message as the device saw it.
+    #[serde(rename = "press")]
+    Press { label: String, text: String },
+    /// Skydive's own stop.
+    #[serde(rename = "stop")]
+    Halt {},
     #[serde(rename = "mic.start")]
     Start {},
     #[serde(rename = "mic.data")]
@@ -92,9 +98,67 @@ unsafe extern "C" {
         ctx: *const c_void,
     ) -> *const c_char;
     fn rd_sky_available() -> i32;
+    fn rd_sky_notice(out: *mut c_char, size: usize) -> bool;
+    fn rd_sky_press(
+        label: *const c_char,
+        shown: *const c_char,
+        check: Check,
+        ctx: *const c_void,
+    ) -> *const c_char;
     fn rd_sky_audio_start() -> *mut c_void;
     fn rd_sky_audio_write(handle: *mut c_void, data: *const u8, len: usize) -> bool;
     fn rd_sky_audio_stop(handle: *mut c_void);
+}
+
+/// What Skydive shows around its composer, for a device that is not in front of the Mac.
+fn notice() -> Option<Value> {
+    // A device that follows the pointer asks twice a second; the message does not change that fast.
+    static LAST: Mutex<Option<(Instant, Option<Value>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, seen)) = last.as_ref()
+        && at.elapsed() < Duration::from_millis(900)
+    {
+        return seen.clone();
+    }
+    let now = read_notice();
+    *last = Some((Instant::now(), now.clone()));
+    now
+}
+
+fn read_notice() -> Option<Value> {
+    let mut buf = vec![0u8; 8192];
+    if !unsafe { rd_sky_notice(buf.as_mut_ptr().cast(), buf.len()) } {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0)?;
+    serde_json::from_slice(&buf[..end]).ok()
+}
+
+fn press(rt: &HubRuntime, lease: &Lease, button: Option<(&str, &str)>) -> Result<Value, Code> {
+    let words = button
+        .map(|(label, text)| {
+            if label.is_empty() || label.len() > 1000 || text.len() > 8000 {
+                return Err("BAD_REQUEST");
+            }
+            let c = |s: &str| CString::new(s).map_err(|_| "BAD_REQUEST");
+            Ok((c(label)?, c(text)?))
+        })
+        .transpose()?;
+    let auth = Authorization {
+        rt,
+        lease,
+        issued: Instant::now(),
+    };
+    let result = unsafe {
+        let s = rd_sky_press(
+            words.as_ref().map_or(std::ptr::null(), |w| w.0.as_ptr()),
+            words.as_ref().map_or(std::ptr::null(), |w| w.1.as_ptr()),
+            check,
+            (&auth as *const Authorization<'_>).cast(),
+        );
+        CStr::from_ptr(s).to_str().unwrap_or("OUTCOME_UNKNOWN")
+    };
+    Ok(json!({"ok": result == "PRESSED", "code": result}))
 }
 
 struct Authorization<'a> {
@@ -287,6 +351,9 @@ impl Bridge {
                     body["height"] = json!(status.height);
                     body["displayId"] = json!(status.display_id.to_string());
                 }
+                if let Some(notice) = notice() {
+                    body["notice"] = notice;
+                }
                 if let Some(focus) = focus_json(&status) {
                     body["focus"] = focus;
                 }
@@ -312,6 +379,8 @@ impl Bridge {
                 validate_send(&op_id, &text)?;
                 self.command(rt, lease, &op_id, &text)
             }
+            Request::Press { label, text } => press(rt, lease, Some((&label, &text))),
+            Request::Halt {} => press(rt, lease, None),
             Request::Start {} => {
                 let mut mic = self.mic.lock().unwrap();
                 if mic.as_ref().is_some_and(|s| s.valid(rt)) {
@@ -441,6 +510,8 @@ mod tests {
         for bad in [
             r#"{"op":"open","path":"foo"}"#,
             r#"{"op":"authorize","pane":"foo"}"#,
+            r#"{"op":"press","label":"Continue"}"#,
+            r#"{"op":"stop","label":"x"}"#,
             r#"{"op":"send","text":"x"}"#,
             r#"{"op":"mic.data","seq":0,"streamId":"id","pcm":"abc","device":"default"}"#,
         ] {

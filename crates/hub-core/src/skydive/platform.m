@@ -221,71 +221,142 @@ static bool owned(id element, pid_t pid) {
         && AXUIElementGetPid((__bridge AXUIElementRef)element, &found) == kAXErrorSuccess && found == pid;
 }
 
-static bool focused(id app, id field, pid_t pid) {
-    return unlocked() && running().processIdentifier == pid && running().active
-        && owned(field, pid) && [attr(app, kAXFocusedUIElementAttribute) isEqual:field]
-        && [attr(field, kAXEnabledAttribute) boolValue] && [attr(field, kAXFocusedAttribute) boolValue];
-}
-
-// Skydive is running but another app is in front: bring it forward, as opening it would. Nothing is typed here.
-static void bringForward(pid_t pid) {
-    NSRunningApplication *app = running();
-    if (!app || app.processIdentifier != pid || app.active) return;
-    [app activateWithOptions:NSApplicationActivateAllWindows];
-    for (int i = 0; i < 12; i++) {
-        usleep(50000);
-        NSRunningApplication *now = running();
-        if (!now || now.processIdentifier != pid || now.active) return;
-    }
-}
-
-// The one text area of the focused window, if there is exactly one: bounded, inside the verified process only.
+// The text areas in Skydive's windows: bounded, inside the verified process only. Its composer is a panel that never
+// makes the app the active one, so neither the front app nor a focused window says anything about it.
 static void collectTextAreas(id element, pid_t pid, int depth, int *visited, NSMutableArray *found) {
-    if (depth > 7 || *visited > 240 || found.count > 1 || !owned(element, pid)) return;
+    if (depth > 9 || *visited > 400 || found.count > 1 || !owned(element, pid)) return;
     *visited += 1;
     NSString *role = attr(element, kAXRoleAttribute);
     if ([role isEqual:@"AXTextArea"]) { [found addObject:element]; return; }
     NSArray *children = attr(element, kAXChildrenAttribute);
-    if (![children isKindOfClass:NSArray.class] || children.count > 48) return;
+    if (![children isKindOfClass:NSArray.class] || children.count > 64) return;
     for (id child in children) collectTextAreas(child, pid, depth + 1, visited, found);
 }
 
-static void focusComposer(id app, pid_t pid) {
-    id window = attr(app, kAXFocusedWindowAttribute);
-    if (!owned(window, pid)) return;
+// The composer: the one enabled text area Skydive shows. With several of them nobody can say which one is meant.
+static id composerIn(id app, pid_t pid, id __strong *host) {
+    NSArray *windows = attr(app, kAXWindowsAttribute);
+    if (![windows isKindOfClass:NSArray.class] || windows.count > 24) return nil;
     NSMutableArray *found = [NSMutableArray array];
     int visited = 0;
-    collectTextAreas(window, pid, 0, &visited, found);
-    if (found.count != 1) return;
-    id field = found.firstObject;
-    if (![attr(field, kAXEnabledAttribute) boolValue]) return;
-    AXUIElementSetAttributeValue((__bridge AXUIElementRef)field, kAXFocusedAttribute, kCFBooleanTrue);
-    usleep(60000);
-}
-
-static bool isSendLabel(NSString *s) {
-    if (![s isKindOfClass:NSString.class]) return false;
-    return [@[@"send", @"send message", @"发送", @"发送消息"] containsObject:s.lowercaseString];
-}
-
-// A direct sibling only, never an app-wide search, generic default button, or global keystroke.
-static id sendButton(id field, pid_t pid) {
-    id parent = attr(field, kAXParentAttribute);
-    if (!owned(parent, pid) || ![attr(parent, kAXRoleAttribute) isEqual:@"AXGroup"]) return nil;
-    NSArray *children = attr(parent, kAXChildrenAttribute);
-    if (![children isKindOfClass:NSArray.class] || children.count > 12 || ![children containsObject:field]) return nil;
-    id result = nil;
-    for (id child in children) {
-        if (!owned(child, pid)) return nil;
-        NSString *role = attr(child, kAXRoleAttribute);
-        if (([role isEqual:@"AXTextArea"] || [role isEqual:@"AXTextField"]) && ![child isEqual:field]) return nil;
-        if (![role isEqual:@"AXButton"]) continue;
-        if (isSendLabel(attr(child, kAXTitleAttribute)) || isSendLabel(attr(child, kAXDescriptionAttribute))) {
-            if (result) return nil;
-            result = child;
-        }
+    for (id window in windows) {
+        NSUInteger before = found.count;
+        collectTextAreas(window, pid, 0, &visited, found);
+        if (host && found.count > before) *host = window;
     }
-    return result;
+    if (found.count != 1 || ![attr(found.firstObject, kAXEnabledAttribute) boolValue]) return nil;
+    return found.firstObject;
+}
+
+static id composer(id app, pid_t pid) { return composerIn(app, pid, NULL); }
+
+static NSInteger lengthOf(id field) {
+    NSNumber *count = attr(field, kAXNumberOfCharactersAttribute);
+    return [count isKindOfClass:NSNumber.class] ? count.integerValue : -1;
+}
+
+// The composer has no send button; Command-Return submits it. The keys go to Skydive's process alone, so nothing
+// lands in the app somebody at the Mac is working in.
+static void pressSubmit(pid_t pid) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef key = CGEventCreateKeyboardEvent(source, 36, down);
+        if (!key) continue;
+        CGEventSetFlags(key, kCGEventFlagMaskCommand);
+        CGEventPostToPid(pid, key);
+        CFRelease(key);
+        usleep(20000);
+    }
+    if (source) CFRelease(source);
+}
+
+// ChatGPT's own way to bring Skydive up. Opened directly, the app inside ChatGPT quits at once because nobody hands
+// it a session.
+static bool launch(void) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+    task.arguments = @[@"-a", host, @"codex://skydive"];
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:nil]) return false;
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+
+// What Skydive shows around its composer: a usage limit, a question, an error, each with its buttons. The composer's
+// own row (placeholder, microphone, stop, close) is told apart by where it is, not by words, which depend on the language.
+static NSString *wordsOf(id element, bool button) {
+    for (NSString *key in button ? @[@"AXTitle", @"AXDescription"] : @[@"AXValue", @"AXTitle", @"AXDescription"]) {
+        NSString *s = attr(element, (__bridge CFStringRef)key);
+        if (![s isKindOfClass:NSString.class]) continue;
+        s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (s.length) return s.length > 240 ? [s substringToIndex:240] : s;
+    }
+    return nil;
+}
+
+static bool isStop(NSString *label) {
+    NSString *s = label.lowercaseString;
+    return [@[@"stop skydive", @"停止 skydive", @"停止skydive"] containsObject:s];
+}
+
+static void collectNotice(id element, pid_t pid, CGRect row, int depth, int *visited, NSMutableArray *texts,
+                          NSMutableArray *buttons, NSMutableArray *stops) {
+    if (depth > 9 || *visited > 400 || !owned(element, pid)) return;
+    *visited += 1;
+    NSString *role = attr(element, kAXRoleAttribute);
+    bool button = [role isEqual:@"AXButton"], text = [role isEqual:@"AXStaticText"];
+    if (button || text) {
+        CGRect at;
+        NSString *words = wordsOf(element, button);
+        if (!words || !frameOf(element, &at)) return;
+        if (button && isStop(words)) { [stops addObject:element]; return; }
+        CGFloat middle = CGRectGetMidY(at);
+        if (middle >= CGRectGetMinY(row) - 14 && middle <= CGRectGetMaxY(row) + 14) return;
+        if (button && buttons.count < 6 && [attr(element, kAXEnabledAttribute) boolValue]) [buttons addObject:@[words, element]];
+        if (text && texts.count < 6) [texts addObject:words];
+        return;
+    }
+    if ([role isEqual:@"AXTextArea"]) return;
+    NSArray *children = attr(element, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class] || children.count > 64) return;
+    for (id child in children) collectNotice(child, pid, row, depth + 1, visited, texts, buttons, stops);
+}
+
+static bool readNotice(pid_t pid, NSMutableArray *texts, NSMutableArray *buttons, NSMutableArray *stops) {
+    id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app) return false;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.35);
+    id window = nil, field = composerIn(app, pid, &window);
+    CGRect row;
+    if (!field || !frameOf(field, &row)) return false;
+    // Only the window the composer is in: settings and other windows are not a message to the user.
+    int visited = 0;
+    if (!owned(window, pid)) return false;
+    collectNotice(window, pid, row, 0, &visited, texts, buttons, stops);
+    return true;
+}
+
+/// {"text":…,"buttons":[…],"canStop":…} as UTF-8 in `out`, or false when there is nothing to read.
+bool rd_sky_notice(char *out, size_t size) {
+    @autoreleasepool {
+        pid_t pid = 0;
+        if (!unlocked() || !trusted() || !(pid = rd_sky_available())) return false;
+        NSMutableArray *texts = [NSMutableArray array], *buttons = [NSMutableArray array], *stops = [NSMutableArray array];
+        if (!readNotice(pid, texts, buttons, stops)) return false;
+        NSMutableArray *labels = [NSMutableArray array];
+        for (NSArray *b in buttons) [labels addObject:b[0]];
+        NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"text": [texts componentsJoinedByString:@"\n"],
+            @"buttons": labels, @"canStop": @(stops.count == 1)} options:0 error:nil];
+        if (!json || json.length + 1 > size) return false;
+        memcpy(out, json.bytes, json.length);
+        out[json.length] = 0;
+        return true;
+    }
+}
+
+// Numbers count down while a message stays the same one.
+static NSString *withoutDigits(NSString *s) {
+    return [[s componentsSeparatedByCharactersInSet:NSCharacterSet.decimalDigitCharacterSet] componentsJoinedByString:@""];
 }
 
 typedef bool (*CheckLease)(const void *);
@@ -295,15 +366,7 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
         if (!text) {
             if (!signedSkydive(0)) return "NOT_INSTALLED";
             if (!check(ctx) || !unlocked()) return "FORBIDDEN";
-            NSTask *task = [NSTask new];
-            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-            // ChatGPT's own way to bring Skydive up. Opened directly, the app inside ChatGPT quits at once
-            // because nobody hands it a session.
-            task.arguments = @[@"-a", host, @"codex://skydive"];
-            task.standardError = NSFileHandle.fileHandleWithNullDevice;
-            if (![task launchAndReturnError:nil]) return "OPEN_FAILED";
-            [task waitUntilExit];
-            if (task.terminationStatus != 0) return "OPEN_FAILED";
+            if (!launch()) return "OPEN_FAILED";
             // Accepted is not shown: say it is open only once it runs.
             for (int i = 0; i < 35; i++) {
                 if (rd_sky_available()) return "OPENED";
@@ -319,47 +382,73 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
         id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
         if (!app) return "FOCUS_REQUIRED";
         AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.35);
-        id field = attr(app, kAXFocusedUIElementAttribute);
-        if (!focused(app, field, pid)) {
-            // The instruction comes from a phone: nobody is at the Mac to click Skydive's field first. Bring the
-            // app forward and, if its window has exactly one text area, put the keyboard there; every check below
-            // still has to pass on the field that ends up focused.
+        id field = composer(app, pid);
+        if (!field) {
+            // Put away on the Mac: bring the composer back, as the button on the phone does.
             if (!check(ctx)) return "FORBIDDEN";
-            bringForward(pid);
-            field = attr(app, kAXFocusedUIElementAttribute);
-            if (!focused(app, field, pid)) {
-                focusComposer(app, pid);
-                field = attr(app, kAXFocusedUIElementAttribute);
+            if (!launch()) return "OPEN_FAILED";
+            for (int i = 0; i < 15 && !field; i++) {
+                usleep(100000);
+                field = composer(app, pid);
             }
         }
-        if (!focused(app, field, pid)) return "FOCUS_REQUIRED";
-        NSString *role = attr(field, kAXRoleAttribute);
-        NSString *subrole = attr(field, kAXSubroleAttribute);
-        if (!([role isEqual:@"AXTextArea"] || [role isEqual:@"AXTextField"])
-            || (subrole && ![subrole isEqual:@"AXStandardTextField"] && ![subrole isEqual:@"AXUnknown"]))
-            return "FOCUS_REQUIRED";
-        id button = sendButton(field, pid);
-        // A single-line field with no send control could instead be a preferences or search box.
-        if (!button && ![role isEqual:@"AXTextArea"]) return "FOCUS_REQUIRED";
+        if (!field || !owned(field, pid)) return "FOCUS_REQUIRED";
         AXUIElementRef element = (__bridge AXUIElementRef)field;
-        Boolean writable = false;
-        if (AXUIElementIsAttributeSettable(element, kAXValueAttribute, &writable) != kAXErrorSuccess || !writable)
-            return "FOCUS_REQUIRED";
-        if (!focused(app, field, pid)) return "FOCUS_REQUIRED";
-        NSNumber *count = attr(field, kAXNumberOfCharactersAttribute);
-        if (![count isKindOfClass:NSNumber.class]) return "FOCUS_REQUIRED";
-        if (count.integerValue != 0) return "DRAFT_EXISTS";
+        // Somebody's words are in it: they are neither overwritten nor sent.
+        NSInteger present = lengthOf(field);
+        if (present < 0) return "FOCUS_REQUIRED";
+        if (present > 0) return "DRAFT_EXISTS";
         if (!check(ctx)) return "FORBIDDEN";
-        AXError error = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)message);
+        AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
+        // Written as typing would, so that the composer notices; as a whole value where that is not offered.
+        AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)message);
+        if (error != kAXErrorSuccess && error != kAXErrorCannotComplete)
+            error = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)message);
+        if (error == kAXErrorAPIDisabled) return "AX_REQUIRED";
         if (error == kAXErrorCannotComplete) return "OUTCOME_UNKNOWN";
         if (error != kAXErrorSuccess) return "WRITE_FAILED";
-        if (!focused(app, field, pid) || ![attr(field, kAXValueAttribute) isEqual:message]) return "OUTCOME_UNKNOWN";
-        if (!button || ![button isEqual:sendButton(field, pid)] || ![attr(button, kAXEnabledAttribute) boolValue])
-            return "FILLED";
-        if (!focused(app, field, pid) || ![attr(field, kAXValueAttribute) isEqual:message] || !check(ctx)) return "FILLED";
-        error = AXUIElementPerformAction((__bridge AXUIElementRef)button, kAXPressAction);
-        if (error == kAXErrorCannotComplete) return "OUTCOME_UNKNOWN";
-        return error == kAXErrorSuccess ? "SENT" : "FILLED";
+        usleep(80000);
+        if (![attr(field, kAXValueAttribute) isEqual:message]) return "OUTCOME_UNKNOWN";
+        if (!check(ctx) || rd_sky_available() != pid) return "FILLED";
+        pressSubmit(pid);
+        // Sent is what empties the composer (or replaces it); anything else is left filled for the user to see.
+        for (int i = 0; i < 12; i++) {
+            usleep(100000);
+            if (lengthOf(field) == 0 || composer(app, pid) == nil) return "SENT";
+        }
+        return "FILLED";
+    }
+}
+
+/// Presses the button the user tapped on their device, if the message it belongs to is still the one shown.
+/// A NULL label is Skydive's own stop.
+const char *rd_sky_press(const char *label, const char *shown, CheckLease check, const void *ctx) {
+    @autoreleasepool {
+        if (!unlocked()) return "LOCKED";
+        if (!trusted()) return "AX_REQUIRED";
+        pid_t pid = rd_sky_available();
+        if (!pid) return "NOT_RUNNING";
+        NSMutableArray *texts = [NSMutableArray array], *buttons = [NSMutableArray array], *stops = [NSMutableArray array];
+        if (!readNotice(pid, texts, buttons, stops)) return "CHANGED";
+        id target = nil;
+        if (!label) {
+            if (stops.count == 1) target = stops.firstObject;
+        } else {
+            NSString *wanted = @(label), *before = shown ? @(shown) : nil;
+            if (!wanted || !before) return "BAD_REQUEST";
+            if (![withoutDigits(before) isEqual:withoutDigits([texts componentsJoinedByString:@"\n"])]) return "CHANGED";
+            for (NSArray *b in buttons) {
+                if (![b[0] isEqual:wanted]) continue;
+                if (target) return "CHANGED";
+                target = b[1];
+            }
+        }
+        if (!target) return "CHANGED";
+        if (!check(ctx) || !owned(target, pid)) return "FORBIDDEN";
+        AXError error = AXUIElementPerformAction((__bridge AXUIElementRef)target, kAXPressAction);
+        if (error == kAXErrorAPIDisabled) return "AX_REQUIRED";
+        // The message may go away before it answers: the press was made.
+        return error == kAXErrorSuccess || error == kAXErrorCannotComplete ? "PRESSED" : "CHANGED";
     }
 }
 

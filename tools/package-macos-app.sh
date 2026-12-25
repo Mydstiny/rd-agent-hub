@@ -76,10 +76,18 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# A self-signed certificate of this name in the keychain gives local builds one lasting identity, so macOS keeps the
+# permissions the user gave the app when it is replaced by the next build. Without it the build is signed ad hoc.
+LOCAL_IDENTITY="RD Agent Hub Local Signing"
+if [[ -z "${CODESIGN_IDENTITY:-}" ]] && security find-certificate -c "$LOCAL_IDENTITY" >/dev/null 2>&1; then
+  CODESIGN_IDENTITY="$LOCAL_IDENTITY"
+fi
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 if command -v codesign >/dev/null 2>&1; then
   if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
     codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+  elif [[ "$CODESIGN_IDENTITY" == "$LOCAL_IDENTITY" ]]; then
+    codesign --force --deep --timestamp=none --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
   else
     codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
   fi
