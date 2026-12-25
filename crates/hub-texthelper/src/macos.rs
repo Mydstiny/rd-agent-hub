@@ -349,22 +349,24 @@ pub fn is_accessibility_trusted_for(app: &str) -> bool {
 /// The app's own bundle id, as in `tauri.conf.json`; the reset below never touches another app's entry.
 const BUNDLE_ID: &str = "com.remotedesktop.agenthub";
 
-pub fn request_accessibility(app: Option<&str>) -> Result<AccessRequest, String> {
+pub fn request_accessibility(app: Option<&str>, new_build: bool) -> Result<AccessRequest, String> {
     static ASKED: AtomicBool = AtomicBool::new(false);
     if trusted(app, false) {
         return Ok(AccessRequest::Granted);
     }
-    // Nothing at all is allowed: an entry that is there anyway belongs to an earlier build and is void.
-    if unsafe { AXIsProcessTrusted() } == 0 {
+    let any = unsafe { AXIsProcessTrusted() } != 0;
+    // An entry of an earlier build is void. One made since is the user's work, even when it allows nothing yet.
+    if new_build && !any {
         let _ = std::process::Command::new("/usr/bin/tccutil")
             .args(["reset", "Accessibility", BUNDLE_ID])
             .output();
     }
     let per_app = per_app_constants().is_some();
     if per_app {
-        // For one app the system asks by itself; for all of them it only lists this app under 「Recently Requested」.
+        // Lists this app under 「Recently Requested」. Once the user has let it control some app, the system asks
+        // about another one by itself; before that it stays silent, and the app has to be added in the settings.
         trusted(app, true);
-        if app.is_some() && !ASKED.swap(true, Ordering::SeqCst) {
+        if app.is_some() && any && !ASKED.swap(true, Ordering::SeqCst) {
             return Ok(AccessRequest::Asked);
         }
     }

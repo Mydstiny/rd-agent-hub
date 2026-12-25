@@ -42,6 +42,7 @@ pub use paths::HubPaths;
 pub use pki::{PkiManager, compute_sas};
 pub use runtime::{HubRuntime, RuntimeTuning};
 pub use server::{RunningServer, start_server};
+pub use skydive::SKYDIVE_BUNDLE_ID;
 pub use spectate::{LogTailChunk, LogTailWatcher};
 pub use worktree::{StoredWorktree, WorktreeDiskUsage};
 

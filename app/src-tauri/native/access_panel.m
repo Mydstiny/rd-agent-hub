@@ -1,6 +1,7 @@
 // The strip that sits beside System Settings while the user allows Accessibility. What there is to do depends on the
 // system: up to macOS 26 the Hub's own icon is dragged from the strip into the list; 27.0 to 27.2 list the Hub with a
-// switch; from 27.3 on the list takes neither, and the app is added with the button under it. The strip only reads
+// switch; from 27.3 on the list takes neither: the app is added with the button under it, and an app it may control
+// is chosen in an open panel, into which its icon can be dragged from the strip. The strip only reads
 // where the Settings windows are; whether the permission is there it asks its caller.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -30,6 +31,8 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 @property(nonatomic) NSPoint downAt;
 @property(nonatomic) BOOL dragging;
 @property(nonatomic) RDMode mode;
+/// What the drag carries; without it the tile shows the buttons under the list.
+@property(nonatomic) NSURL *file;
 @property(nonatomic) CGFloat press;
 @end
 
@@ -54,23 +57,26 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 @property(nonatomic) RDMode mode;
 /// Settings shows another window of its own: the user is choosing the app, or confirming.
 @property(nonatomic) BOOL second;
+@property(nonatomic) NSRect secondFrame, lastSecond;
+/// The app to choose in the second step, if one is to be chosen.
+@property(nonatomic) NSURL *target;
 - (void)moveTo:(RDStep)step;
 @end
 
 @implementation RDDragIcon
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
-- (void)resetCursorRects { if (self.mode == RDModeDrag) [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
+- (void)resetCursorRects { if (self.file) [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
 
 - (void)drawRect:(NSRect)dirty {
-    if (self.mode == RDModeAdd) { [self drawAdd]; return; }
+    if (self.mode == RDModeAdd && !self.file) { [self drawAdd]; return; }
     NSRect slot = NSInsetRect(self.bounds, 1.5, 1.5);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:slot xRadius:18 yRadius:18];
     CGFloat dash[] = {5, 4};
     [path setLineDash:dash count:2 phase:0];
     path.lineWidth = 1.5;
     [[NSColor.labelColor colorWithAlphaComponent:self.dragging ? 0.35 : 0.18] setStroke];
-    if (self.mode == RDModeDrag) [path stroke];
+    if (self.file) [path stroke];
     NSRect at = NSMakeRect((NSWidth(self.bounds) - kIcon) / 2, (NSHeight(self.bounds) - kIcon) / 2, kIcon, kIcon);
     [self.image drawInRect:at fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
                   fraction:self.dragging ? 0.25 : 1 respectFlipped:YES hints:nil];
@@ -108,15 +114,15 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 - (void)mouseDown:(NSEvent *)event { self.downAt = event.locationInWindow; }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (self.dragging || self.mode != RDModeDrag) return;
+    if (self.dragging || !self.file) return;
     NSPoint p = event.locationInWindow;
     if (hypot(p.x - self.downAt.x, p.y - self.downAt.y) < 3) return;
     [self beginWith:event];
 }
 
 - (NSDraggingSession *)beginWith:(NSEvent *)event {
-    // The app itself as a file, exactly what dragging it from Finder would carry.
-    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:NSBundle.mainBundle.bundleURL];
+    // The app as a file, exactly what dragging it from Finder would carry.
+    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:self.file];
     NSRect at = NSMakeRect((NSWidth(self.bounds) - kIcon) / 2, (NSHeight(self.bounds) - kIcon) / 2, kIcon, kIcon);
     [item setDraggingFrame:at contents:self.image];
     NSDraggingSession *session = [self beginDraggingSessionWithItems:@[item] event:event source:self];
@@ -131,13 +137,13 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 - (void)draggingSession:(NSDraggingSession *)s willBeginAtPoint:(NSPoint)p {
     self.dragging = YES;
     self.needsDisplay = YES;
-    [self.owner moveTo:RDStepDragging];
+    if (self.mode == RDModeDrag) [self.owner moveTo:RDStepDragging];
 }
 
 - (void)draggingSession:(NSDraggingSession *)s endedAtPoint:(NSPoint)p operation:(NSDragOperation)operation {
     self.dragging = NO;
     self.needsDisplay = YES;
-    [self.owner moveTo:operation == NSDragOperationNone ? RDStepDrag : RDStepConfirm];
+    if (self.mode == RDModeDrag) [self.owner moveTo:operation == NSDragOperationNone ? RDStepDrag : RDStepConfirm];
 }
 @end
 
@@ -152,12 +158,13 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 
 @implementation RDAccessPanel
 
-- (instancetype)initWithTexts:(NSArray<NSString *> *)texts check:(RDAccessCheck)check done:(RDAccessDone)done {
+- (instancetype)initWithTexts:(NSArray<NSString *> *)texts target:(NSURL *)target check:(RDAccessCheck)check done:(RDAccessDone)done {
     if (!(self = [super init])) return nil;
     _texts = texts;
     _done = done;
     _check = check;
     _mode = rd_access_mode();
+    _target = target;
     _began = CACurrentMediaTime();
 
     NSRect frame = NSMakeRect(0, 0, kWidth, kHeight);
@@ -191,6 +198,7 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     _icon = [[RDDragIcon alloc] initWithFrame:NSMakeRect(16, 16, 80, 80)];
     _icon.owner = self;
     _icon.mode = _mode;
+    if (_mode == RDModeDrag) _icon.file = NSBundle.mainBundle.bundleURL;
     _icon.image = art;
     _icon.toolTip = texts[0];
     _icon.accessibilityElement = YES;
@@ -255,7 +263,18 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     self.title.stringValue = title;
     self.hint.stringValue = hint;
     [self showMark];
-    if (step == RDStepDrag) [self demonstrate]; else [self.ghostIcon removeAllAnimations];
+    if (self.mode == RDModeAdd) {
+        self.icon.file = step == RDStepConfirm ? self.target : nil;
+        self.icon.image = [NSWorkspace.sharedWorkspace iconForFile:(self.icon.file ?: NSBundle.mainBundle.bundleURL).path];
+        self.ghostIcon.contents = self.icon.image;
+        self.icon.needsDisplay = YES;
+        [self.icon.window invalidateCursorRectsForView:self.icon];
+        // The windows of the second step are modal ones, above ordinary floating windows.
+        NSWindowLevel level = step == RDStepConfirm ? NSModalPanelWindowLevel + 1 : NSFloatingWindowLevel;
+        self.panel.level = level;
+        self.ghost.level = level;
+    }
+    if (step == RDStepDrag || (step == RDStepConfirm && self.icon.file)) [self demonstrate]; else [self.ghostIcon removeAllAnimations];
     if (step != RDStepDragging)
         NSAccessibilityPostNotificationWithUserInfo(self.panel, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: title, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
@@ -278,19 +297,21 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     pid_t pid = apps.firstObject.processIdentifier;
     NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    CGRect best = CGRectZero;
-    int large = 0;
+    CGRect best = CGRectZero, other = CGRectZero;
     for (NSDictionary *w in windows) {
         CGRect r;
         if ([w[(id)kCGWindowOwnerPID] intValue] != pid) continue;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
-        if (r.size.width >= 240 && r.size.height >= 160) large++;
+        if (r.size.width < 240 || r.size.height < 160) continue;
+        // Front to back: a window over the main one is the sheet or panel in use.
+        if (CGRectIsEmpty(other)) other = r;
         if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
         if (r.size.width * r.size.height > best.size.width * best.size.height) best = r;
     }
-    self.second = large > 1;
     if (best.size.width < 300 || best.size.height < 200) return NSZeroRect;
     CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+    self.second = !CGRectIsEmpty(other) && !CGRectEqualToRect(other, best);
+    self.secondFrame = NSMakeRect(other.origin.x, top - CGRectGetMaxY(other), other.size.width, other.size.height);
     return NSMakeRect(best.origin.x, top - CGRectGetMaxY(best), best.size.width, best.size.height);
 }
 
@@ -317,20 +338,27 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
         else y = MAX(NSMinY(room), NSMinY(self.settings) + 16);
     }
     [self.panel setFrameOrigin:NSMakePoint(round(x), round(y))];
-    [self.ghost setFrame:NSUnionRect(self.settings, self.panel.frame) display:NO];
+    [self coverGhost];
     [self showMark];
-    if (self.step == RDStepDrag) [self demonstrate];
+    if (self.step != RDStepDone) [self demonstrate];
+}
+
+- (void)coverGhost {
+    NSRect all = NSUnionRect(self.settings, self.panel.frame);
+    [self.ghost setFrame:self.second ? NSUnionRect(all, self.secondFrame) : all display:NO];
 }
 
 // The icon travels from the strip into the list and fades there, again and again, until the user takes it.
 - (void)demonstrate {
     [self.ghostIcon removeAllAnimations];
-    if (self.mode != RDModeDrag) return;
+    if (!self.icon.file) return;
     if (NSIsEmptyRect(self.settings) || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
     NSPoint origin = self.ghost.frame.origin;
     NSRect slot = [self.panel convertRectToScreen:[self.icon convertRect:self.icon.bounds toView:nil]];
     CGPoint from = CGPointMake(NSMidX(slot) - origin.x, NSMidY(slot) - origin.y);
-    CGPoint to = CGPointMake([self listCentre] - origin.x, NSMinY(self.settings) + NSHeight(self.settings) * 0.56 - origin.y);
+    NSRect over = self.mode == RDModeAdd ? self.secondFrame : self.settings;
+    CGPoint to = CGPointMake((self.mode == RDModeAdd ? NSMidX(over) : [self listCentre]) - origin.x,
+                             NSMinY(over) + NSHeight(over) * 0.56 - origin.y);
     CGMutablePathRef path = CGPathCreateMutable();
     CGPathMoveToPoint(path, NULL, from.x, from.y);
     // A slight bow, as a hand would carry it.
@@ -390,7 +418,11 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     if (!NSEqualRects(found, self.settings)) { self.settings = found; [self place]; }
     if (self.mode == RDModeAdd && self.step != RDStepDone) {
         RDStep now2 = self.second ? RDStepConfirm : RDStepDrag;
-        if (now2 != self.step) [self moveTo:now2];
+        if (now2 != self.step || (self.second && !NSEqualRects(self.secondFrame, self.lastSecond))) {
+            self.lastSecond = self.secondFrame;
+            [self coverGhost];
+            [self moveTo:now2];
+        }
         if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
             double beat = fmod(now - self.began, 1.8);
             self.icon.press = beat < 0.5 ? sin(beat / 0.5 * M_PI) : 0;
@@ -420,10 +452,21 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 
 static RDAccessPanel *current;
 
+// Where the app with this id is. A copy inside another app's bundle is the last choice: open panels treat those as files.
+static NSURL *locate(NSString *identifier) {
+    NSURL *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier].firstObject.bundleURL;
+    if (running) return running;
+    NSArray<NSURL *> *all = nil;
+    if (@available(macOS 12.0, *)) all = [NSWorkspace.sharedWorkspace URLsForApplicationsWithBundleIdentifier:identifier];
+    for (NSURL *url in all) if (![url.path containsString:@".app/"]) return url;
+    return all.firstObject ?: [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:identifier];
+}
+
+/// `target` is the id of the app to choose, or NULL when every app is to be allowed.
 /// Main thread only. Eight texts: title, hint, while dragging, second step, its hint, done, its hint, close.
-void rd_access_panel_show(const char *const *texts, RDAccessCheck check, RDAccessDone done) {
+void rd_access_panel_show(const char *const *texts, const char *target, RDAccessCheck check, RDAccessDone done) {
     NSMutableArray<NSString *> *words = [NSMutableArray array];
     for (int i = 0; i < 8; i++) [words addObject:@(texts[i])];
     [current finish:NO];
-    current = [[RDAccessPanel alloc] initWithTexts:words check:check done:done];
+    current = [[RDAccessPanel alloc] initWithTexts:words target:target ? locate(@(target)) : nil check:check done:done];
 }

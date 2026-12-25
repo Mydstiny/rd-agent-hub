@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn rd_access_mode() -> i32;
     fn rd_access_panel_show(
         texts: *const *const c_char,
+        target: *const c_char,
         check: extern "C" fn() -> bool,
         done: extern "C" fn(bool),
     );
@@ -46,15 +47,15 @@ fn steps(mode: i32, skydive: bool, zh: bool) -> [&'static str; 5] {
             "点列表底部的「＋」，选 RD Agent Hub",
             "列表里已经有它的话，点它右边的 ⓘ",
             "",
-            "点「选取App」，再选 Skydive",
-            "设为 At Any Time，以后就不用每天确认",
+            "点「选取App」，把 Skydive 拖进去",
+            "它在隐藏文件夹里，搜不到。拖进选取窗口，再点「打开」",
         ],
         (2, true, false) => [
             "Click + under the list and choose RD Agent Hub",
             "If it is already listed, click the ⓘ beside it",
             "",
-            "Click Choose Apps and choose Skydive",
-            "Set it to At Any Time so that you are not asked every day",
+            "Click Choose Apps and drag Skydive in",
+            "It is in a hidden folder and cannot be searched for. Drop it on the panel, then click Open",
         ],
         (1, _, true) => [
             "打开 RD Agent Hub 的开关",
@@ -143,6 +144,11 @@ pub(crate) fn show(app: &AppHandle, rt: &Arc<HubRuntime>, skydive: bool, from_po
             .collect();
         let texts: Vec<*const c_char> = words.iter().map(|s| s.as_ptr()).collect();
         // The strip copies the eight texts before this returns.
-        unsafe { rd_access_panel_show(texts.as_ptr(), allowed, finished) };
+        let target = if skydive {
+            hub_core::SKYDIVE_BUNDLE_ID.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        unsafe { rd_access_panel_show(texts.as_ptr(), target, allowed, finished) };
     });
 }

@@ -1343,8 +1343,30 @@ impl HubRuntime {
 
     /// Asks for Accessibility: with Skydive only, or with every app (the text input helper).
     pub fn request_accessibility(&self, skydive: bool) -> HubResult<hub_texthelper::AccessRequest> {
-        hub_texthelper::request_accessibility(skydive.then_some(crate::skydive::BUNDLE_ID))
+        let app = skydive.then_some(crate::skydive::BUNDLE_ID);
+        hub_texthelper::request_accessibility(app, self.first_request_of_this_build())
             .map_err(|msg| HubError::protocol(ErrorCode::CapabilityUnavailable, msg))
+    }
+
+    /// True once per installed build: macOS ties a permission to the build it was given to.
+    fn first_request_of_this_build(&self) -> bool {
+        let Some(build) = std::env::current_exe()
+            .and_then(std::fs::metadata)
+            .ok()
+            .and_then(|m| {
+                let at = m
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some(format!("{}-{}", m.len(), at.as_millis()))
+            })
+        else {
+            return false;
+        };
+        let note = self.paths.root().join("access-build");
+        let known = std::fs::read_to_string(&note).is_ok_and(|b| b == build);
+        !known && std::fs::write(&note, build).is_ok()
     }
 
     pub fn accessibility_allowed(&self, skydive: bool) -> bool {

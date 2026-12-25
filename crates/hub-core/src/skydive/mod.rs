@@ -12,6 +12,8 @@ pub(crate) use mac::Bridge;
 
 /// The app the instructions go to; the only one the Hub needs to control for them.
 pub(crate) const BUNDLE_ID: &str = "com.openai.sky.dive";
+/// The same, for the menu-bar app's native code.
+pub const SKYDIVE_BUNDLE_ID: &std::ffi::CStr = c"com.openai.sky.dive";
 
 type Code = &'static str;
 

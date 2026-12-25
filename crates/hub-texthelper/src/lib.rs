@@ -222,17 +222,17 @@ pub fn is_accessibility_trusted_for(app: &str) -> bool {
     }
 }
 
-/// Asks for Accessibility with every app, or with `app` only, in the way this system offers. A void entry of an
-/// earlier build is dropped first; allowing it stays with the user. Asked for one app a second time, it opens the
-/// settings, because the system does not repeat a question that was put off.
-pub fn request_accessibility(app: Option<&str>) -> Result<AccessRequest, String> {
+/// Asks for Accessibility with every app, or with `app` only, in the way this system offers. With `new_build`
+/// a void entry of the build before is dropped first; allowing it stays with the user. Asked for one app a second
+/// time, it opens the settings, because the system does not repeat a question that was put off.
+pub fn request_accessibility(app: Option<&str>, new_build: bool) -> Result<AccessRequest, String> {
     #[cfg(target_os = "macos")]
     {
-        macos::request_accessibility(app)
+        macos::request_accessibility(app, new_build)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
+        let _ = (app, new_build);
         open_accessibility_settings().map(|()| AccessRequest::Settings)
     }
 }

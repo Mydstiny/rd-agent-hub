@@ -175,7 +175,7 @@ def main():
         if os.path.isdir(app):  # the remote AI tour shows the Hub as it looks on the computer
             shutil.copy(os.path.join(UI, 'hub-logo.png'), os.path.join(app, 'hub_logo.png'))
             with open(os.path.join(app, 'hub_mark.svg'), 'w') as f:
-                f.write(mark() + '\n')
+                f.write(mark().replace('#000', '#fff') + '\n')
     for name, svg in (('hub-logo.svg', logo()), ('hub-mark.svg', mark())):
         with open(os.path.join(ROOT, 'tools/icons', name), 'w') as f:
             f.write(svg + '\n')
