@@ -523,14 +523,11 @@ async fn reads_sessions_history_and_config_from_records() {
             .items
             .is_empty()
     );
+    let config = s.adapter.read_config("wb-1").await.unwrap();
+    assert_eq!(config.model.as_deref(), Some("demo-model"));
     assert_eq!(
-        s.adapter
-            .read_config("wb-1")
-            .await
-            .unwrap()
-            .model
-            .as_deref(),
-        Some("demo-model")
+        config.mode, "",
+        "not in the records: the Hub keeps the user's choice"
     );
 
     let items = s

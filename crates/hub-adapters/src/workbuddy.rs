@@ -709,7 +709,11 @@ impl HarnessAdapter for WorkBuddyAdapter {
         let meta = tokio::task::spawn_blocking(move || session_meta(&path))
             .await
             .ok()??;
-        meta.config.model.is_some().then_some(meta.config)
+        let mut config = meta.config;
+        // The records do not say which permission mode a session is in. Named here, the stand-in replaced the
+        // user's own choice each time the session was read after a Hub restart.
+        config.mode = String::new();
+        config.model.is_some().then_some(config)
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
