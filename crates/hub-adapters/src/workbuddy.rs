@@ -749,6 +749,7 @@ impl HarnessAdapter for WorkBuddyAdapter {
         if norm != NormMode::Native {
             flag("--permission-mode", mode_id);
         }
+        let resumed = spec.native_id.is_some();
         let session_id = match spec.native_id {
             Some(id) => {
                 flag("--resume", &id);
@@ -783,6 +784,7 @@ impl HarnessAdapter for WorkBuddyAdapter {
             },
             StreamSessionShared {
                 flavor: StreamFlavor::WorkBuddy,
+                replays: resumed,
                 active_sessions: Arc::clone(&self.active_sessions),
                 recently_closed: Arc::clone(&self.recently_closed),
                 last_quota: Arc::new(Mutex::new(None)),
@@ -792,8 +794,6 @@ impl HarnessAdapter for WorkBuddyAdapter {
                 on_model_answer: None,
             },
         );
-        // Resuming replays the session's state after `initialize` and ends it with a stray
-        // `result`; the second answer proves the replay was read before the first turn starts.
         let started = async {
             session
                 .send_control_request(json!({ "subtype": "initialize" }))

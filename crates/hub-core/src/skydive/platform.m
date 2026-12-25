@@ -7,6 +7,7 @@
 #import <unistd.h>
 
 static NSString *const bundle = @"com.openai.sky.dive";
+static NSString *const host = @"/Applications/ChatGPT.app";
 static NSString *const installation = @"/Applications/ChatGPT.app/Contents/Resources/Skydive.app";
 
 static bool unlocked(void) {
@@ -42,10 +43,18 @@ static bool signedSkydive(pid_t pid) {
     return valid;
 }
 
+// ChatGPT runs Skydive from inside itself or, in newer versions, from a copy it keeps in the user's Codex
+// folder. Whoever talks to it checks its signature as well (`signedSkydive`).
+static bool knownPlace(NSString *path) {
+    return [path isEqualToString:installation]
+        || ([path hasPrefix:[NSHomeDirectory() stringByAppendingString:@"/"]]
+            && [path hasSuffix:@"/skydive/Skydive.app"]);
+}
+
 static NSRunningApplication *running(void) {
     NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle];
     NSRunningApplication *app = apps.firstObject;
-    if (apps.count != 1 || app.terminated || ![app.bundleURL.path isEqualToString:installation]) return nil;
+    if (apps.count != 1 || app.terminated || !knownPlace(app.bundleURL.path)) return nil;
     return app;
 }
 
@@ -279,11 +288,19 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
             if (!check(ctx) || !unlocked()) return "FORBIDDEN";
             NSTask *task = [NSTask new];
             task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-            task.arguments = @[installation];
+            // ChatGPT's own way to bring Skydive up. Opened directly, the app inside ChatGPT quits at once
+            // because nobody hands it a session.
+            task.arguments = @[@"-a", host, @"codex://skydive"];
             task.standardError = NSFileHandle.fileHandleWithNullDevice;
             if (![task launchAndReturnError:nil]) return "OPEN_FAILED";
             [task waitUntilExit];
-            return task.terminationStatus == 0 ? "OPENED" : "OPEN_FAILED";
+            if (task.terminationStatus != 0) return "OPEN_FAILED";
+            // Accepted is not shown: say it is open only once it runs.
+            for (int i = 0; i < 35; i++) {
+                if (rd_sky_available()) return "OPENED";
+                usleep(100000);
+            }
+            return "NOT_RUNNING";
         }
         if (!AXIsProcessTrusted()) return "AX_REQUIRED";
         pid_t pid = rd_sky_available();

@@ -165,6 +165,54 @@ async fn nothing_is_started_without_a_sign_in() {
     assert!(s.spawner.captured_spawns().is_empty());
 }
 
+/// The CLI answers its control requests before it has repeated the old conversation, so the repeat
+/// arrives after the new message went out.
+#[tokio::test]
+async fn a_late_repeat_of_the_old_conversation_does_not_end_the_new_turn() {
+    let said = |id: &str, t: &str| {
+        out(
+            json!({"type":"assistant","message":{"id":id,"role":"assistant",
+            "content":[{"type":"text","text":t}]}}),
+        )
+    };
+    let live = |event: Value| out(json!({"type":"stream_event","event":event}));
+    let lines = [
+        expect_control("initialize"),
+        reply(json!({})),
+        expect_control("get_available_models"),
+        reply(json!({"models":[]})),
+        json!({"dir":"in","expect":{"type":"user"}}),
+        said("m-old", "old answer"),
+        out(json!({"type":"result","subtype":"success","is_error":false,"result":""})),
+        live(json!({"type":"message_start","message":{"id":"m-new"}})),
+        live(
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        live(
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"new answer"}}),
+        ),
+        live(json!({"type":"content_block_stop","index":0})),
+        said("m-new", "new answer"),
+        out(json!({"type":"result","subtype":"success","is_error":false,"result":"new answer"})),
+    ];
+    let s = Setup::new(steps(&lines)).signed_in();
+    let (tx, mut rx) = unbounded_channel();
+    let mut sess = s
+        .adapter
+        .open(s.spec(Some("wb-1"), ConfigPatch::default()), tx)
+        .await
+        .unwrap();
+    sess.send(text("again"), SendMode::New).await.unwrap();
+    let mut seen = Vec::new();
+    until(&mut rx, &mut seen, |e| {
+        matches!(e, AdapterEvent::TurnCompleted { .. })
+    })
+    .await;
+    let log = format!("{seen:?}");
+    assert!(log.contains("new answer"), "{log}");
+    assert!(!log.contains("old answer"), "{log}");
+}
+
 #[tokio::test]
 async fn resumed_session_replays_a_turn_with_approval_question_steer_and_interrupt() {
     let s = Setup::new(parse_fixture_ndjson(SESSION).unwrap()).signed_in();

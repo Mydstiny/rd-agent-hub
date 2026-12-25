@@ -666,6 +666,7 @@ impl HarnessAdapter for ClaudeAdapter {
             },
             StreamSessionShared {
                 flavor: StreamFlavor::Claude,
+                replays: false,
                 active_sessions: Arc::clone(&self.active_sessions),
                 recently_closed: Arc::clone(&self.recently_closed),
                 last_quota: Arc::clone(&self.last_quota),
@@ -1029,6 +1030,8 @@ pub fn parse_claude_agents_json(stdout: &str) -> Vec<ExternalActivity> {
 /// Adapter state a stream-json session shares with its adapter.
 pub(crate) struct StreamSessionShared {
     pub(crate) flavor: StreamFlavor,
+    /// The CLI first repeats the resumed conversation and closes that with a `result` of its own.
+    pub(crate) replays: bool,
     pub(crate) active_sessions: Arc<Mutex<HashSet<String>>>,
     pub(crate) recently_closed: Arc<RecentlyClosedTracker>,
     pub(crate) last_quota: Arc<Mutex<Option<Quota>>>,
@@ -1096,6 +1099,7 @@ pub(crate) fn start_stream_session(
         pending_approvals: Arc::clone(&pending_approvals),
         pending_questions: Arc::clone(&pending_questions),
         flavor: shared.flavor,
+        replays: shared.replays,
         on_auth_error: shared.on_auth_error,
         on_model_answer: shared.on_model_answer,
         last_quota: shared.last_quota,
@@ -1574,6 +1578,7 @@ impl LiveSession for ClaudeSession {
 
 struct ClaudeReaderCtx {
     flavor: StreamFlavor,
+    replays: bool,
     on_auth_error: Option<LoginHook>,
     on_model_answer: Option<LoginHook>,
     sink: EventSink,
@@ -2009,6 +2014,9 @@ async fn run_claude_reader(
     let mut last_call_context_used: Option<u64> = None;
     let mut stop_line_seen = false;
     let mut shown = ShownText::default();
+    // What the CLI repeats of a resumed conversation can still be coming when the first turn is sent. Its
+    // `result` must not end that turn, nor its messages appear a second time.
+    let mut replaying = ctx.replays;
     // An API error the CLI wrote as an assistant message; the `result` normally repeats it.
     let mut error_message: Option<String> = None;
 
@@ -2021,8 +2029,21 @@ async fn run_claude_reader(
             continue;
         };
         let ty = msg.get("type").and_then(Value::as_str).unwrap_or("");
-        // WorkBuddy closes the replay of a resumed session with a `result` of its own, before
-        // anything was sent. It belongs to no turn.
+        if replaying {
+            let failed = msg.get("is_error").and_then(Value::as_bool) == Some(true);
+            match ty {
+                "assistant" | "user" => continue,
+                "result" if !failed => {
+                    replaying = false;
+                    continue;
+                }
+                // Repeated messages come whole: text that streams in, a question to the user or a
+                // failure is the new turn, from a CLI that repeated nothing.
+                "stream_event" | "control_request" | "result" => replaying = false,
+                _ => {}
+            }
+        }
+        // Nothing was sent yet: it belongs to no turn.
         if ctx.flavor == StreamFlavor::WorkBuddy
             && matches!(ty, "assistant" | "user" | "stream_event" | "result")
             && ctx.live.last_turn().is_none()
