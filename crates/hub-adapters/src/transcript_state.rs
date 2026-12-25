@@ -298,6 +298,13 @@ pub fn workbuddy_turn(entries: &[Value], _whole: bool) -> TranscriptTurn {
     for v in entries.iter().rev() {
         return match (str_at(v, "/type"), str_at(v, "/role")) {
             ("acp-terminal-state", _) => TranscriptTurn::Finished,
+            // Stopping a turn closes its open call with this and writes nothing after it.
+            ("function_call_result", _)
+                if str_at(v, "/status") == "incomplete"
+                    && str_at(v, "/output/text") == "Interrupted by user" =>
+            {
+                TranscriptTurn::Finished
+            }
             ("function_call", _) => TranscriptTurn::Running { tool_open: true },
             ("function_call_result" | "reasoning", _) => {
                 TranscriptTurn::Running { tool_open: false }
@@ -325,6 +332,25 @@ mod tests {
     }
     fn resp(kind: &str) -> Value {
         json!({ "type": "response_item", "payload": { "type": kind } })
+    }
+
+    #[test]
+    fn a_stopped_workbuddy_call_ends_its_turn_and_a_denied_one_does_not() {
+        let result = |text: &str| {
+            [
+                json!({ "type": "function_call", "callId": "c" }),
+                json!({ "type": "function_call_result", "callId": "c", "status": "incomplete",
+                    "output": { "type": "text", "text": text } }),
+            ]
+        };
+        assert_eq!(
+            workbuddy_turn(&result("Interrupted by user"), true),
+            TranscriptTurn::Finished
+        );
+        assert_eq!(
+            workbuddy_turn(&result("Denied by user"), true),
+            TranscriptTurn::Running { tool_open: false }
+        );
     }
 
     #[test]
