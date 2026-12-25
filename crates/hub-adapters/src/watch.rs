@@ -1,9 +1,11 @@
 //! Shared pieces of the spectate (watch) path (B14 / C04).
 
-use crate::{AdapterEvent, EventSink};
+use crate::common::{SPECTATE_FALLBACK_POLL, watch_path_changes};
+use crate::{AdapterEvent, EventSink, SpectateHandle};
 use hub_proto::{Item, ItemStatus};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 
 /// Pushes an item whenever its *content* changes, not only the first time its id is seen.
 ///
@@ -52,6 +54,50 @@ impl WatchEmitter {
             None => false,
         }
     }
+}
+
+/// Follows the session file at `path`: `poll` runs now, after every change and at least once per
+/// second, and its events go to `sink`. It runs on a blocking thread, because the first pass reads
+/// the whole file, which can be more than 100 MB.
+pub fn spawn_watch(
+    path: PathBuf,
+    sink: EventSink,
+    mut poll: impl FnMut() -> Vec<AdapterEvent> + Send + 'static,
+) -> SpectateHandle {
+    let (tx, mut stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (_watcher, mut changes) = watch_path_changes(&path);
+        loop {
+            let polled = tokio::task::spawn_blocking(move || {
+                let events = poll();
+                (poll, events)
+            });
+            let Ok((back, events)) = polled.await else {
+                break;
+            };
+            poll = back;
+            // Stopped during a long first pass: nobody wants these any more.
+            if !matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                break;
+            }
+            for ev in events {
+                let _ = sink.send(ev);
+            }
+            tokio::select! {
+                _ = &mut stopped => break,
+                changed = changes.recv() => {
+                    if changed.is_none() {
+                        tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
+                    }
+                }
+                _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
+            }
+        }
+    });
+    SpectateHandle::new(tx)
 }
 
 /// Hash of everything the timeline shows for an item. `seq` is left out: the Hub assigns it.

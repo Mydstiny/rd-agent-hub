@@ -2,14 +2,17 @@ pub mod agy;
 mod agy_local;
 pub mod classify;
 pub mod claude;
+mod claude_live;
 pub mod codex;
 pub mod common;
 pub mod dsh;
+mod history_cache;
 pub mod line_reader;
 pub mod pi;
 pub mod proc;
 pub mod testing;
 pub mod tool_results;
+mod transcript_state;
 pub mod watch;
 
 use async_trait::async_trait;

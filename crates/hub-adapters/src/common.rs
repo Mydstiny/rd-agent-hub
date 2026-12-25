@@ -1,7 +1,8 @@
 use crate::line_reader::{LineReader, MAX_LINE_BYTES};
 use crate::proc::ManagedChild;
-use crate::{AdapterError, AdapterResult, LoginEnv};
+use crate::{AdapterError, AdapterResult, LoginEnv, UserInput};
 use async_trait::async_trait;
+use base64::Engine as _;
 use hub_proto::{Capabilities, HarnessId, NativeQueueCap, ReadCap, RewindCap};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -274,6 +275,177 @@ pub fn classify_harness_error(text: &str) -> AdapterError {
     AdapterError::Protocol(truncate_err(text, 300))
 }
 
+/// `data` of the `HarnessError` notice a failed turn leaves: `code` for the app, `message` as the
+/// engine wrote it. The text may come from any model provider behind the engine, so a refused key is
+/// recognised by what providers commonly write, and the text itself is always kept.
+pub fn turn_failure_data(text: &str) -> Value {
+    let refused = matches!(classify_harness_error(text), AdapterError::NotLoggedIn)
+        || is_refused_credential(text);
+    let code = if refused {
+        "HARNESS_NOT_LOGGED_IN"
+    } else {
+        "HARNESS_PROTOCOL_ERROR"
+    };
+    json!({ "code": code, "message": truncate_err(text, 600) })
+}
+
+/// `data` of the notice left when the engine's process ended by itself.
+pub fn exit_notice_data(stderr_tail: &str) -> Value {
+    let code = match classify_harness_error(stderr_tail) {
+        AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
+        _ => "HARNESS_CRASHED",
+    };
+    json!({ "code": code, "stderr": stderr_tail, "message": truncate_err(stderr_tail, 600) })
+}
+
+/// The reason given with `AdapterEvent::Exited`.
+pub fn exit_reason(stderr_tail: &str) -> Option<String> {
+    let text = truncate_err(stderr_tail, 300);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Only for the error text of a turn. In stderr the same words can be about an MCP server.
+fn is_refused_credential(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "401 unauthorized",
+        "error: 401",
+        "error 401",
+        "error code: 401",
+        "http 401",
+        "status 401",
+        "status code 401",
+        "status code: 401",
+        "authentication_error",
+        "invalid_api_key",
+        "incorrect api key",
+        "api key not valid",
+        "invalid x-api-key",
+        "invalid bearer token",
+        "invalid authentication credentials",
+    ]
+    .iter()
+    .any(|known| lower.contains(known))
+}
+
+/// A directory named by an environment variable. The login shell's value counts first: the engine
+/// is started with it, while the Hub itself (started by the desktop) may not have it.
+pub fn env_dir(env: &LoginEnv, key: &str) -> Option<PathBuf> {
+    env.get(key)
+        .map(ToString::to_string)
+        .or_else(|| std::env::var(key).ok())
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| crate::expand_tilde_path(v.trim()))
+}
+
+/// One attachment of a message, read and ready to be put into an engine's own format.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadyAttachment {
+    Image {
+        mime: String,
+        base64: String,
+        path: PathBuf,
+    },
+    Pdf {
+        name: String,
+        base64: String,
+    },
+    /// The engine takes no such content inline: it gets the path and reads the file itself.
+    File {
+        name: String,
+        mime: String,
+        path: PathBuf,
+    },
+}
+
+/// What an engine accepts inline; everything else is handed over as a path.
+#[derive(Debug, Clone, Copy)]
+pub struct InlineSupport {
+    pub image: fn(mime: &str) -> bool,
+    pub max_pdf_bytes: u64,
+}
+
+impl InlineSupport {
+    pub const IMAGES_ONLY: Self = Self {
+        image: |mime| mime.starts_with("image/"),
+        max_pdf_bytes: 0,
+    };
+}
+
+/// Reads all attachments before anything is sent. One that cannot be read fails the whole message:
+/// leaving it out silently made the engine answer about a file it never got.
+pub async fn read_attachments(
+    input: &UserInput,
+    inline: InlineSupport,
+) -> AdapterResult<Vec<ReadyAttachment>> {
+    let mut ready = Vec::with_capacity(input.attachment_paths.len());
+    for (blob, path) in &input.attachment_paths {
+        let name = blob.name.clone().unwrap_or_else(|| blob.id.clone());
+        let unreadable = |e: std::io::Error| {
+            AdapterError::Protocol(format!("attachment \"{name}\" could not be read: {e}"))
+        };
+        let encode = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let size = tokio::fs::metadata(path).await.map_err(unreadable)?.len();
+        if (inline.image)(&blob.mime) {
+            let bytes = tokio::fs::read(path).await.map_err(unreadable)?;
+            ready.push(ReadyAttachment::Image {
+                mime: blob.mime.clone(),
+                base64: encode(bytes),
+                path: path.clone(),
+            });
+        } else if blob.mime == "application/pdf" && size <= inline.max_pdf_bytes {
+            let bytes = tokio::fs::read(path).await.map_err(unreadable)?;
+            ready.push(ReadyAttachment::Pdf {
+                base64: encode(bytes),
+                name,
+            });
+        } else {
+            tokio::fs::File::open(path).await.map_err(unreadable)?;
+            ready.push(ReadyAttachment::File {
+                name,
+                mime: blob.mime.clone(),
+                path: path.clone(),
+            });
+        }
+    }
+    Ok(ready)
+}
+
+/// The message text plus a list of the files the engine has to open itself.
+pub fn text_with_file_paths(text: &str, attachments: &[ReadyAttachment]) -> String {
+    let mut out = text.to_string();
+    let mut first = true;
+    for a in attachments {
+        if let ReadyAttachment::File { name, mime, path } = a {
+            if std::mem::take(&mut first) {
+                out.push_str("\n\nAttached files (saved on this computer, read them from there):");
+            }
+            out.push_str(&format!("\n- {name} ({mime}): {}", path.display()));
+        }
+    }
+    out
+}
+
+/// `file://` URI of an absolute path, with the characters that end or split a URI escaped.
+pub fn file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from(if raw.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for c in raw.chars() {
+        match c {
+            ' ' => out.push_str("%20"),
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn truncate_err(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
     if trimmed.chars().count() <= max_chars {
@@ -296,7 +468,8 @@ pub fn is_file_recently_modified(path: &Path, within: Duration) -> bool {
 }
 
 /// Tracks sessions recently released/closed by Hub so Hub's own writes right before
-/// `session.release` are not falsely flagged as external desktop activity within `EXTERNAL_ACTIVITY_WINDOW`.
+/// `session.release` are not falsely flagged as external desktop activity. Kept as long as an
+/// unfinished turn in the session file can count as running.
 #[derive(Default)]
 pub struct RecentlyClosedTracker {
     closed_at: Mutex<HashMap<String, SystemTime>>,
@@ -308,9 +481,21 @@ impl RecentlyClosedTracker {
         let now = SystemTime::now();
         g.retain(|_, t| {
             now.duration_since(*t).unwrap_or_default()
-                <= EXTERNAL_ACTIVITY_WINDOW + Duration::from_secs(5)
+                <= crate::transcript_state::QUIET_TOOL_TIMEOUT + Duration::from_secs(60)
         });
         g.insert(native_id.to_string(), now);
+    }
+
+    /// Whether the last write to the session file was the Hub's own.
+    pub fn wrote_last(&self, native_id: &str, path: &Path) -> bool {
+        let Some(mtime) = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()) else {
+            return false;
+        };
+        self.closed_at
+            .lock()
+            .unwrap()
+            .get(native_id)
+            .is_some_and(|&closed| mtime <= closed + Duration::from_secs(1))
     }
 
     pub fn is_externally_modified(&self, native_id: &str, path: &Path) -> bool {
@@ -326,12 +511,7 @@ impl RecentlyClosedTracker {
         if age > EXTERNAL_ACTIVITY_WINDOW {
             return false;
         }
-        if let Some(&closed) = self.closed_at.lock().unwrap().get(native_id)
-            && mtime <= closed + Duration::from_secs(1)
-        {
-            return false;
-        }
-        true
+        !self.wrote_last(native_id, path)
     }
 }
 
@@ -356,7 +536,35 @@ pub fn read_jsonl_or_zstd_head(path: &Path, max_values: usize) -> AdapterResult<
     read_jsonl_or_zstd_limit(path, Some(max_values))
 }
 
+/// Hands every JSON line of a file to `each`, holding one line at a time.
+pub fn for_each_jsonl_or_zstd(path: &Path, mut each: impl FnMut(Value)) -> AdapterResult<()> {
+    with_jsonl_reader(path, |reader| {
+        read_bounded_jsonl_lines(reader, None, &mut |v| {
+            each(v);
+            true
+        })
+    })
+}
+
 fn read_jsonl_or_zstd_limit(path: &Path, max_values: Option<usize>) -> AdapterResult<Vec<Value>> {
+    let mut values = Vec::new();
+    let max_raw_lines = max_values.map(|m| m.saturating_mul(4).max(64));
+    if max_values == Some(0) {
+        return Ok(values);
+    }
+    with_jsonl_reader(path, |reader| {
+        read_bounded_jsonl_lines(reader, max_raw_lines, &mut |v| {
+            values.push(v);
+            max_values.is_none_or(|m| values.len() < m)
+        })
+    })?;
+    Ok(values)
+}
+
+fn with_jsonl_reader(
+    path: &Path,
+    read: impl FnOnce(&mut dyn BufRead) -> AdapterResult<()>,
+) -> AdapterResult<()> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -367,27 +575,22 @@ fn read_jsonl_or_zstd_limit(path: &Path, max_values: Option<usize>) -> AdapterRe
     if ext == "zst" || ext == "zstd" {
         let decoder = zstd::stream::Decoder::new(file)
             .map_err(|e| AdapterError::Protocol(format!("zstd decode error: {e}")))?;
-        read_bounded_jsonl_values(BufReader::new(decoder), max_values)
+        read(&mut BufReader::new(decoder))
     } else {
-        read_bounded_jsonl_values(BufReader::new(file), max_values)
+        read(&mut BufReader::new(file))
     }
 }
 
-fn read_bounded_jsonl_values<R: BufRead>(
-    mut reader: R,
-    max_values: Option<usize>,
-) -> AdapterResult<Vec<Value>> {
+/// Reads line by line until the end, `max_raw_lines`, or `each` answering `false`.
+fn read_bounded_jsonl_lines(
+    reader: &mut dyn BufRead,
+    max_raw_lines: Option<usize>,
+    each: &mut dyn FnMut(Value) -> bool,
+) -> AdapterResult<()> {
     use crate::line_reader::MAX_LINE_BYTES;
-    let mut values = Vec::new();
     let mut buf = Vec::with_capacity(4096);
-    let max_raw_lines = max_values.map(|m| m.saturating_mul(4).max(64));
     let mut raw_lines = 0usize;
     loop {
-        if let Some(limit) = max_values
-            && values.len() >= limit
-        {
-            break;
-        }
         if let Some(raw_limit) = max_raw_lines
             && raw_lines >= raw_limit
         {
@@ -432,12 +635,13 @@ fn read_bounded_jsonl_values<R: BufRead>(
             let trimmed = line.trim();
             if !trimmed.is_empty()
                 && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && !each(v)
             {
-                values.push(v);
+                break;
             }
         }
     }
-    Ok(values)
+    Ok(())
 }
 
 /// Spawn specification passed to `ProcessSpawner`.
@@ -538,7 +742,7 @@ pub enum IncomingJsonRpc {
     },
 }
 
-type PendingRpcMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, Value>>>>>;
+type PendingRpcMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
 /// Shared bidirectional JSON-RPC 2.0 line-protocol client used by Codex, Agy (ACP), and DSH (ACP).
 pub struct JsonRpcClient {
@@ -546,6 +750,65 @@ pub struct JsonRpcClient {
     pending: PendingRpcMap,
     next_id: AtomicU64,
     terminator: AsyncMutex<Option<Box<dyn ProcessTerminator>>>,
+    exited: Arc<AtomicBool>,
+}
+
+/// Why a JSON-RPC request got no result.
+#[derive(Debug)]
+pub enum RpcFailure {
+    /// The engine answered with an error; `message` is its own text.
+    Refused { code: Option<i64>, message: String },
+    /// The process is gone.
+    Exited { stderr_tail: String },
+    /// Not sent, or no answer in time.
+    Local(AdapterError),
+}
+
+impl RpcFailure {
+    fn into_adapter_error(self, method: &str) -> AdapterError {
+        match self {
+            RpcFailure::Refused {
+                code: Some(-32601),
+                message,
+            } => AdapterError::Unsupported(format!("{method}: {}", truncate_err(&message, 200))),
+            RpcFailure::Refused { message, .. } => classify_harness_error(&message),
+            RpcFailure::Exited { stderr_tail } if stderr_tail.trim().is_empty() => {
+                AdapterError::Protocol(format!("the engine exited during '{method}'"))
+            }
+            RpcFailure::Exited { stderr_tail } => classify_harness_error(&stderr_tail),
+            RpcFailure::Local(e) => e,
+        }
+    }
+
+    /// What to tell the user about a turn that failed this way.
+    pub fn text(&self) -> String {
+        match self {
+            RpcFailure::Refused { message, .. } => message.clone(),
+            RpcFailure::Exited { stderr_tail } => stderr_tail.clone(),
+            RpcFailure::Local(e) => e.to_string(),
+        }
+    }
+}
+
+/// The message of a JSON-RPC error, with the detail many servers keep in `data` ("Internal error"
+/// alone says nothing).
+fn rpc_error_text(err: &Value) -> String {
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| err.to_string());
+    let detail = err.get("data").and_then(|d| {
+        d.as_str().or_else(|| {
+            ["details", "message", "error", "reason"]
+                .iter()
+                .find_map(|k| d.get(k).and_then(Value::as_str))
+        })
+    });
+    match detail.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) if !message.contains(d) => format!("{message}: {d}"),
+        _ => message,
+    }
 }
 
 impl JsonRpcClient {
@@ -573,6 +836,8 @@ impl JsonRpcClient {
 
         let pending_reader = Arc::clone(&pending);
         let stderr_reader = Arc::clone(&stderr_buf);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_reader = Arc::clone(&exited);
         tokio::spawn(async move {
             let mut reader = LineReader::new(io.stdout);
             while let Ok(Some(line)) = reader.next_line().await {
@@ -609,7 +874,10 @@ impl JsonRpcClient {
                         if let Some(err) = msg.get("error")
                             && !err.is_null()
                         {
-                            let _ = tx.send(Err(err.clone()));
+                            let _ = tx.send(Err(RpcFailure::Refused {
+                                code: err.get("code").and_then(Value::as_i64),
+                                message: rpc_error_text(err),
+                            }));
                         } else {
                             let res = msg.get("result").cloned().unwrap_or(Value::Null);
                             let _ = tx.send(Ok(res));
@@ -619,6 +887,8 @@ impl JsonRpcClient {
             }
 
             // Process exited: fail all pending calls with stderr context
+            settle_stderr(&stderr_reader).await;
+            exited_reader.store(true, Ordering::SeqCst);
             let stderr_tail = stderr_reader.lock().unwrap().clone();
             let waiters: Vec<_> = pending_reader
                 .lock()
@@ -627,7 +897,9 @@ impl JsonRpcClient {
                 .map(|(_, tx)| tx)
                 .collect();
             for tx in waiters {
-                let _ = tx.send(Err(json!({ "message": stderr_tail })));
+                let _ = tx.send(Err(RpcFailure::Exited {
+                    stderr_tail: stderr_tail.clone(),
+                }));
             }
             let _ = ev_tx.send(IncomingJsonRpc::Exited { stderr_tail });
         });
@@ -637,8 +909,14 @@ impl JsonRpcClient {
             pending,
             next_id: AtomicU64::new(1),
             terminator: AsyncMutex::new(Some(io.terminator)),
+            exited,
         });
         (client, ev_rx)
+    }
+
+    /// Whether the process behind this client is gone.
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
     }
 
     pub async fn request(&self, method: &str, params: Value) -> AdapterResult<Value> {
@@ -655,11 +933,31 @@ impl JsonRpcClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> AdapterResult<Value> {
+        self.call(method, params, timeout)
+            .await
+            .map_err(|e| e.into_adapter_error(method))
+    }
+
+    /// Like [`Self::request_with_timeout`], keeping the engine's own error text.
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RpcFailure> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let id_val = Value::from(id);
         let id_key = rpc_id_key(&id_val);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id_key.clone(), tx);
+        // The reader fails what is pending once, when the process ends; nobody would answer a
+        // request added after that.
+        if self.has_exited() {
+            self.pending.lock().unwrap().remove(&id_key);
+            return Err(RpcFailure::Exited {
+                stderr_tail: String::new(),
+            });
+        }
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -669,41 +967,25 @@ impl JsonRpcClient {
         });
         if let Err(e) = self.write_json(&payload).await {
             self.pending.lock().unwrap().remove(&id_key);
-            return Err(e);
+            return Err(RpcFailure::Local(e));
         }
 
-        let res = match timeout {
+        let closed = |_| {
+            RpcFailure::Local(AdapterError::Protocol(format!(
+                "JSON-RPC channel closed on '{method}'"
+            )))
+        };
+        match timeout {
             Some(dur) => tokio::time::timeout(dur, rx)
                 .await
                 .map_err(|_| {
                     self.pending.lock().unwrap().remove(&id_key);
-                    AdapterError::Protocol(format!("JSON-RPC request '{method}' timed out"))
+                    RpcFailure::Local(AdapterError::Protocol(format!(
+                        "JSON-RPC request '{method}' timed out"
+                    )))
                 })?
-                .map_err(|_| {
-                    AdapterError::Protocol(format!("JSON-RPC channel closed on '{method}'"))
-                })?,
-            None => rx.await.map_err(|_| {
-                AdapterError::Protocol(format!("JSON-RPC channel closed on '{method}'"))
-            })?,
-        };
-
-        match res {
-            Ok(val) => Ok(val),
-            Err(err_val) => {
-                let code = err_val.get("code").and_then(Value::as_i64);
-                let msg = err_val
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| err_val.to_string());
-                if code == Some(-32601) {
-                    return Err(AdapterError::Unsupported(format!(
-                        "{method}: {}",
-                        truncate_err(&msg, 200)
-                    )));
-                }
-                Err(classify_harness_error(&msg))
-            }
+                .map_err(closed)?,
+            None => rx.await.map_err(closed)?,
         }
     }
 
@@ -751,7 +1033,21 @@ impl JsonRpcClient {
     }
 }
 
-fn rpc_id_key(v: &Value) -> String {
+/// stdout can close a moment before the reason on stderr has been read; without this the reason was
+/// lost by chance.
+pub async fn settle_stderr(buf: &Mutex<String>) {
+    let mut last = usize::MAX;
+    for _ in 0..10 {
+        let len = buf.lock().unwrap().len();
+        if len > 0 && len == last {
+            break;
+        }
+        last = len;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+pub fn rpc_id_key(v: &Value) -> String {
     match v {
         Value::String(s) => format!("s:{s}"),
         Value::Number(n) => format!("n:{n}"),
@@ -1111,6 +1407,97 @@ pub fn input_target(input: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod failure_and_attachment_tests {
+    use super::*;
+    use hub_proto::BlobRef;
+
+    #[test]
+    fn a_refused_key_of_any_provider_is_recognised_and_stays_readable() {
+        for text in [
+            "API Error: 401 {\"error\":{\"message\":\"Incorrect API key provided: sk-***\",\"code\":\"invalid_api_key\"}}",
+            "API Error: 400 API key not valid. Please pass a valid API key.",
+            "unexpected status 401 Unauthorized: gateway says no",
+            "Invalid API key · Please run /login",
+        ] {
+            let d = turn_failure_data(text);
+            assert_eq!(d["code"], "HARNESS_NOT_LOGGED_IN", "{text}");
+            assert_eq!(d["message"], text);
+        }
+        for text in [
+            "API Error: 429 RESOURCE_EXHAUSTED",
+            "API Error: 403 model gemini-3-pro is not allowed for this key",
+            "model `gpt-5.4` not found",
+        ] {
+            assert_eq!(turn_failure_data(text)["code"], "HARNESS_PROTOCOL_ERROR");
+        }
+    }
+
+    #[test]
+    fn rpc_error_detail_is_not_lost() {
+        assert_eq!(
+            rpc_error_text(&json!({ "code": -32603, "message": "Internal error",
+                "data": { "details": "quota exceeded" } })),
+            "Internal error: quota exceeded"
+        );
+        assert_eq!(rpc_error_text(&json!({ "message": "plain" })), "plain");
+    }
+
+    #[tokio::test]
+    async fn attachments_are_inlined_named_or_refused_never_dropped() {
+        let dir = std::env::temp_dir().join(format!("rdhub att {}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob = |id: &str, mime: &str, exists: bool| {
+            let p = dir.join(id);
+            if exists {
+                std::fs::write(&p, b"data").unwrap();
+            }
+            let r = BlobRef {
+                id: id.into(),
+                mime: mime.into(),
+                size: 4,
+                name: Some(format!("{id}.file")),
+                width: None,
+                height: None,
+            };
+            (r, p)
+        };
+        let input = UserInput {
+            text: "look".into(),
+            attachment_paths: vec![
+                blob("img", "image/png", true),
+                blob("doc", "application/pdf", true),
+                blob("log", "text/plain", true),
+            ],
+            refs: Vec::new(),
+        };
+        let ready = read_attachments(&input, InlineSupport::IMAGES_ONLY)
+            .await
+            .unwrap();
+        assert!(matches!(&ready[0], ReadyAttachment::Image { base64, .. } if base64 == "ZGF0YQ=="));
+        let text = text_with_file_paths("look", &ready);
+        for id in ["doc", "log"] {
+            assert!(text.contains(&dir.join(id).display().to_string()), "{text}");
+        }
+        assert!(file_uri(&dir).contains("rdhub%20att"));
+
+        let pdf_ok = InlineSupport {
+            max_pdf_bytes: 1000,
+            ..InlineSupport::IMAGES_ONLY
+        };
+        let ready = read_attachments(&input, pdf_ok).await.unwrap();
+        assert!(matches!(&ready[1], ReadyAttachment::Pdf { .. }));
+
+        let gone = UserInput {
+            attachment_paths: vec![blob("missing", "image/png", false)],
+            ..Default::default()
+        };
+        let err = read_attachments(&gone, pdf_ok).await.unwrap_err();
+        assert!(err.to_string().contains("missing.file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

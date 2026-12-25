@@ -1,16 +1,20 @@
 use crate::classify::classify_tool;
+use crate::claude_live::{ClaudeLive, ClaudeResult};
 use crate::common::{
-    EXTERNAL_ACTIVITY_WINDOW, IncrementalJsonlCursor, ProcessSpawner, ProcessTerminator,
-    RPC_REQUEST_TIMEOUT, RealProcessSpawner, RecentlyClosedTracker, SPECTATE_FALLBACK_POLL,
-    SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error, encode_claude_project_slug,
-    file_mtime_ms, finish_helper_process, global_downgrade_cache, is_file_recently_modified,
-    locate_binary, make_id, now_ms, probe_binary_version, read_jsonl_or_zstd,
-    read_jsonl_or_zstd_head, run_cli_oneshot, stable_id, truncate_err, watch_path_changes,
-    write_ndjson_line,
+    EXTERNAL_ACTIVITY_WINDOW, IncrementalJsonlCursor, InlineSupport, ProcessSpawner,
+    ProcessTerminator, RPC_REQUEST_TIMEOUT, ReadyAttachment, RealProcessSpawner,
+    RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT, classify_harness_error,
+    encode_claude_project_slug, env_dir, exit_notice_data, exit_reason, file_mtime_ms,
+    file_signature, finish_helper_process, for_each_jsonl_or_zstd, global_downgrade_cache,
+    is_file_recently_modified, locate_binary, make_id, now_ms, probe_binary_version,
+    read_attachments, read_jsonl_or_zstd_head, run_cli_oneshot, settle_stderr, stable_id,
+    text_with_file_paths, truncate_err, turn_failure_data, write_ndjson_line,
 };
+use crate::history_cache::{HistoryCache, HistoryKey};
 use crate::line_reader::LineReader;
 use crate::tool_results::split_tool_result;
-use crate::watch::WatchEmitter;
+use crate::transcript_state::{QUIET_TOOL_TIMEOUT, TranscriptStates, claude_turn};
+use crate::watch::{WatchEmitter, spawn_watch};
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
     ConfigPatch, EnvSnapshot, EventSink, ExternalActivity, HarnessAdapter, HistoryPage, ItemRef,
@@ -19,7 +23,6 @@ use crate::{
     SpectateHandle, TurnRef, UserInput,
 };
 use async_trait::async_trait;
-use base64::Engine as _;
 use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgState, Capabilities, ChangeOp,
     ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvMcp, EnvMcpState, EnvPlugin,
@@ -34,7 +37,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
@@ -265,6 +268,11 @@ pub struct ClaudeAdapter {
     usage_probe_at: Mutex<Option<std::time::Instant>>,
     last_env_snapshot: Arc<Mutex<EnvState>>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
+    transcripts: Arc<TranscriptStates>,
+    history: Arc<HistoryCache>,
+    /// What the last turn showed about the login: the model answered, or the credentials were
+    /// refused. See [`ClaudeAdapter::probe`].
+    turn_login: Arc<Mutex<Option<bool>>>,
 }
 
 /// Minimum spacing between two `get_usage` probes (each spawns the CLI, which runs the user's
@@ -292,6 +300,9 @@ impl ClaudeAdapter {
             usage_probe_at: Mutex::new(None),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
+            transcripts: Arc::new(TranscriptStates::new(claude_turn)),
+            history: Arc::new(HistoryCache::default()),
+            turn_login: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -312,6 +323,9 @@ impl ClaudeAdapter {
             usage_probe_at: Mutex::new(None),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
             cached_models: Arc::new(Mutex::new(Vec::new())),
+            transcripts: Arc::new(TranscriptStates::new(claude_turn)),
+            history: Arc::new(HistoryCache::default()),
+            turn_login: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -319,12 +333,8 @@ impl ClaudeAdapter {
         if let Some(ref custom) = self.config_dir_override {
             return Some(custom.clone());
         }
-        if let Ok(env_dir) = std::env::var("CLAUDE_CONFIG_DIR")
-            && !env_dir.trim().is_empty()
-        {
-            return Some(PathBuf::from(env_dir));
-        }
-        dirs::home_dir().map(|h| h.join(".claude"))
+        let env = self.last_env.lock().unwrap().clone();
+        env_dir(&env, "CLAUDE_CONFIG_DIR").or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
     }
 
     fn resolve_exe(&self, env: &LoginEnv) -> Option<PathBuf> {
@@ -340,32 +350,44 @@ impl ClaudeAdapter {
         locate_binary("claude", manual.as_deref(), env)
     }
 
-    fn discover_session_files(&self, cwd_filter: Option<&Path>) -> Vec<PathBuf> {
-        let Some(root) = self.config_dir().map(|d| d.join("projects")) else {
-            return Vec::new();
-        };
-        let mut files = Vec::new();
-        if let Some(cwd) = cwd_filter {
-            let slug = encode_claude_project_slug(cwd);
-            collect_jsonl_in_dir(&root.join(slug), &mut files);
-        } else if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    collect_jsonl_in_dir(&entry.path(), &mut files);
-                }
+    fn find_session_file(&self, native_id: &str) -> Option<PathBuf> {
+        find_claude_session_file(self.config_dir().as_deref(), native_id)
+    }
+}
+
+/// All transcripts of all projects.
+fn claude_session_files(config_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Some(entries) = config_dir.and_then(|d| std::fs::read_dir(d.join("projects")).ok()) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                collect_jsonl_in_dir(&entry.path(), &mut files);
             }
         }
-        files
     }
+    files
+}
 
-    fn find_session_file(&self, native_id: &str) -> Option<PathBuf> {
-        let want_name = format!("{native_id}.jsonl");
-        self.discover_session_files(None).into_iter().find(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n == want_name)
-        })
+fn find_claude_session_file(config_dir: Option<&Path>, native_id: &str) -> Option<PathBuf> {
+    let want_name = format!("{native_id}.jsonl");
+    claude_session_files(config_dir).into_iter().find(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == want_name)
+    })
+}
+
+/// The files a session's history is made of, as they are now.
+fn claude_history_key(path: &Path, native_id: &str) -> Option<HistoryKey> {
+    let mut key = vec![(path.to_path_buf(), file_signature(path)?)];
+    for file in claude_subagent_files(path, native_id) {
+        for f in [file.with_extension("meta.json"), file] {
+            if let Some(sig) = file_signature(&f) {
+                key.push((f, sig));
+            }
+        }
     }
+    Some(key)
 }
 
 fn collect_jsonl_in_dir(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -423,7 +445,11 @@ impl HarnessAdapter for ClaudeAdapter {
             global_downgrade_cache().apply_to_capabilities(HarnessId::Claude, v, &mut caps);
         }
         // An expired login used to read as "ready": every message then failed with no way to tell why.
-        let (state, error) = if claude_signed_in(&exe, env).await == Some(false) {
+        // The CLI answers for the user's own settings only. A provider and key set in a project's
+        // `.claude/settings.json` are unknown to it here, so a turn that did get an answer counts more.
+        let signed_out = claude_signed_in(&exe, env).await == Some(false)
+            && *self.turn_login.lock().unwrap() != Some(true);
+        let (state, error) = if signed_out {
             (
                 HarnessState::Error,
                 Some(HarnessErrorCode::HarnessNotLoggedIn),
@@ -508,20 +534,21 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
-        let path = self
-            .find_session_file(native_id)
-            .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
-        let mut items = parse_claude_history_items(&path, native_id)?;
-        if let Some(before) = page.before {
-            items.retain(|it| it.seq < before);
-        }
-        let limit = if page.limit == 0 { 200 } else { page.limit };
-        let more = items.len() > limit;
-        if more {
-            let start = items.len() - limit;
-            items = items.split_off(start);
-        }
-        Ok(HistoryPage { items, more })
+        let config_dir = self.config_dir();
+        let id = native_id.to_string();
+        let parse_id = id.clone();
+        self.history
+            .read(
+                native_id,
+                page,
+                move || {
+                    let path = find_claude_session_file(config_dir.as_deref(), &id)?;
+                    let key = claude_history_key(&path, &id)?;
+                    Some((path, key))
+                },
+                move |path| parse_claude_history_items(path, &parse_id),
+            )
+            .await
     }
 
     async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
@@ -540,11 +567,20 @@ impl HarnessAdapter for ClaudeAdapter {
         // Refuse taking over a desktop-active Claude session unless forking
         if let Some(ref sid) = spec.native_id
             && !spec.fork
-            && let Some(path) = self.find_session_file(sid)
-            && self.recently_closed.is_externally_modified(sid, &path)
             && !self.active_sessions.lock().unwrap().contains(sid)
         {
-            return Err(AdapterError::SessionBusyElsewhere);
+            let (config_dir, sid) = (self.config_dir(), sid.clone());
+            let transcripts = Arc::clone(&self.transcripts);
+            let closed = Arc::clone(&self.recently_closed);
+            let busy = tokio::task::spawn_blocking(move || {
+                find_claude_session_file(config_dir.as_deref(), &sid)
+                    .is_some_and(|path| transcripts.busy_elsewhere(&sid, &path, &closed))
+            })
+            .await
+            .unwrap_or(false);
+            if busy {
+                return Err(AdapterError::SessionBusyElsewhere);
+            }
         }
 
         let env = self.last_env.lock().unwrap().clone();
@@ -624,8 +660,9 @@ impl HarnessAdapter for ClaudeAdapter {
         let pending_questions: Arc<Mutex<HashMap<String, PendingClaudeControl>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let seq = Arc::new(AtomicU64::new(0));
-        let turn_index = Arc::new(AtomicU64::new(0));
-        let current_turn = Arc::new(Mutex::new(None::<String>));
+        let live = Arc::new(ClaudeLive::new(sink.clone(), Arc::clone(&seq)));
+        let closing = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let session_norm = Arc::new(Mutex::new(norm));
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
@@ -647,8 +684,8 @@ impl HarnessAdapter for ClaudeAdapter {
 
         let reader_ctx = ClaudeReaderCtx {
             sink: sink.clone(),
-            seq: Arc::clone(&seq),
-            current_turn: Arc::clone(&current_turn),
+            seq,
+            live: Arc::clone(&live),
             session_norm: Arc::clone(&session_norm),
             pending_controls: Arc::clone(&pending_controls),
             pending_approvals: Arc::clone(&pending_approvals),
@@ -657,6 +694,12 @@ impl HarnessAdapter for ClaudeAdapter {
             last_env_snapshot: Arc::clone(&self.last_env_snapshot),
             cached_models: Arc::clone(&self.cached_models),
             stderr_buf,
+            native_id: session_id.clone(),
+            active_sessions: Arc::clone(&self.active_sessions),
+            recently_closed: Arc::clone(&self.recently_closed),
+            turn_login: Arc::clone(&self.turn_login),
+            closing: Arc::clone(&closing),
+            exited: Arc::clone(&exited),
         };
         tokio::spawn(run_claude_reader(io.stdout, reader_ctx));
 
@@ -666,16 +709,15 @@ impl HarnessAdapter for ClaudeAdapter {
             stdin,
             terminator: AsyncMutex::new(Some(io.terminator)),
             sink,
-            seq,
-            turn_index,
-            current_turn,
+            live,
+            closing,
+            exited,
             session_norm,
             pending_controls,
             pending_approvals,
             pending_questions,
             active_sessions: Arc::clone(&self.active_sessions),
             recently_closed: Arc::clone(&self.recently_closed),
-            native_queue: Vec::new(),
             config: SessionConfig {
                 model: spec.config.model,
                 effort: spec.config.effort,
@@ -699,6 +741,9 @@ impl HarnessAdapter for ClaudeAdapter {
                 }
                 true
             }
+            // It did not start (bad settings, no login on some versions): say so now rather than
+            // hand out a session without a process.
+            Err(e) if session.exited.load(Ordering::SeqCst) => return Err(e),
             Err(_) => false,
         };
 
@@ -728,6 +773,9 @@ impl HarnessAdapter for ClaudeAdapter {
         let active_set = self.active_sessions.lock().unwrap().clone();
         let mut by_id: HashMap<String, ExternalActivity> = HashMap::new();
 
+        // Sessions the CLI lists are judged by it alone.
+        let mut listed: HashSet<String> = HashSet::new();
+
         // 1. Query `claude agents --json` (bounded 5s timeout, fail-safe, P1-15)
         if self.fake_exe.is_none() {
             let env = self.last_env.lock().unwrap().clone();
@@ -749,6 +797,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 {
                     let text = String::from_utf8_lossy(&out.stdout);
                     for act in parse_claude_agents_json(&text) {
+                        listed.insert(act.native_id.clone());
                         if !active_set.contains(&act.native_id) {
                             by_id.insert(act.native_id.clone(), act);
                         }
@@ -757,28 +806,27 @@ impl HarnessAdapter for ClaudeAdapter {
             }
         }
 
-        // 2. Merge recently modified local JSONL sessions (mtime pre-filter before parsing)
-        let paths = self.discover_session_files(None);
-        let active_clone = active_set.clone();
+        // 2. Sessions the CLI does not list (desktop app, editors, scripts): their transcript says
+        // whether a turn is running, also while a long command writes nothing.
+        let config_dir = self.config_dir();
+        let transcripts = Arc::clone(&self.transcripts);
         let recently_closed = Arc::clone(&self.recently_closed);
         let recent_ext = tokio::task::spawn_blocking(move || {
-            let mut found = Vec::new();
-            for path in paths {
-                if !is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW) {
-                    continue;
-                }
-                if let Some(meta) = parse_claude_session_meta(&path)
-                    && !active_clone.contains(&meta.native_id)
-                    && recently_closed.is_externally_modified(&meta.native_id, &path)
-                {
-                    found.push(ExternalActivity {
-                        native_id: meta.native_id,
+            claude_session_files(config_dir.as_deref())
+                .into_iter()
+                .filter(|path| is_file_recently_modified(path, QUIET_TOOL_TIMEOUT))
+                .filter_map(|path| {
+                    let native_id = path.file_stem()?.to_str()?.to_string();
+                    let busy = !active_set.contains(&native_id)
+                        && !listed.contains(&native_id)
+                        && transcripts.busy_elsewhere(&native_id, &path, &recently_closed);
+                    busy.then_some(ExternalActivity {
+                        native_id,
                         pid: None,
                         busy: true,
-                    });
-                }
-            }
-            found
+                    })
+                })
+                .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
@@ -826,12 +874,7 @@ impl HarnessAdapter for ClaudeAdapter {
             .ok_or_else(|| AdapterError::NotFound(agent_id.to_string()))?;
         let (nid, aid) = (native_id.to_string(), agent_id.to_string());
         let mut items = tokio::task::spawn_blocking(move || -> AdapterResult<Vec<Item>> {
-            let entries = read_jsonl_or_zstd(&file)?;
-            Ok(parse_claude_entries_to_items(
-                &entries,
-                &format!("{nid}:{aid}"),
-                Some(&aid),
-            ))
+            parse_claude_file_to_items(&file, &format!("{nid}:{aid}"), Some(&aid))
         })
         .await
         .map_err(|e| AdapterError::Internal(e.to_string()))??;
@@ -850,27 +893,8 @@ impl HarnessAdapter for ClaudeAdapter {
         let path = self
             .find_session_file(native_id)
             .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
-        let owned_id = native_id.to_string();
-        let (tx, mut rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            let mut watch = ClaudeTranscriptWatch::new(path.clone(), &owned_id);
-            loop {
-                for ev in watch.poll() {
-                    let _ = sink.send(ev);
-                }
-                tokio::select! {
-                    _ = &mut rx => break,
-                    maybe_ev = fs_rx.recv() => {
-                        if maybe_ev.is_none() {
-                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
-                        }
-                    }
-                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
-                }
-            }
-        });
-        Ok(SpectateHandle::new(tx))
+        let mut watch = ClaudeTranscriptWatch::new(path.clone(), native_id);
+        Ok(spawn_watch(path, sink, move || watch.poll()))
     }
 
     async fn models(&self, cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
@@ -1057,20 +1081,80 @@ struct ClaudeSession {
     stdin: Arc<AsyncMutex<Pin<Box<dyn AsyncWrite + Send>>>>,
     terminator: AsyncMutex<Option<Box<dyn ProcessTerminator>>>,
     sink: EventSink,
-    seq: Arc<AtomicU64>,
-    turn_index: Arc<AtomicU64>,
-    current_turn: Arc<Mutex<Option<String>>>,
+    live: Arc<ClaudeLive>,
+    /// Set by `close()`: the end of the process is then wanted.
+    closing: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     session_norm: Arc<Mutex<NormMode>>,
     pending_controls: PendingControlMap,
     pending_approvals: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     pending_questions: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
     recently_closed: Arc<RecentlyClosedTracker>,
-    native_queue: Vec<QueuedMessage>,
     config: SessionConfig,
 }
 
+/// Image types the Messages API takes; others go to the CLI as a file path.
+fn claude_inline_image(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+/// A request may have 32 MB in all, and base64 adds a third.
+const MAX_INLINE_PDF_BYTES: u64 = 20 * 1024 * 1024;
+
+/// How long stopping waits for the CLI to withdraw a message it has not started.
+const WITHDRAW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The `content` of a user message: attachments first, then the text.
+fn claude_message_content(text: &str, attachments: &[ReadyAttachment]) -> Value {
+    let text = text_with_file_paths(text, attachments);
+    let mut blocks: Vec<Value> = attachments
+        .iter()
+        .filter_map(|a| match a {
+            ReadyAttachment::Image { mime, base64, .. } => Some(json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": mime, "data": base64 },
+            })),
+            ReadyAttachment::Pdf { name, base64 } => Some(json!({
+                "type": "document",
+                "title": name,
+                "source": { "type": "base64", "media_type": "application/pdf", "data": base64 },
+            })),
+            ReadyAttachment::File { .. } => None,
+        })
+        .collect();
+    if blocks.is_empty() {
+        return Value::String(text);
+    }
+    blocks.push(json!({ "type": "text", "text": text }));
+    Value::Array(blocks)
+}
+
 impl ClaudeSession {
+    /// Writes one user message. `priority`: the CLI's own `now` (cuts the running turn short) or
+    /// `later` (waits in its queue).
+    async fn write_user_message(
+        &self,
+        uuid: &str,
+        content: Value,
+        priority: Option<&str>,
+    ) -> AdapterResult<()> {
+        let mut frame = json!({
+            "type": "user",
+            "uuid": uuid,
+            "session_id": self.native_id,
+            "message": { "role": "user", "content": content }
+        });
+        if let Some(p) = priority {
+            frame["priority"] = Value::String(p.to_string());
+        }
+        let mut guard = self.stdin.lock().await;
+        write_ndjson_line(&mut *guard, &frame).await
+    }
+
     async fn send_control_request(&self, request: Value) -> AdapterResult<Value> {
         let req_id = make_id("ctl");
         let (tx, rx) = oneshot::channel();
@@ -1078,6 +1162,13 @@ impl ClaudeSession {
             .lock()
             .unwrap()
             .insert(req_id.clone(), tx);
+        // The reader fails the open requests once, when the process ends.
+        if self.exited.load(Ordering::SeqCst) {
+            self.pending_controls.lock().unwrap().remove(&req_id);
+            return Err(AdapterError::Protocol(
+                "the Claude Code process has ended".to_string(),
+            ));
+        }
 
         let frame = json!({
             "type": "control_request",
@@ -1127,136 +1218,81 @@ impl LiveSession for ClaudeSession {
     }
 
     async fn send(&mut self, input: UserInput, mode: SendMode) -> AdapterResult<TurnRef> {
-        // Build content array with optional base64 images
-        let mut content_blocks = Vec::new();
-        for (blob, path) in &input.attachment_paths {
-            if blob.mime.starts_with("image/")
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                content_blocks.push(json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": blob.mime,
-                        "data": b64,
-                    }
-                }));
-            }
-        }
-        content_blocks.push(json!({ "type": "text", "text": input.text }));
-
-        let content_val = if content_blocks.len() == 1 {
-            Value::String(input.text.clone())
-        } else {
-            Value::Array(content_blocks)
-        };
+        let attachments = read_attachments(
+            &input,
+            InlineSupport {
+                image: claude_inline_image,
+                max_pdf_bytes: MAX_INLINE_PDF_BYTES,
+            },
+        )
+        .await?;
+        let content = claude_message_content(&input.text, &attachments);
+        let uuid = make_uuid_v4();
 
         // Native Claude queue using `priority: "later"` semantics (P1-15, decision 32 #9)
         if mode == SendMode::NativeQueue {
-            let msg_uuid = make_uuid_v4();
-            let frame = json!({
-                "type": "user",
-                "uuid": msg_uuid,
-                "session_id": self.native_id,
-                "priority": "later",
-                "message": {
-                    "role": "user",
-                    "content": content_val,
-                }
-            });
-            let mut guard = self.stdin.lock().await;
-            write_ndjson_line(&mut *guard, &frame).await?;
-            self.native_queue.push(QueuedMessage {
-                id: msg_uuid.clone(),
-                text: input.text,
-                ts: now_ms(),
-            });
-            return Ok(TurnRef { turn_id: msg_uuid });
-        }
-
-        let turn_id = make_id("turn");
-        let idx = self.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1;
-        *self.current_turn.lock().unwrap() = Some(turn_id.clone());
-        let ts = now_ms();
-
-        let _ = self.sink.send(AdapterEvent::TurnStarted {
-            turn_id: turn_id.clone(),
-            index: idx,
-            started_at: ts,
-        });
-
-        let user_item = Item {
-            id: make_id("it"),
-            turn: turn_id.clone(),
-            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            ts,
-            status: ItemStatus::Done,
-            agent: None,
-            payload: ItemPayload::User {
-                text: input.text.clone(),
-                attachments: input
-                    .attachment_paths
-                    .iter()
-                    .map(|(b, _)| b.clone())
-                    .collect(),
-                refs: input.refs.clone(),
-                via: if mode == SendMode::Steer {
-                    UserVia::Steer
-                } else {
-                    UserVia::Device
-                },
-                device: None,
-            },
-        };
-        let _ = self.sink.send(AdapterEvent::ItemStarted {
-            item: user_item.clone(),
-        });
-        let _ = self
-            .sink
-            .send(AdapterEvent::ItemCompleted { item: user_item });
-
-        let mut frame = json!({
-            "type": "user",
-            "session_id": self.native_id,
-            "message": {
-                "role": "user",
-                "content": content_val,
+            self.live.queue_push(&uuid, input);
+            if let Err(e) = self.write_user_message(&uuid, content, Some("later")).await {
+                self.live.queue_remove(&uuid);
+                return Err(e);
             }
-        });
-        if mode == SendMode::Steer {
-            frame["priority"] = Value::String("now".to_string());
+            return Ok(TurnRef { turn_id: uuid });
         }
-        let mut guard = self.stdin.lock().await;
-        write_ndjson_line(&mut *guard, &frame).await?;
-        Ok(TurnRef { turn_id })
+
+        let (via, priority) = match mode {
+            SendMode::Steer => (UserVia::Steer, Some("now")),
+            _ => (UserVia::Device, None),
+        };
+        let turn_id = self.live.begin(&uuid, &input, via);
+        match self.write_user_message(&uuid, content, priority).await {
+            Ok(()) => {
+                self.live.written(&uuid);
+                Ok(TurnRef { turn_id })
+            }
+            Err(e) => {
+                self.live.not_written(&uuid);
+                Err(e)
+            }
+        }
     }
 
     async fn native_queue(&mut self) -> AdapterResult<Vec<QueuedMessage>> {
-        Ok(self.native_queue.clone())
+        Ok(self.live.queue())
     }
 
     async fn remove_native_queued(&mut self, id: &str) -> AdapterResult<()> {
-        let _ = self
+        if !self.live.queue().iter().any(|q| q.id == id) {
+            return Err(AdapterError::NotFound(id.to_string()));
+        }
+        let answer = self
             .send_control_request(json!({
                 "subtype": "cancel_async_message",
                 "message_uuid": id,
             }))
-            .await;
-        let before = self.native_queue.len();
-        self.native_queue.retain(|q| q.id != id);
-        if self.native_queue.len() == before {
-            Err(AdapterError::NotFound(id.to_string()))
-        } else {
-            Ok(())
+            .await?;
+        if answer.get("cancelled").and_then(Value::as_bool) == Some(false) {
+            // Too late: the CLI has already taken it.
+            return Err(AdapterError::NotFound(id.to_string()));
         }
+        self.live.queue_remove(id);
+        Ok(())
     }
 
     async fn interrupt(&mut self) -> AdapterResult<()> {
-        let _ = self
+        for uuid in self.live.interrupt_requested() {
+            let withdraw = self.send_control_request(json!({
+                "subtype": "cancel_async_message",
+                "message_uuid": uuid,
+            }));
+            let _ = tokio::time::timeout(WITHDRAW_TIMEOUT, withdraw).await;
+        }
+        let stopped = self
             .send_control_request(json!({ "subtype": "interrupt" }))
             .await;
-        Ok(())
+        if stopped.is_err() {
+            self.live.interrupt_failed();
+        }
+        stopped.map(|_| ())
     }
 
     async fn answer_approval(&mut self, id: &str, d: ApprovalDecision) -> AdapterResult<()> {
@@ -1408,13 +1444,8 @@ impl LiveSession for ClaudeSession {
     }
 
     async fn compact(&mut self) -> AdapterResult<()> {
-        let frame = json!({
-            "type": "user",
-            "session_id": self.native_id,
-            "message": { "role": "user", "content": "/compact" }
-        });
-        let mut guard = self.stdin.lock().await;
-        write_ndjson_line(&mut *guard, &frame).await
+        self.write_user_message(&make_uuid_v4(), Value::String("/compact".into()), None)
+            .await
     }
 
     async fn rename(&mut self, title: &str) -> AdapterResult<()> {
@@ -1453,26 +1484,31 @@ impl LiveSession for ClaudeSession {
 
     async fn background(&mut self) -> AdapterResult<BgSnapshot> {
         Ok(BgSnapshot {
-            bg: BgState::default(),
+            bg: BgState {
+                queue: Vec::new(),
+                ..self.live.background()
+            },
         })
     }
 
     async fn stop_background(&mut self, task_id: &str) -> AdapterResult<()> {
-        let _ = self
-            .send_control_request(json!({
-                "subtype": "stop_task",
-                "task_id": task_id,
-            }))
-            .await;
+        self.send_control_request(json!({
+            "subtype": "stop_task",
+            "task_id": task_id,
+        }))
+        .await?;
         Ok(())
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.closing.store(true, Ordering::SeqCst);
         self.recently_closed.record(&self.native_id);
         self.active_sessions.lock().unwrap().remove(&self.native_id);
         if let Some(mut term) = self.terminator.lock().await.take() {
             term.terminate().await;
         }
+        // The CLI may write to the transcript while it leaves.
+        self.recently_closed.record(&self.native_id);
         Ok(())
     }
 }
@@ -1480,7 +1516,7 @@ impl LiveSession for ClaudeSession {
 struct ClaudeReaderCtx {
     sink: EventSink,
     seq: Arc<AtomicU64>,
-    current_turn: Arc<Mutex<Option<String>>>,
+    live: Arc<ClaudeLive>,
     session_norm: Arc<Mutex<NormMode>>,
     pending_controls: PendingControlMap,
     pending_approvals: Arc<Mutex<HashMap<String, PendingClaudeControl>>>,
@@ -1489,6 +1525,94 @@ struct ClaudeReaderCtx {
     last_env_snapshot: Arc<Mutex<EnvState>>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
     stderr_buf: Arc<Mutex<String>>,
+    native_id: String,
+    active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
+    turn_login: Arc<Mutex<Option<bool>>>,
+    closing: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+}
+
+impl ClaudeReaderCtx {
+    fn item(&self, turn: &str, agent: Option<String>, payload: ItemPayload) -> Item {
+        Item {
+            id: make_id("it"),
+            turn: turn.to_string(),
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+            ts: now_ms(),
+            status: ItemStatus::Done,
+            agent,
+            payload,
+        }
+    }
+
+    /// The CLI withdrew a permission or question it had asked (the turn was stopped, a hook
+    /// answered): nobody can answer it any more.
+    fn withdraw_request(&self, request_id: &str) {
+        let take = |map: &Mutex<HashMap<String, PendingClaudeControl>>| {
+            let mut map = map.lock().unwrap();
+            let id = map
+                .iter()
+                .find(|(_, p)| p.request_id == request_id)
+                .map(|(id, _)| id.clone())?;
+            map.remove(&id).map(|p| (id, p.item_id))
+        };
+        if let Some((approval_id, item_id)) = take(&self.pending_approvals) {
+            let _ = self.sink.send(AdapterEvent::ApprovalResolved {
+                item_id,
+                approval_id,
+                state: ApprovalState::Cancelled,
+                by: None,
+            });
+        }
+        if let Some((question_id, item_id)) = take(&self.pending_questions) {
+            let _ = self.sink.send(AdapterEvent::QuestionResolved {
+                item_id,
+                question_id,
+                state: QuestionState::Cancelled,
+                by: None,
+            });
+        }
+    }
+}
+
+/// Which assistant text of the running turn has been shown while it streamed. The CLI repeats every
+/// streamed message as a whole `assistant` frame; text that never streamed (slash commands, the
+/// CLI's own messages, a provider without streaming) comes in that frame only.
+#[derive(Default)]
+struct ShownText {
+    message_ids: HashSet<String>,
+    texts: Vec<String>,
+    frames: HashSet<String>,
+}
+
+impl ShownText {
+    /// Whether this text of an `assistant` frame still has to be shown.
+    fn is_new(&self, message_id: Option<&str>, text: &str, streaming: &str) -> bool {
+        match message_id {
+            Some(id) if !self.message_ids.is_empty() => !self.message_ids.contains(id),
+            _ => text != streaming && !self.texts.iter().any(|t| t == text),
+        }
+    }
+}
+
+/// How a `result` frame came out. `stop_requested`: the user pressed stop. The CLI has no subtype
+/// for that, it reports `error_during_execution`; newer versions also say `aborted_…`.
+fn claude_result_status(msg: &Value, stop_requested: bool) -> TurnStatus {
+    let str_of = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("");
+    let subtype = str_of("subtype");
+    if str_of("terminal_reason").starts_with("aborted_")
+        || subtype == "interrupted"
+        || (stop_requested && subtype == "error_during_execution")
+    {
+        TurnStatus::Interrupted
+    } else if msg.get("is_error").and_then(Value::as_bool) == Some(true)
+        || subtype.starts_with("error")
+    {
+        TurnStatus::Failed
+    } else {
+        TurnStatus::Completed
+    }
 }
 
 struct StreamingBlockState {
@@ -1551,7 +1675,15 @@ fn claude_result_error_text(msg: &Value) -> String {
                 .join("\n")
         })
         .unwrap_or_default();
-    truncate_err(&joined, 600)
+    if !joined.trim().is_empty() {
+        return truncate_err(&joined, 600);
+    }
+    // e.g. `error_max_turns`, which says nothing else.
+    msg.get("subtype")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("error"))
+        .unwrap_or_default()
+        .to_string()
 }
 
 async fn probe_claude_models_via_init(
@@ -1678,6 +1810,9 @@ async fn run_claude_reader(
     let mut blocks: HashMap<u64, StreamingBlockState> = HashMap::new();
     let mut tools_by_use_id: HashMap<String, Item> = HashMap::new();
     let mut last_call_context_used: Option<u64> = None;
+    let mut shown = ShownText::default();
+    // An API error the CLI wrote as an assistant message; the `result` normally repeats it.
+    let mut error_message: Option<String> = None;
 
     while let Ok(Some(line)) = reader.next_line().await {
         let trimmed = line.trim();
@@ -1688,14 +1823,20 @@ async fn run_claude_reader(
             continue;
         };
         let ty = msg.get("type").and_then(Value::as_str).unwrap_or("");
-        let turn_id = ctx
-            .current_turn
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "turn_1".to_string());
+        if matches!(
+            ty,
+            "stream_event" | "assistant" | "control_request" | "result"
+        ) {
+            ctx.live.activity();
+        }
+        let turn_id = ctx.live.last_turn().unwrap_or_else(|| "turn_1".to_string());
 
         match ty {
+            "control_cancel_request" => {
+                if let Some(request_id) = msg.get("request_id").and_then(Value::as_str) {
+                    ctx.withdraw_request(request_id);
+                }
+            }
             "control_response" => {
                 if let Some(resp) = msg.get("response")
                     && let Some(req_id) = resp.get("request_id").and_then(Value::as_str)
@@ -1860,50 +2001,38 @@ async fn run_claude_reader(
                             data: None,
                         });
                     }
+                    "command_lifecycle" => {
+                        let str_of = |k: &str| msg.get(k).and_then(Value::as_str);
+                        if let (Some(uuid), Some(fate)) = (str_of("command_uuid"), str_of("state"))
+                        {
+                            ctx.live.lifecycle(uuid, fate);
+                        }
+                    }
+                    "local_command_output" => {
+                        if let Some(text) = msg
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.trim().is_empty())
+                        {
+                            let payload = ItemPayload::Assistant {
+                                text: text.to_string(),
+                            };
+                            let item = ctx.item(&turn_id, None, payload);
+                            let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+                        }
+                    }
+                    "background_tasks_changed" => ctx.live.task_frame(subtype, &msg),
                     "task_started" | "task_updated" | "task_notification" => {
-                        let agent_id = msg
+                        let known = msg
                             .get("task_id")
                             .and_then(Value::as_str)
-                            .unwrap_or("task")
-                            .to_string();
-                        let state = match subtype {
-                            "task_notification" => SubagentState::Done,
-                            _ => SubagentState::Running,
-                        };
-                        let item = Item {
-                            id: format!("sub_{agent_id}"),
-                            turn: turn_id,
-                            seq: ctx.seq.fetch_add(1, Ordering::SeqCst) + 1,
-                            ts: now_ms(),
-                            status: if state == SubagentState::Running {
-                                ItemStatus::Running
-                            } else {
-                                ItemStatus::Done
-                            },
-                            agent: None,
-                            payload: ItemPayload::Subagent {
-                                agent_id,
-                                name: msg
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("subagent")
-                                    .to_string(),
-                                parent: None,
-                                state,
-                                summary: msg
-                                    .get("summary")
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string),
-                                tools: 0,
-                                started_at: now_ms(),
-                                ended_at: if state == SubagentState::Running {
-                                    None
-                                } else {
-                                    Some(now_ms())
-                                },
-                            },
-                        };
-                        let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+                            .and_then(|id| ctx.live.task(id));
+                        ctx.live.task_frame(subtype, &msg);
+                        if let Some(item) =
+                            claude_subagent_item(&msg, subtype, known, &turn_id, &ctx.seq)
+                        {
+                            let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+                        }
                     }
                     _ => {}
                 }
@@ -1913,6 +2042,11 @@ async fn run_claude_reader(
                     let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
                     match ev_type {
+                        "message_start" => {
+                            if let Some(id) = ev.pointer("/message/id").and_then(Value::as_str) {
+                                shown.message_ids.insert(id.to_string());
+                            }
+                        }
                         "content_block_start" => {
                             let btype = ev
                                 .get("content_block")
@@ -1982,6 +2116,7 @@ async fn run_claude_reader(
                                 let payload = if state.is_thinking {
                                     ItemPayload::Reasoning { text: state.text }
                                 } else {
+                                    shown.texts.push(state.text.clone());
                                     ItemPayload::Assistant { text: state.text }
                                 };
                                 let _ = ctx.sink.send(AdapterEvent::ItemCompleted {
@@ -2017,8 +2152,38 @@ async fn run_claude_reader(
                         .get("parent_tool_use_id")
                         .and_then(Value::as_str)
                         .map(ToString::to_string);
+                    let is_repeat = msg
+                        .get("uuid")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !shown.frames.insert(id.to_string()));
+                    let is_error_message = msg.get("error").is_some_and(|e| !e.is_null())
+                        || msg.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
                     for block in content {
                         let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                        if btype == "text" && !is_repeat {
+                            let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                            let streaming = blocks
+                                .values()
+                                .filter(|b| !b.is_thinking)
+                                .map(|b| b.text.as_str())
+                                .find(|t| *t == text)
+                                .unwrap_or("");
+                            let message_id = msg.pointer("/message/id").and_then(Value::as_str);
+                            // Placeholders the CLI writes where the model said nothing.
+                            let is_filler = matches!(
+                                text.trim(),
+                                "" | "(no content)" | "No response requested."
+                            );
+                            if is_error_message {
+                                error_message = Some(text.to_string());
+                            } else if !is_filler && shown.is_new(message_id, text, streaming) {
+                                let payload = ItemPayload::Assistant {
+                                    text: text.to_string(),
+                                };
+                                let item = ctx.item(&turn_id, parent_agent.clone(), payload);
+                                let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+                            }
+                        }
                         if btype == "tool_use" {
                             let use_id = block
                                 .get("id")
@@ -2146,66 +2311,81 @@ async fn run_claude_reader(
                 }
             }
             "result" => {
-                if let Some(usage) = msg.get("usage") {
-                    let total = parse_claude_usage_tokens(usage);
-                    let context_used = last_call_context_used
-                        .take()
-                        .filter(|&v| v > 0)
-                        .unwrap_or(total);
-                    let context_window = extract_claude_context_window(&msg);
-                    let cost = msg.get("total_cost_usd").and_then(Value::as_f64);
+                // A gateway may leave `usage` out, or send null or zeros: the last known context
+                // then stays as it is.
+                let total = msg.get("usage").map_or(0, parse_claude_usage_tokens);
+                let context_used = last_call_context_used.take().unwrap_or(total);
+                if context_used > 0 {
                     let _ = ctx.sink.send(AdapterEvent::UsageUpdated {
                         usage: SessionUsage {
                             context_used,
-                            context_window,
-                            cost_usd: cost,
-                            tokens: Some(total),
+                            context_window: extract_claude_context_window(&msg),
+                            cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
+                            tokens: (total > 0).then_some(total),
                         },
                     });
-                } else {
-                    last_call_context_used = None;
                 }
 
-                let is_error = msg
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let subtype = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
-                let status = if subtype == "interrupted" {
-                    TurnStatus::Interrupted
-                } else if is_error {
-                    TurnStatus::Failed
-                } else {
-                    TurnStatus::Completed
-                };
+                let status = claude_result_status(&msg, ctx.live.is_interrupt_requested());
+                let api_error = error_message.take();
+                let mut notice = None;
                 if status == TurnStatus::Failed {
                     // The CLI reports API and login failures only here (its own error message has no
                     // stream events), so without this the user saw a turn stop with no reason.
-                    let text = claude_result_error_text(&msg);
+                    let mut text = claude_result_error_text(&msg);
+                    if text.is_empty() || text.starts_with("error_") {
+                        text = api_error.unwrap_or(text);
+                    }
                     if !text.is_empty() {
-                        let code = match classify_harness_error(&text) {
-                            AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
-                            _ => "HARNESS_PROTOCOL_ERROR",
-                        };
-                        let _ = ctx.sink.send(AdapterEvent::Notice {
+                        let data = turn_failure_data(&text);
+                        if data["code"] == "HARNESS_NOT_LOGGED_IN" {
+                            *ctx.turn_login.lock().unwrap() = Some(false);
+                        }
+                        notice = Some(AdapterEvent::Notice {
                             turn_id: turn_id.clone(),
                             level: NoticeLevel::Error,
                             code: NoticeCode::HarnessError,
-                            data: Some(json!({ "code": code, "message": text })),
+                            data: Some(data),
                         });
                     }
+                } else {
+                    if status == TurnStatus::Completed && context_used > 0 {
+                        *ctx.turn_login.lock().unwrap() = Some(true);
+                    }
+                    if status == TurnStatus::Completed
+                        && let Some(text) = api_error
+                    {
+                        let item = ctx.item(&turn_id, None, ItemPayload::Assistant { text });
+                        let _ = ctx.sink.send(AdapterEvent::ItemCompleted { item });
+                    }
                 }
-                let _ = ctx.sink.send(AdapterEvent::TurnCompleted {
-                    turn_id,
+                ctx.live.result(ClaudeResult {
                     status,
-                    ended_at: now_ms(),
+                    answers: msg
+                        .get("user_message_uuids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        }),
+                    self_started: msg.pointer("/origin/kind").and_then(Value::as_str)
+                        == Some("task-notification"),
+                    notice,
+                    cut_short: msg.get("subtype").and_then(Value::as_str)
+                        == Some("error_during_execution"),
                 });
+                shown = ShownText::default();
             }
             _ => {}
         }
     }
 
-    // EOF: fail any pending control calls and report crash if stderr non-empty
+    // EOF: fail any pending control calls, then tell the Hub that the process is gone. The channel
+    // does not close by itself: the session object holds a sender.
+    settle_stderr(&ctx.stderr_buf).await;
+    ctx.exited.store(true, Ordering::SeqCst);
     let stderr_tail = ctx.stderr_buf.lock().unwrap().clone();
     let waiters: Vec<_> = ctx
         .pending_controls
@@ -2217,24 +2397,81 @@ async fn run_claude_reader(
     for tx in waiters {
         let _ = tx.send(Err(stderr_tail.clone()));
     }
-    if !stderr_tail.trim().is_empty() {
-        let code_str = match classify_harness_error(&stderr_tail) {
-            AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
-            _ => "HARNESS_CRASHED",
-        };
-        let turn_id = ctx
-            .current_turn
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "turn_0".to_string());
+    if ctx.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    ctx.recently_closed.record(&ctx.native_id);
+    ctx.active_sessions.lock().unwrap().remove(&ctx.native_id);
+    if !stderr_tail.trim().is_empty() || ctx.live.has_open_turn() {
         let _ = ctx.sink.send(AdapterEvent::Notice {
-            turn_id,
+            turn_id: ctx.live.last_turn().unwrap_or_else(|| "turn_0".to_string()),
             level: NoticeLevel::Error,
             code: NoticeCode::HarnessError,
-            data: Some(json!({ "code": code_str, "stderr": stderr_tail })),
+            data: Some(exit_notice_data(&stderr_tail)),
         });
     }
+    let _ = ctx.sink.send(AdapterEvent::Exited {
+        reason: exit_reason(&stderr_tail),
+    });
+}
+
+/// The timeline row of a subagent from one `task_*` frame; `known` is what earlier frames said of
+/// it. Shells and other tasks are listed with the background tasks, not here.
+fn claude_subagent_item(
+    msg: &Value,
+    subtype: &str,
+    known: Option<(String, Option<String>, i64)>,
+    turn_id: &str,
+    seq: &AtomicU64,
+) -> Option<Item> {
+    let str_of = |k: &str| msg.get(k).and_then(Value::as_str);
+    let (known_name, known_kind, started_at) =
+        known.unwrap_or_else(|| (String::new(), None, now_ms()));
+    let kind = str_of("task_type").map(ToString::to_string).or(known_kind);
+    if kind.is_some_and(|k| k != "local_agent") {
+        return None;
+    }
+    let status = if subtype == "task_updated" {
+        msg.pointer("/patch/status").and_then(Value::as_str)
+    } else {
+        str_of("status")
+    };
+    let state = match (subtype, status) {
+        (_, Some("failed")) => SubagentState::Failed,
+        (_, Some("killed" | "stopped")) => SubagentState::Cancelled,
+        (_, Some("completed")) | ("task_notification", _) => SubagentState::Done,
+        _ => SubagentState::Running,
+    };
+    let running = state == SubagentState::Running;
+    let agent_id = str_of("task_id").unwrap_or("task").to_string();
+    Some(Item {
+        id: format!("sub_{agent_id}"),
+        turn: turn_id.to_string(),
+        seq: seq.fetch_add(1, Ordering::SeqCst) + 1,
+        ts: now_ms(),
+        status: if running {
+            ItemStatus::Running
+        } else {
+            ItemStatus::Done
+        },
+        agent: None,
+        payload: ItemPayload::Subagent {
+            agent_id,
+            name: str_of("description")
+                .map(ToString::to_string)
+                .or(Some(known_name).filter(|n| !n.is_empty()))
+                .unwrap_or_else(|| "subagent".to_string()),
+            parent: None,
+            state,
+            summary: str_of("summary").map(ToString::to_string),
+            tools: msg
+                .pointer("/usage/tool_uses")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
+            started_at,
+            ended_at: (!running).then(now_ms),
+        },
+    })
 }
 
 fn parse_claude_questions(input: &Value) -> Vec<QuestionPrompt> {
@@ -2842,6 +3079,14 @@ fn claude_session_tail_config(path: &Path, defaults: &ClaudeUserDefaults) -> Opt
     })
 }
 
+/// Claude's own ids and aliases, also as other clouds write them (`us.anthropic.claude-…`).
+fn is_claude_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["claude", "opus", "sonnet", "haiku", "fable"]
+        .iter()
+        .any(|name| id.contains(name))
+}
+
 fn format_claude_model_label(id: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let tokens: Vec<&str> = id.split('-').filter(|t| !t.is_empty()).collect();
@@ -2933,6 +3178,18 @@ fn merge_claude_observed_models(
             }
             continue;
         }
+        // Another provider's model behind a gateway: nothing is known about its efforts.
+        if !is_claude_model(&m_id) {
+            prepended.push(ModelInfo {
+                id: m_id.clone(),
+                label: m_id,
+                efforts: Vec::new(),
+                default_effort: None,
+                fast: Some(false),
+                images: None,
+            });
+            continue;
+        }
         let default_effort = defaults
             .effort
             .clone()
@@ -2964,6 +3221,7 @@ fn merge_claude_observed_models(
     prepended
 }
 
+#[cfg(test)]
 fn parse_claude_session_meta(path: &Path) -> Option<NativeSessionMeta> {
     parse_claude_session_meta_with_defaults(path, &ClaudeUserDefaults::default())
 }
@@ -3067,8 +3325,7 @@ fn parse_claude_session_meta_with_defaults(
 }
 
 pub fn parse_claude_history_items(path: &Path, native_id: &str) -> AdapterResult<Vec<Item>> {
-    let entries = read_jsonl_or_zstd(path)?;
-    let mut items = parse_claude_entries_to_items(&entries, native_id, None);
+    let mut items = parse_claude_file_to_items(path, native_id, None)?;
     let sub_items = parse_claude_subagent_items(path, native_id);
     let mut next_seq = items.last().map(|i| i.seq).unwrap_or(0);
     for mut it in sub_items {
@@ -3086,14 +3343,10 @@ fn parse_claude_subagent_items(session_jsonl: &Path, native_id: &str) -> Vec<Ite
             continue;
         };
         let agent_id = stem.to_string();
-        let Ok(entries) = read_jsonl_or_zstd(&file) else {
+        let scope = format!("{native_id}:{agent_id}");
+        let Ok(sub_items) = parse_claude_file_to_items(&file, &scope, Some(&agent_id)) else {
             continue;
         };
-        let sub_items = parse_claude_entries_to_items(
-            &entries,
-            &format!("{native_id}:{agent_id}"),
-            Some(&agent_id),
-        );
         let tool_count = sub_items
             .iter()
             .filter(|it| matches!(it.payload, ItemPayload::Tool { .. }))
@@ -3334,11 +3587,12 @@ fn claude_subagent_meta(path: &Path) -> (Option<String>, Option<String>) {
 }
 
 /// History view of a Claude transcript. A tool call whose result never arrived is shown as done.
-fn parse_claude_entries_to_items(
-    entries: &[Value],
+/// Reads line by line: the parsed lines of a long transcript take many times the file's size.
+fn parse_claude_file_to_items(
+    path: &Path,
     native_id: &str,
     agent_scope: Option<&str>,
-) -> Vec<Item> {
+) -> AdapterResult<Vec<Item>> {
     let mut parser = ClaudeEntriesParser::new(native_id, agent_scope);
     let mut items: Vec<Item> = Vec::new();
     let mut pos_by_id: HashMap<String, usize> = HashMap::new();
@@ -3355,15 +3609,15 @@ fn parse_claude_entries_to_items(
             }
         }
     };
-    for v in entries {
-        for change in parser.push(v) {
+    for_each_jsonl_or_zstd(path, |v| {
+        for change in parser.push(&v) {
             apply(&mut items, change);
         }
-    }
+    })?;
     for item in parser.close_open_tools(ItemStatus::Done) {
         apply(&mut items, ClaudeChange::Updated(item));
     }
-    items
+    Ok(items)
 }
 
 /// What one transcript line did to the timeline.
@@ -3742,6 +3996,52 @@ mod session_time_tests {
 }
 
 #[cfg(test)]
+mod other_provider_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_of_another_provider_is_offered_without_claims() {
+        let dir = std::env::temp_dir().join(format!("rdhub-cld-prov-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"model":"gemini-3-pro","effortLevel":"high"}"#,
+        )
+        .unwrap();
+        let models = merge_claude_observed_models(default_claude_models(), Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            (models[0].id.as_str(), models[0].label.as_str()),
+            ("gemini-3-pro", "gemini-3-pro")
+        );
+        assert!(models[0].efforts.is_empty());
+        assert_eq!(models[0].fast, Some(false));
+        for id in ["opus[1m]", "us.anthropic.claude-opus-5-5-v1:0"] {
+            assert!(is_claude_model(id));
+        }
+    }
+
+    #[test]
+    fn results_are_read_without_the_optional_fields() {
+        let status = |v: Value| claude_result_status(&v, false);
+        assert_eq!(status(json!({ "type": "result" })), TurnStatus::Completed);
+        assert_eq!(
+            status(json!({ "subtype": "error_max_turns" })),
+            TurnStatus::Failed
+        );
+        assert_eq!(
+            status(json!({ "subtype": "success", "terminal_reason": "aborted_tools" })),
+            TurnStatus::Interrupted
+        );
+        assert_eq!(parse_claude_usage_tokens(&Value::Null), 0);
+        assert_eq!(
+            claude_result_error_text(&json!({ "subtype": "error_max_turns" })),
+            "error_max_turns"
+        );
+    }
+}
+
+#[cfg(test)]
 mod usage_probe_tests {
     use super::{
         ClaudeUsageProbe, merge_live_rate_limit, parse_claude_get_usage, parse_claude_rate_limit,
@@ -3817,6 +4117,7 @@ mod transcript_watch_tests {
     //! B14 / C04 / B15 for Claude: incremental tail of the transcript and its subagents, tool
     //! calls pushed again when their result lands.
     use super::*;
+    use base64::Engine as _;
     use std::io::Write;
 
     fn line(v: Value) -> String {
