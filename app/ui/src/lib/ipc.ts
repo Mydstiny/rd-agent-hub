@@ -74,6 +74,8 @@ export const ipc = {
   setEngineEnabled: (id: string, enabled: boolean) =>
     call<void>('set_harness_enabled', { id, enabled }),
   setEnginePath: (id: string, path: string) => call<void>('set_harness_path', { id, path }),
+  /** Resolves when the sign-in finished or was cancelled; `cancel` stops the one in progress. */
+  harnessSignIn: (id: string, cancel = false) => call<void>('harness_sign_in', { id, cancel }),
   refreshEngines: () => call<void>('refresh_engines'),
   refreshUsageStats: () => call<void>('refresh_usage_stats'),
   addProjectRoot: (path: string) => call<string>('add_project_root', { path }),

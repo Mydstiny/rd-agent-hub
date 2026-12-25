@@ -1,0 +1,37 @@
+# Hand-written WorkBuddy (codebuddy 2.185.0 stream-json) replay; no real user data.
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"initialize","session_id":"wb-1"}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"models":[{"id":"demo-model","name":"Demo"}],"account":{"token":"SECRET"}}}}}
+# A resumed session is replayed and closed with a result that belongs to no turn.
+{"dir":"out","line":{"type":"system","subtype":"init","session_id":"wb-1","model":"unknown","tools":[],"mcp_servers":[],"slash_commands":[]}}
+{"dir":"out","line":{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"wb-1","usage":{"input_tokens":0,"output_tokens":0}}}
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"get_available_models"}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"availableModels":[{"modelId":"demo-model","name":"Demo"}],"rawModels":[{"id":"demo-model","name":"Demo","maxInputTokens":168000,"supportsImages":true,"supportsReasoning":true,"reasoning":{"effort":"medium"}}]}}}}
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"set_model","session_id":"wb-1","model":"demo-model"}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"model":"demo-model"}}}}
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"set_config","session_id":"wb-1","config":{"reasoningEffort":"high"}}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"updated":{"reasoningEffort":"high"}}}}}
+{"dir":"in","expect":{"type":"user","message":{"role":"user","content":"list files"}}}
+{"dir":"out","line":{"type":"system","subtype":"init","session_id":"wb-1","model":"demo-model","tools":["Bash"],"mcp_servers":[{"name":"m","status":"connected"}],"slash_commands":["compact"]}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"need ls"}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_stop","index":0}}}
+{"dir":"out","line":{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"need ls"}],"usage":{"input_tokens":0,"output_tokens":0}}}}
+{"dir":"out","line":{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":900,"output_tokens":20,"cache_read_input_tokens":800}}}}
+{"dir":"out","line":{"type":"control_request","request_id":"perm_1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"call_1","permission_suggestions":[{"type":"addRules","destination":"session","behavior":"allow"}]}}}
+{"dir":"in","expect":{"type":"control_response","response":{"subtype":"success","request_id":"perm_1","response":{"allowed":true,"updatedInput":{"command":"ls"}}}}}
+{"dir":"out","line":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"a.txt"}],"is_error":false}]}}}
+{"dir":"out","line":{"type":"control_request","request_id":"perm_2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","header":"Pick","options":[{"label":"A"},{"label":"B"}]}]},"tool_use_id":"call_2"}}}
+{"dir":"in","expect":{"type":"control_response","response":{"request_id":"perm_2","response":{"allowed":true,"updatedInput":{"answers":{"Which one?":"A"}}}}}}
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"steer","session_id":"wb-1","content_blocks":[{"type":"text","text":"be brief"}]}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"steered":true}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"One "}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"file."}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_stop","index":0}}}
+{"dir":"out","line":{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"One file."}],"usage":{"input_tokens":950,"output_tokens":10,"cache_read_input_tokens":900}}}}
+{"dir":"out","line":{"type":"assistant","message":{"id":"m3","role":"assistant","content":[{"type":"text","text":"Not streamed."}],"usage":{"input_tokens":0,"output_tokens":0}}}}
+{"dir":"out","line":{"type":"result","subtype":"success","is_error":false,"result":"One file.","total_cost_usd":0,"usage":{"input_tokens":1850,"output_tokens":30},"modelUsage":{"demo-model":{"contextWindow":168000}}}}
+{"dir":"in","expect":{"type":"user","message":{"content":"again"}}}
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"interrupt","session_id":"wb-1"}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"interrupted":true}}}}
+{"dir":"out","line":{"type":"result","subtype":"success","is_error":false,"result":"","terminal_reason":"aborted_streaming","usage":{"input_tokens":0,"output_tokens":0}}}

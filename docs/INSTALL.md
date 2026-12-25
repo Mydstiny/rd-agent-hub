@@ -71,7 +71,7 @@ GNOME 需要启用 **AppIndicator and KStatusNotifierItem Support** 扩展；没
 ### 5. 首次设置（6 步）
 
 1. **欢迎**：说明数据只走局域网 / 虚拟组网直连，并附未签名应用的放行方法。
-2. **本机编程 AI**：列出检测到的 Codex、Claude Code、pi、DSH、Antigravity 及版本。
+2. **本机编程 AI**：列出检测到的 Codex、Claude Code、pi、DSH、Antigravity、WorkBuddy 及版本。WorkBuddy 需要在 Hub 里单独登录一次：展开它那一行，点「登录」。
 3. **项目目录**：至少允许 1 个目录，远程设备只能在这些目录里工作。
 4. **网络与权限**：显示端口 `9450` 是否在监听、系统防火墙状态；macOS 上可选开启文字输入助手并跳转到辅助功能设置。
 5. **开机时静默启动**：一键开启登录项。
@@ -115,6 +115,6 @@ Install the `.deb` with `sudo apt install ./rd-agent-hub_*_amd64.deb` (pulls `li
 
 ### 5. First-run setup (6 steps)
 
-Welcome (with the unsigned-app guidance) → detected coding AIs → allowed project folders → network status, firewall check and the optional Accessibility helper → start silently at login → scan the 120-second QR code in RemoteDesktop on HarmonyOS (confirmed with a 6-digit code).
+Welcome (with the unsigned-app guidance) → detected coding AIs (WorkBuddy needs one separate sign-in: expand its row in the panel and click **Sign in**) → allowed project folders → network status, firewall check and the optional Accessibility helper → start silently at login → scan the 120-second QR code in RemoteDesktop on HarmonyOS (confirmed with a 6-digit code).
 
 Afterwards click the menu-bar / tray icon to open the panel. Opening the app again from Finder or the Start menu shows the panel instead of starting a second copy. `hub-cli doctor` and `hub-cli status` report the state from a terminal.

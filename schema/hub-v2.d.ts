@@ -403,7 +403,7 @@ export interface HarnessError {
 
 export type HarnessErrorCode = 'HARNESS_NOT_LOGGED_IN' | 'HARNESS_SPAWN_FAILED' | 'HARNESS_CRASHED' | 'HARNESS_PROTOCOL_ERROR';
 
-export type HarnessId = 'codex' | 'claude' | 'pi' | 'agy' | 'dsh' | 'echo';
+export type HarnessId = 'codex' | 'claude' | 'pi' | 'agy' | 'dsh' | 'workbuddy' | 'echo';
 
 export interface HarnessInfo {
   caps: Capabilities;

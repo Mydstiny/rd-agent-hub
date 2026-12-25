@@ -25,6 +25,7 @@
     onRefreshUsage,
     onToggleEngine,
     onSaveEnginePath,
+    onSignIn,
     onGoPair,
     onNotify,
     onError,
@@ -37,6 +38,7 @@
     onRefreshUsage?: () => void;
     onToggleEngine: (engine: EngineRowDto, enabled: boolean) => void;
     onSaveEnginePath: (engineId: string, path: string) => void;
+    onSignIn: (engineId: string, cancel: boolean) => void;
     onGoPair: () => void;
     onNotify: (msg: string) => void;
     onError: (err: unknown) => void;
@@ -78,7 +80,7 @@
   );
 
   let readyEnginesCount = $derived(
-    snapshot.engines.filter((e) => e.installed && e.enabled).length,
+    snapshot.engines.filter((e) => e.installed && e.enabled && !e.signedOut).length,
   );
 
   let sortedEngines = $derived(
@@ -328,6 +330,8 @@
               <div class="engine-meta">
                 {#if !eng.installed}
                   <span class="subtle">{dict.engineMissing}</span>
+                {:else if eng.signedOut}
+                  <span class="meta-err truncate">{dict.engineSignedOut}</span>
                 {:else if eng.state === 'error'}
                   <span class="meta-err truncate">{dict.engineError}</span>
                 {:else if !eng.enabled}
@@ -381,6 +385,21 @@
                   <div class="pi-hint">
                     <Icon name="shield" size={12} />
                     <span>{dict.piNativeHint}</span>
+                  </div>
+                {/if}
+                {#if eng.signedOut && eng.supportsSignIn}
+                  <div class="drawer-row">
+                    <span class="drawer-label">
+                      {eng.signingIn ? dict.engineSigningIn : dict.engineSignedOut}
+                    </span>
+                    <button
+                      type="button"
+                      class={`btn sm ${eng.signingIn ? 'ghost' : 'accent'}`}
+                      aria-label={`${eng.signingIn ? dict.cancel : dict.engineSignIn} · ${eng.displayName}`}
+                      onclick={() => onSignIn(eng.id, eng.signingIn)}
+                    >
+                      {eng.signingIn ? dict.cancel : dict.engineSignIn}
+                    </button>
                   </div>
                 {/if}
                 <div class="drawer-row">
