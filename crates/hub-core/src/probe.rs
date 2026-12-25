@@ -1,4 +1,5 @@
 use crate::config::{CompatMatrix, HubConfig};
+use crate::paths::HubPaths;
 use hub_adapters::{HarnessAdapter, LoginEnv, ProbeResult};
 use hub_proto::{Capabilities, HarnessError, HarnessId, HarnessInfo, HarnessState};
 use semver::Version;
@@ -12,12 +13,13 @@ use tokio::process::Command;
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub const REAL_HARNESSES: [HarnessId; 5] = [
+pub const REAL_HARNESSES: [HarnessId; 6] = [
     HarnessId::Codex,
     HarnessId::Claude,
     HarnessId::Pi,
     HarnessId::Agy,
     HarnessId::Dsh,
+    HarnessId::Workbuddy,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,7 +44,8 @@ pub fn harness_binary_name(id: HarnessId) -> Option<&'static str> {
         HarnessId::Pi => Some("pi"),
         HarnessId::Agy => Some("agy"),
         HarnessId::Dsh => Some("dsh"),
-        HarnessId::Echo => None,
+        // Lives inside the desktop app, not on PATH; only its adapter can find it.
+        HarnessId::Workbuddy | HarnessId::Echo => None,
     }
 }
 
@@ -203,13 +206,27 @@ pub async fn probe_one_harness(
     compat: &CompatMatrix,
     env: &LoginEnv,
     adapter: &dyn HarnessAdapter,
-) -> HarnessInfo {
+) -> (HarnessInfo, DoctorHarnessReport) {
     let id = adapter.id();
+    let enabled = config.is_harness_enabled(id);
     let mut pr = adapter.probe(env).await;
     if let Some(ver) = pr.version.as_deref().and_then(parse_semver_from_output) {
         pr.untested = compat.is_untested(id, &ver);
     }
-    probe_result_to_info(pr, config.is_harness_enabled(id))
+    let report = DoctorHarnessReport {
+        id,
+        installed: pr.installed,
+        enabled,
+        adapter_registered: true,
+        executable: pr
+            .executable
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        version: pr.version.clone(),
+        untested: pr.untested,
+        state: pr.state,
+    };
+    (probe_result_to_info(pr, enabled), report)
 }
 
 /// Passively probes all real harnesses and any registered adapters (such as `EchoAdapter` in `dev-echo`).
@@ -225,26 +242,9 @@ pub async fn probe_all_harnesses(
     for id in REAL_HARNESSES {
         let enabled = config.is_harness_enabled(id);
         if let Some(adapter) = adapters.get(&id) {
-            let mut pr = adapter.probe(env).await;
-            if let Some(ver_s) = pr.version.as_deref()
-                && let Some(ver) = parse_semver_from_output(ver_s)
-            {
-                pr.untested = compat.is_untested(id, &ver);
-            }
-            reports.push(DoctorHarnessReport {
-                id,
-                installed: pr.installed,
-                enabled,
-                adapter_registered: true,
-                executable: pr
-                    .executable
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                version: pr.version.clone(),
-                untested: pr.untested,
-                state: pr.state,
-            });
-            infos.push(probe_result_to_info(pr, enabled));
+            let (info, report) = probe_one_harness(config, compat, env, adapter.as_ref()).await;
+            reports.push(report);
+            infos.push(info);
         } else {
             let bin_name = harness_binary_name(id).unwrap_or("");
             let manual = config.manual_harness_path(id);
@@ -328,6 +328,7 @@ pub fn has_gh_cli(env: &LoginEnv) -> bool {
 
 /// Passively probes all built-in harnesses strictly read-only (no DB writes, no lock required).
 pub async fn probe_harnesses_read_only(
+    paths: &HubPaths,
     config: &HubConfig,
     compat: &CompatMatrix,
     env: &LoginEnv,
@@ -371,6 +372,18 @@ pub async fn probe_harnesses_read_only(
             config
                 .manual_harness_path(HarnessId::Dsh)
                 .map(ToString::to_string),
+        )),
+    );
+    adapters.insert(
+        HarnessId::Workbuddy,
+        Arc::new(hub_adapters::workbuddy::WorkBuddyAdapter::new(
+            hub_adapters::shared_manual_path_single(
+                HarnessId::Workbuddy,
+                config
+                    .manual_harness_path(HarnessId::Workbuddy)
+                    .map(ToString::to_string),
+            ),
+            paths.workbuddy_auth_file(),
         )),
     );
     #[cfg(feature = "dev-echo")]

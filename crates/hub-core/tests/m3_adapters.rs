@@ -132,10 +132,10 @@ async fn hub_runtime_routes_ws_session_through_fixture_backed_codex_adapter() {
     .unwrap();
     rt.add_root(&root_dir).unwrap();
 
-    // Verify all 5 real harness adapters are registered in HubRuntime!
+    // Verify all real harness adapters are registered in HubRuntime!
     let reports = rt.doctor_reports();
-    assert!(reports.len() >= 5);
-    for expected in ["codex", "claude", "pi", "agy", "dsh"] {
+    assert!(reports.len() >= 6);
+    for expected in ["codex", "claude", "pi", "agy", "dsh", "workbuddy"] {
         let rep = reports
             .iter()
             .find(|r| serde_json::to_value(r.id).unwrap() == json!(expected))

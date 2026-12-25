@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use ulid::Ulid;
 
 pub const DEFAULT_OUTBOUND_QUEUE_CAP: usize = 1024;
@@ -298,6 +298,8 @@ pub struct HubRuntime {
     pub adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>>,
     pub(crate) harness_cache: RwLock<Vec<HarnessInfo>>,
     pub(crate) doctor_cache: RwLock<Vec<DoctorHarnessReport>>,
+    /// Sign-ins in progress, each with the sender that cancels it (taken once used).
+    sign_ins: Mutex<HashMap<HarnessId, Option<oneshot::Sender<()>>>>,
     pub(crate) connections: RwLock<HashMap<ConnKey, Arc<ConnectionHandle>>>,
     pub(crate) device_revocations: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(crate) inflight_ops: Mutex<HashMap<(String, String), watch::Sender<bool>>>,
@@ -331,6 +333,16 @@ const NETWORK_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 const SIGNED_OUT_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum spacing between idle `PRAGMA wal_checkpoint(TRUNCATE)` runs.
 const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Ends the "sign-in in progress" state however the sign-in stopped.
+struct SignInGuard(Arc<HubRuntime>, HarnessId);
+
+impl Drop for SignInGuard {
+    fn drop(&mut self) {
+        self.0.sign_ins.lock().unwrap().remove(&self.1);
+        self.0.notify_ui_changed();
+    }
+}
 
 impl HubRuntime {
     pub async fn start(paths: HubPaths, tuning: RuntimeTuning) -> HubResult<Arc<Self>> {
@@ -429,6 +441,13 @@ impl HubRuntime {
                 Arc::clone(&manual_paths),
             )),
         );
+        adapters.insert(
+            HarnessId::Workbuddy,
+            Arc::new(hub_adapters::workbuddy::WorkBuddyAdapter::new(
+                Arc::clone(&manual_paths),
+                paths.workbuddy_auth_file(),
+            )),
+        );
         #[cfg(feature = "dev-echo")]
         {
             adapters.insert(
@@ -461,6 +480,7 @@ impl HubRuntime {
             adapters,
             harness_cache: RwLock::new(Vec::new()),
             doctor_cache: RwLock::new(Vec::new()),
+            sign_ins: Mutex::new(HashMap::new()),
             connections: RwLock::new(HashMap::new()),
             device_revocations: Mutex::new(HashMap::new()),
             inflight_ops: Mutex::new(HashMap::new()),
@@ -763,7 +783,7 @@ impl HubRuntime {
         };
         let cfg = self.config.read().unwrap().clone();
         let env = self.login_env.read().unwrap().clone();
-        let mut fresh =
+        let (mut fresh, _) =
             crate::probe::probe_one_harness(&cfg, &self.compat, &env, adapter.as_ref()).await;
         let known_models = self
             .harness_cache
@@ -823,6 +843,67 @@ impl HubRuntime {
             })
             .map(|h| h.id)
             .collect()
+    }
+
+    pub fn harness_supports_sign_in(&self, id: HarnessId) -> bool {
+        self.adapters.get(&id).is_some_and(|a| a.supports_sign_in())
+    }
+
+    pub fn harness_sign_in_running(&self, id: HarnessId) -> bool {
+        self.sign_ins.lock().unwrap().contains_key(&id)
+    }
+
+    /// Runs a harness's own sign-in on this computer, one at a time per harness.
+    ///
+    /// For the Hub's own window only: no protocol method calls this, so a paired device cannot
+    /// make this computer open a sign-in page.
+    pub async fn harness_sign_in(
+        self: &Arc<Self>,
+        id: HarnessId,
+        open_url: Box<dyn Fn(String) + Send + Sync>,
+    ) -> HubResult<()> {
+        let adapter = self.get_adapter(id)?;
+        let cancelled = {
+            let mut running = self.sign_ins.lock().unwrap();
+            if running.contains_key(&id) {
+                return Err(HubError::protocol(
+                    ErrorCode::OpConflict,
+                    "a sign-in for this harness is already in progress",
+                ));
+            }
+            let (tx, rx) = oneshot::channel();
+            running.insert(id, Some(tx));
+            rx
+        };
+        // Also clears the entry when the caller drops this future.
+        let _guard = SignInGuard(Arc::clone(self), id);
+        self.notify_ui_changed();
+        let outcome = tokio::select! {
+            res = adapter.sign_in(open_url) => Some(res),
+            _ = cancelled => None,
+        };
+        match outcome {
+            Some(Ok(())) => {
+                self.reprobe_harness(id).await;
+                Ok(())
+            }
+            Some(Err(e)) => Err(HubError::protocol(
+                ErrorCode::HarnessNotLoggedIn,
+                format!("sign-in failed: {e}"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns `false` when no sign-in was running.
+    pub fn cancel_harness_sign_in(&self, id: HarnessId) -> bool {
+        let tx = self
+            .sign_ins
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .and_then(Option::take);
+        tx.is_some_and(|tx| tx.send(()).is_ok())
     }
 
     pub async fn get_harness_info(&self, id: HarnessId) -> HubResult<HarnessInfo> {

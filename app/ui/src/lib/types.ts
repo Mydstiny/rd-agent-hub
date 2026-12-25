@@ -63,6 +63,10 @@ export interface EngineRowDto {
   version?: string | null;
   untested: boolean;
   state: EngineState;
+  /** Installed, but its CLI has no sign-in. */
+  signedOut: boolean;
+  supportsSignIn: boolean;
+  signingIn: boolean;
   executable?: string | null;
   manualPath: string;
   runningSessions: number;

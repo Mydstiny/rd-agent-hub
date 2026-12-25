@@ -273,6 +273,16 @@
     }
   }
 
+  /** Runs for minutes, so it stays out of `busyAction`; the snapshot says whether it is going on. */
+  async function signIn(id: string, cancel: boolean) {
+    try {
+      await ipc.harnessSignIn(id, cancel);
+    } catch (e) {
+      showError(e);
+    }
+    await refreshSnapshot();
+  }
+
   function finishOnboarding() {
     onboardingActive = false;
     onboardingDismissed = true;
@@ -579,6 +589,7 @@
                 runAction(`eng-${eng.id}`, () => ipc.setEngineEnabled(eng.id, enabled))}
               onSaveEnginePath={(id: string, path: string) =>
                 runAction(`path-${id}`, () => ipc.setEnginePath(id, path))}
+              onSignIn={(id: string, cancel: boolean) => void signIn(id, cancel)}
               onGoPair={() => switchTab('pair')}
               onNotify={showInfo}
               onError={showError}

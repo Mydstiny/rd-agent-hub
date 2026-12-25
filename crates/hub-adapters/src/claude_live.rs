@@ -133,6 +133,17 @@ impl ClaudeLive {
         self.begin_locked(&mut st, uuid, input, via)
     }
 
+    /// Shows a message the CLI has taken into the running turn. No result of its own follows. When
+    /// the turn ended just then, it is shown under that one.
+    pub(crate) fn joined(&self, input: &UserInput) -> String {
+        let st = self.state.lock().unwrap();
+        let turn_id = st.last_turn.clone().unwrap_or_else(|| "turn_1".to_string());
+        for ev in self.user_item(&turn_id, input, UserVia::Steer) {
+            self.emit(ev);
+        }
+        turn_id
+    }
+
     fn begin_locked(&self, st: &mut State, uuid: &str, input: &UserInput, via: UserVia) -> String {
         let awaited = Awaited {
             uuid: uuid.to_string(),

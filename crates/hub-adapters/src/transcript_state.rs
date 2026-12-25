@@ -292,6 +292,28 @@ pub fn pi_turn(entries: &[Value], _whole: bool) -> TranscriptTurn {
     TranscriptTurn::Unknown
 }
 
+/// WorkBuddy records: the desktop app ends a turn with `acp-terminal-state`; the CLI does not, so
+/// a finished answer at the end proves nothing.
+pub fn workbuddy_turn(entries: &[Value], _whole: bool) -> TranscriptTurn {
+    for v in entries.iter().rev() {
+        return match (str_at(v, "/type"), str_at(v, "/role")) {
+            ("acp-terminal-state", _) => TranscriptTurn::Finished,
+            ("function_call", _) => TranscriptTurn::Running { tool_open: true },
+            ("function_call_result" | "reasoning", _) => {
+                TranscriptTurn::Running { tool_open: false }
+            }
+            ("message", "user")
+                if v.pointer("/providerData/isMeta").and_then(Value::as_bool) != Some(true) =>
+            {
+                TranscriptTurn::Running { tool_open: false }
+            }
+            ("message", "assistant") => TranscriptTurn::Unknown,
+            _ => continue,
+        };
+    }
+    TranscriptTurn::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

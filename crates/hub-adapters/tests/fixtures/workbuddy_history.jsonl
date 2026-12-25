@@ -1,0 +1,13 @@
+{"id":"r1","timestamp":1790000000000,"type":"message","role":"user","content":[{"type":"input_text","text":"<system-reminder>\n<user_info>made up</user_info>\n</system-reminder>\n<user_query>List the files</user_query>"},{"type":"input_text","text":"<system-reminder><current_time>now</current_time></system-reminder>"}],"providerData":{"agent":"cli","conversationRequestId":"q1"},"sessionId":"wb-1","cwd":"@CWD@"}
+{"timestamp":1790000000001,"type":"file-history-snapshot","messageId":"r1","snapshot":{},"cwd":"@CWD@"}
+{"id":"r2","timestamp":1790000000500,"type":"ai-title","aiTitle":"Listing files","sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r3","timestamp":1790000001000,"type":"reasoning","providerData":{"messageId":"m1","model":"demo-model"},"content":[],"rawContent":[{"type":"reasoning_text","text":"I will run ls."}],"sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r4","timestamp":1790000001100,"type":"function_call","callId":"call_1","name":"Bash","arguments":"{\"command\":\"ls\"}","status":"completed","providerData":{"messageId":"m1","model":"demo-model"},"sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r5","timestamp":1790000001200,"type":"function_call_result","callId":"call_1","name":"Bash","status":"completed","output":{"type":"text","text":"a.txt\nb.txt"},"sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r6","timestamp":1790000001300,"type":"function_call","callId":"call_2","name":"Read","arguments":"{\"file_path\":\"/nope\"}","sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r7","timestamp":1790000001400,"type":"function_call_result","callId":"call_2","name":"Read","status":"incomplete","output":"no such file","sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r8","timestamp":1790000002000,"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Two files."}],"providerData":{"messageId":"m2","model":"demo-model","requestModelId":"demo-model","requestModelName":"Demo","rawUsage":{"prompt_tokens":900,"completion_tokens":100,"prompt_cache_hit_tokens":800}},"sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r9","timestamp":1790000002100,"type":"acp-terminal-state","requestId":"q1","stopReason":"end_turn","cwd":"@CWD@"}
+{"id":"r10","timestamp":1790000002200,"type":"context-usage","contextTokens":950,"cwd":"@CWD@"}
+{"id":"r11","timestamp":1790000003000,"type":"message","role":"user","content":[{"type":"input_text","text":"<task-notification/>"}],"providerData":{"isMeta":true},"sessionId":"wb-1","cwd":"@CWD@"}
+{"id":"r12","timestamp":1790000004000,"type":"message","role":"user","content":[{"type":"input_text","text":"<user_query>Thanks</user_query>"}],"providerData":{"agent":"cli"},"sessionId":"wb-1","cwd":"@CWD@"}

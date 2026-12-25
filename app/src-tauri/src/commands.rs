@@ -5,8 +5,8 @@ use hub_core::{
     ApprovedBinding, HubRuntime, MdnsAdvertiser, PendingTextBinding, PermissionState, StorageStats,
 };
 use hub_proto::{
-    DeviceKind, DeviceRole, HarnessId, HarnessState, NormMode, PairAddress, QueueMode, Quota,
-    SessionStatus,
+    DeviceKind, DeviceRole, HarnessErrorCode, HarnessId, HarnessState, NormMode, PairAddress,
+    QueueMode, Quota, SessionStatus,
 };
 use qrcode::{Color, QrCode};
 use serde::Serialize;
@@ -41,6 +41,11 @@ pub struct EngineRowDto {
     pub version: Option<String>,
     pub untested: bool,
     pub state: HarnessState,
+    /// Installed, but its CLI has no sign-in.
+    pub signed_out: bool,
+    /// The Hub can run this harness's sign-in from here.
+    pub supports_sign_in: bool,
+    pub signing_in: bool,
     pub executable: Option<String>,
     pub manual_path: String,
     pub running_sessions: usize,
@@ -179,6 +184,7 @@ pub fn engine_display_name(id: HarnessId) -> &'static str {
         HarnessId::Pi => "pi",
         HarnessId::Agy => "Antigravity",
         HarnessId::Dsh => "DSH",
+        HarnessId::Workbuddy => "WorkBuddy",
         HarnessId::Echo => "Echo (Dev)",
     }
 }
@@ -190,6 +196,7 @@ pub fn engine_id_str(id: HarnessId) -> &'static str {
         HarnessId::Pi => "pi",
         HarnessId::Agy => "agy",
         HarnessId::Dsh => "dsh",
+        HarnessId::Workbuddy => "workbuddy",
         HarnessId::Echo => "echo",
     }
 }
@@ -201,6 +208,7 @@ fn parse_engine_id(raw: &str) -> Result<HarnessId, String> {
         "pi" => Ok(HarnessId::Pi),
         "agy" => Ok(HarnessId::Agy),
         "dsh" => Ok(HarnessId::Dsh),
+        "workbuddy" => Ok(HarnessId::Workbuddy),
         #[cfg(feature = "dev-echo")]
         "echo" => Ok(HarnessId::Echo),
         other => Err(format!("unknown coding AI id: {other}")),
@@ -400,6 +408,7 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
             expires_at_ms: (p.expires_at * 1000) as i64,
         });
 
+    let infos = rt.harness_infos();
     let engines: Vec<EngineRowDto> = reports
         .into_iter()
         .map(|rep| {
@@ -417,6 +426,14 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
                 version: rep.version,
                 untested: rep.untested,
                 state: rep.state,
+                signed_out: infos.iter().any(|h| {
+                    h.id == rep.id
+                        && h.error
+                            .as_ref()
+                            .is_some_and(|e| e.code == HarnessErrorCode::HarnessNotLoggedIn)
+                }),
+                supports_sign_in: rt.harness_supports_sign_in(rep.id),
+                signing_in: rt.harness_sign_in_running(rep.id),
                 executable: rep.executable,
                 manual_path,
                 running_sessions,
@@ -984,6 +1001,54 @@ fn probe_os_firewall(port: u16) -> (String, String) {
         }
         ("unknown".to_string(), format!("Listening on :{port}"))
     }
+}
+
+/// Opens a sign-in page in the default browser. The URL carries a one-time state, so it is not logged.
+fn open_in_browser(url: String) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    match cmd.arg(url).spawn() {
+        // Reap it without blocking the sign-in.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => tracing::warn!("cannot open the browser: {e}"),
+    }
+}
+
+/// Signs a harness in on this computer; returns when the sign-in finished, failed or was cancelled.
+/// With `cancel` it stops the one in progress instead. Only this window can call it: the network
+/// protocol has no counterpart.
+#[tauri::command]
+pub async fn harness_sign_in(
+    app: AppHandle,
+    state: State<'_, AppHubState>,
+    id: String,
+    cancel: Option<bool>,
+) -> Result<(), String> {
+    let hid = parse_engine_id(&id)?;
+    if cancel == Some(true) {
+        state.runtime.cancel_harness_sign_in(hid);
+        return Ok(());
+    }
+    let rt = Arc::clone(&state.runtime);
+    let res = rt
+        .harness_sign_in(hid, Box::new(open_in_browser))
+        .await
+        .map_err(|e| e.to_string());
+    emit_state_changed(&app);
+    res
 }
 
 #[tauri::command]

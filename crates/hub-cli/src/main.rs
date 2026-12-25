@@ -186,7 +186,7 @@ async fn cmd_export_diagnostics(args: CliArgs) -> Result<()> {
             let db = open_db_read_only_if_exists(&paths)?;
             let compat = CompatMatrix::load_default();
             let env = capture_login_env().await;
-            let reports = probe_harnesses_read_only(&cfg, &compat, &env).await;
+            let reports = probe_harnesses_read_only(&paths, &cfg, &compat, &env).await;
             build_diagnostic_bundle_read_only(&paths, &cfg, db.as_ref(), reports)?
         };
     let json_bytes = serde_json::to_vec_pretty(&bundle)?;
@@ -209,7 +209,7 @@ async fn cmd_doctor(args: CliArgs) -> Result<()> {
         let db = open_db_read_only_if_exists(&paths)?;
         let compat = CompatMatrix::load_default();
         let env = capture_login_env().await;
-        let reports = probe_harnesses_read_only(&cfg, &compat, &env).await;
+        let reports = probe_harnesses_read_only(&paths, &cfg, &compat, &env).await;
         let (instance, server_name, devices, roots, tables, schema_ver, journal_mode) = match db {
             Some(ref d) => {
                 let inst = d

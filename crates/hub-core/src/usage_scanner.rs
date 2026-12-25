@@ -29,6 +29,7 @@ pub struct UsageScanRoots {
     pub pi_home: Option<PathBuf>,
     pub dsh_sessions: Option<PathBuf>,
     pub agy_brain: Option<PathBuf>,
+    pub workbuddy_projects: Option<PathBuf>,
 }
 
 impl UsageScanRoots {
@@ -51,6 +52,7 @@ impl UsageScanRoots {
             pi_home: home.as_ref().map(|h| h.join(".pi")),
             dsh_sessions: home.as_ref().map(|h| h.join(".dsh").join("sessions")),
             agy_brain,
+            workbuddy_projects: home.as_ref().map(|h| h.join(".workbuddy").join("projects")),
         }
     }
 }
@@ -414,7 +416,7 @@ struct ScannerInner {
     last_scan_at: Option<Instant>,
 }
 
-/// Incremental, cached local session usage scanner for all 5 harnesses.
+/// Incremental, cached local session usage scanner for all harnesses.
 pub struct UsageScanner {
     roots: UsageScanRoots,
     inner: Mutex<ScannerInner>,
@@ -485,6 +487,7 @@ impl UsageScanner {
             HarnessId::Pi,
             HarnessId::Dsh,
             HarnessId::Agy,
+            HarnessId::Workbuddy,
         ];
 
         let pricing = PricingTable::load();
@@ -573,6 +576,13 @@ fn collect_candidate_files(
                             | "session.v4.jsonl.zst"
                             | "session.v4.jsonl"
                     )
+                });
+            }
+        }
+        HarnessId::Workbuddy => {
+            if let Some(ref dir) = roots.workbuddy_projects {
+                walk_matching(dir, 2, cutoff, &mut found, |p| {
+                    p.extension().is_some_and(|e| e == "jsonl")
                 });
             }
         }
@@ -858,6 +868,7 @@ fn parse_lines_for_harness<R: BufRead>(
         HarnessId::Pi => parse_pi_lines(reader, fallback_day, out),
         HarnessId::Dsh => parse_dsh_lines(reader, fallback_day, out),
         HarnessId::Agy => parse_agy_lines(reader, fallback_day, out),
+        HarnessId::Workbuddy => parse_workbuddy_lines(reader, fallback_day, out),
         HarnessId::Echo => {}
     }
 }
@@ -1023,6 +1034,61 @@ fn parse_claude_lines<R: BufRead>(
 
     out.entries.extend(by_msg_id.into_values());
     out.entries.extend(anonymous);
+}
+
+/// WorkBuddy (`~/.workbuddy/projects/<slug>/<id>.jsonl`): `providerData.rawUsage` of assistant
+/// messages, one entry per `messageId`. `prompt_tokens` contains the cached part.
+fn parse_workbuddy_lines<R: BufRead>(
+    reader: &mut R,
+    fallback_day: NaiveDate,
+    out: &mut CachedFileData,
+) {
+    let mut line = String::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(ok) = read_bounded_line(reader, &mut line) {
+        if !ok || !line.contains("\"rawUsage\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(data) = obj.get("providerData") else {
+            continue;
+        };
+        let Some(usage) = data.get("rawUsage") else {
+            continue;
+        };
+        let Some(model) = ["requestModelId", "model"]
+            .iter()
+            .find_map(|k| data.get(*k).and_then(Value::as_str))
+            .and_then(normalize_model_name)
+        else {
+            continue;
+        };
+        let input_tokens = u64_field(usage, "prompt_tokens");
+        let output_tokens = u64_field(usage, "completion_tokens");
+        let total_tokens = input_tokens.saturating_add(output_tokens);
+        if total_tokens == 0 {
+            continue;
+        }
+        if let Some(id) = data.get("messageId").and_then(Value::as_str)
+            && !seen.insert(id.to_string())
+        {
+            continue;
+        }
+        out.entries.push(UsageEntry {
+            day: parse_day_from_value(obj.get("timestamp"), fallback_day),
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: u64_field(usage, "prompt_cache_hit_tokens")
+                .max(u64_field(usage, "cache_read_input_tokens")),
+            cache_write_tokens: 0,
+            total_tokens,
+            cost_usd: 0.0,
+            input_includes_cache: true,
+        });
+    }
 }
 
 /// Codex (`~/.codex/sessions/**/*.jsonl` & `archived_sessions/*.jsonl`):
@@ -1465,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn scans_all_five_harnesses_with_dedup_and_model_shares() {
+    fn scans_all_harnesses_with_dedup_and_model_shares() {
         let tmp = TestDir::new();
         let today = Local::now().date_naive();
         let today_iso = format!("{today}T10:15:00Z");
@@ -1539,12 +1605,23 @@ mod tests {
             ),
         );
 
+        // 6. WorkBuddy: the same model call written twice counts once
+        let workbuddy_dir = tmp.path().join("workbuddy_projects");
+        let wb_line = serde_json::json!({"type":"message","role":"assistant","timestamp":Utc::now().timestamp_millis(),
+            "providerData":{"messageId":"w1","requestModelId":"kimi-k3","rawUsage":{
+                "prompt_tokens":1000,"completion_tokens":100,"prompt_cache_hit_tokens":600}}});
+        write_file(
+            &workbuddy_dir.join("Users-x-demo/s1.jsonl"),
+            &format!("{wb_line}\n{wb_line}\n"),
+        );
+
         let scanner = UsageScanner::new(UsageScanRoots {
             claude_projects: Some(claude_dir),
             codex_home: Some(codex_home),
             pi_home: Some(pi_home),
             dsh_sessions: Some(dsh_dir),
             agy_brain: Some(agy_brain),
+            workbuddy_projects: Some(workbuddy_dir),
         });
 
         let snap = scanner.scan_blocking_as_of(today, true);
@@ -1595,6 +1672,16 @@ mod tests {
         assert_eq!(dsh.requests_7d, Some(1));
         assert_eq!(dsh.models.as_ref().unwrap()[0].model, "deepseek-v4-flash");
         assert_eq!(dsh.models.as_ref().unwrap()[0].share_percent, Some(100.0));
+
+        let wb = snap
+            .get(&HarnessId::Workbuddy)
+            .unwrap()
+            .usage
+            .as_ref()
+            .unwrap();
+        assert_eq!(wb.tokens_today, 1100);
+        assert_eq!(wb.requests_7d, Some(1));
+        assert_eq!(wb.cache_hit_percent, Some(60.0));
 
         // Agy assertions (gemini-4-neon-xhigh matches canonical pricing)
         let agy = snap.get(&HarnessId::Agy).unwrap().usage.as_ref().unwrap();

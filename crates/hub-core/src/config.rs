@@ -126,6 +126,7 @@ impl HubConfig {
             HarnessId::Pi => "pi",
             HarnessId::Agy => "agy",
             HarnessId::Dsh => "dsh",
+            HarnessId::Workbuddy => "workbuddy",
             HarnessId::Echo => "echo",
         }
     }

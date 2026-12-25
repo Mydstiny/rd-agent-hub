@@ -13,6 +13,7 @@ pub enum HarnessId {
     Pi,
     Agy,
     Dsh,
+    Workbuddy,
     Echo,
 }
 

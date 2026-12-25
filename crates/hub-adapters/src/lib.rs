@@ -10,10 +10,13 @@ mod history_cache;
 pub mod line_reader;
 pub mod pi;
 pub mod proc;
+mod stream_flavor;
 pub mod testing;
 pub mod tool_results;
 mod transcript_state;
 pub mod watch;
+pub mod workbuddy;
+pub mod workbuddy_history;
 
 use async_trait::async_trait;
 use hub_proto::{
@@ -473,6 +476,19 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     async fn set_archived(&self, native_id: &str, archived: bool) -> AdapterResult<()>;
 
     async fn oneshot(&self, req: OneShotReq) -> AdapterResult<String>;
+
+    /// Whether [`HarnessAdapter::sign_in`] is implemented.
+    fn supports_sign_in(&self) -> bool {
+        false
+    }
+
+    /// Runs the harness's own interactive sign-in on this computer and returns once it finished.
+    /// `open_url` shows a sign-in page in the default browser. Dropping the future cancels it.
+    ///
+    /// Local only: the Hub's own window starts it, never a request from a paired device.
+    async fn sign_in(&self, _open_url: Box<dyn Fn(String) + Send + Sync>) -> AdapterResult<()> {
+        Err(AdapterError::Unsupported("sign_in".to_string()))
+    }
 }
 
 #[async_trait]

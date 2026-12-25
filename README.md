@@ -1,6 +1,6 @@
 # RD Agent Hub
 
-Lightweight menu-bar / system-tray companion app (macOS, Windows, Linux) that drives locally installed AI coding agents (Codex, Claude Code, pi, Antigravity, DSH) for **RemoteDesktop AI Workbench** over direct LAN or virtual network (TLS 1.3 mTLS, WebSocket v2).
+Lightweight menu-bar / system-tray companion app (macOS, Windows, Linux) that drives locally installed AI coding agents (Codex, Claude Code, pi, Antigravity, DSH, WorkBuddy) for **RemoteDesktop AI Workbench** over direct LAN or virtual network (TLS 1.3 mTLS, WebSocket v2).
 
 - Single Rust + Tauri 2 process, no bundled Node runtime.
 - Drives only programs already installed and signed in by you on this computer.
