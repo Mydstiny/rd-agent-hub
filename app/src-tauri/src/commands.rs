@@ -126,6 +126,8 @@ pub struct HubSnapshotDto {
     pub global_cap: NormMode,
     pub discovery_pairing: bool,
     pub skydive_enabled: Option<bool>,
+    /// Whether macOS lets the Hub control Skydive.
+    pub skydive_allowed: Option<bool>,
     pub queue_mode: QueueMode,
     pub worktree_dir: String,
     pub log_level: String,
@@ -521,6 +523,7 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
         global_cap: cfg.cap,
         discovery_pairing: cfg.discovery_pairing,
         skydive_enabled: cfg!(target_os = "macos").then_some(cfg.skydive_enabled),
+        skydive_allowed: cfg!(target_os = "macos").then(|| rt.accessibility_allowed(true)),
         queue_mode: cfg.queue_mode,
         worktree_dir: cfg.worktree_dir,
         log_level: cfg.log_level,
@@ -1238,26 +1241,27 @@ pub fn set_texthelper_enabled(
     Ok(())
 }
 
-/// Opens System Settings at Accessibility, with the strip to drag the Hub from beside it.
+/// Asks for Accessibility: with Skydive only, or with every app. When that takes System Settings, a strip beside it
+/// shows the steps.
 #[tauri::command]
-pub async fn open_accessibility_settings(
+pub async fn request_accessibility(
     app: AppHandle,
     state: State<'_, AppHubState>,
+    skydive: bool,
 ) -> Result<(), String> {
     let runtime = Arc::clone(&state.runtime);
     let rt = Arc::clone(&runtime);
-    tokio::task::spawn_blocking(move || rt.request_accessibility())
+    let asked = tokio::task::spawn_blocking(move || rt.request_accessibility(skydive))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
-    crate::access_panel::show(
-        &app,
-        crate::detect_is_zh(&runtime.get_config().language),
-        true,
-    );
+    if asked == hub_core::AccessRequest::Settings {
+        crate::access_panel::show(&app, &runtime, skydive, true);
+    }
     #[cfg(not(target_os = "macos"))]
-    let _ = app;
+    let _ = asked;
+    emit_state_changed(&app);
     Ok(())
 }
 

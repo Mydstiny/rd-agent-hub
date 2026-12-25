@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { TransitionConfig } from 'svelte/transition';
+  import hubLogo from '../assets/hub-logo.png';
   import { fmt, type Dict } from '../lib/i18n';
   import { DUR, EASE, expand, fadeQuick, qrReveal, reducedMotion, rise } from '../lib/motion';
   import type { EngineRowDto, FirewallStatusDto, HubSnapshotDto, QrPairDto } from '../lib/types';
@@ -39,7 +40,7 @@
     onToggleAutostart?: (enabled: boolean) => void;
     onCheckFirewall?: () => void;
     onToggleTextHelper?: (enabled: boolean) => void;
-    onOpenAxSettings?: () => void;
+    onOpenAxSettings?: (skydive?: boolean) => void;
     onComplete: () => void;
   } = $props();
 
@@ -161,9 +162,7 @@
     {#key step}
       <div class="onb-body" data-step={step} in:stepIn out:stepOut>
         {#if step === 1}
-          <div class="hero-emblem" aria-hidden="true">
-            <span class="emblem-glyph mono">&gt;_</span>
-          </div>
+          <img class="hero-emblem" src={hubLogo} alt="" draggable="false" />
           <h1 class="onb-title">{dict.onb1Title}</h1>
           <p class="onb-desc">{dict.onb1Body}</p>
           <div class="info-card" in:rise|global={{ delay: 160 }}>
@@ -338,7 +337,7 @@
                   <span class="status-dot" class:ok={axGranted} class:warn={!axGranted}></span>
                   <span class="perm-status">{axGranted ? dict.permGranted : dict.permDenied}</span>
                   {#if !axGranted && onOpenAxSettings}
-                    <button type="button" class="link-action" onclick={onOpenAxSettings}>
+                    <button type="button" class="link-action" onclick={() => onOpenAxSettings()}>
                       {dict.permAxGuide}
                     </button>
                   {/if}
@@ -506,21 +505,10 @@
   }
 
   .hero-emblem {
-    width: 60px;
-    height: 60px;
-    border-radius: 18px;
-    background: var(--ink);
-    color: var(--on-ink);
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    width: 72px;
+    height: 72px;
     margin-bottom: 4px;
-  }
-
-  .emblem-glyph {
-    font-size: 24px;
-    font-weight: var(--fw-semibold);
-    letter-spacing: -0.05em;
+    filter: drop-shadow(0 6px 12px rgba(11, 26, 48, 0.2));
   }
 
   .onb-title {

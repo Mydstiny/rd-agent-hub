@@ -1341,10 +1341,18 @@ impl HubRuntime {
         self.db.delete_text_binding(binding_id)
     }
 
-    /// Opens this computer's settings where the user can allow Accessibility.
-    pub fn request_accessibility(&self) -> HubResult<()> {
-        hub_texthelper::request_accessibility()
+    /// Asks for Accessibility: with Skydive only, or with every app (the text input helper).
+    pub fn request_accessibility(&self, skydive: bool) -> HubResult<hub_texthelper::AccessRequest> {
+        hub_texthelper::request_accessibility(skydive.then_some(crate::skydive::BUNDLE_ID))
             .map_err(|msg| HubError::protocol(ErrorCode::CapabilityUnavailable, msg))
+    }
+
+    pub fn accessibility_allowed(&self, skydive: bool) -> bool {
+        if skydive {
+            hub_texthelper::is_accessibility_trusted_for(crate::skydive::BUNDLE_ID)
+        } else {
+            hub_texthelper::is_accessibility_trusted(false)
+        }
     }
 
     pub fn set_worktree_dir(&self, dir: impl Into<String>) -> HubResult<()> {

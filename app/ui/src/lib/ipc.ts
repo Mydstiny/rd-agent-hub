@@ -87,7 +87,7 @@ export const ipc = {
     call<void>('update_device', { id, name, role, cap }),
   revokeDevice: (id: string) => call<boolean>('revoke_device', { id }),
   setTexthelperEnabled: (enabled: boolean) => call<void>('set_texthelper_enabled', { enabled }),
-  openAccessibilitySettings: () => call<void>('open_accessibility_settings'),
+  requestAccessibility: (skydive: boolean) => call<void>('request_accessibility', { skydive }),
   setPaused: (paused: boolean) => call<void>('set_paused', { paused }),
   exportDiagnostics: () => call<ExportDiagDto>('export_diagnostics'),
   hidePopover: () => call<void>('hide_popover'),

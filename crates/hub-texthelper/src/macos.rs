@@ -1,8 +1,12 @@
 use crate::geometry::{compute_desktop_rect, has_mixed_dpi_scales, map_point_rect_to_physical_px};
-use crate::{DisplayGeometry, FocusKind, PermissionState, RawFocusObservation, TextHelperBackend};
+use crate::{
+    AccessRequest, DisplayGeometry, FocusKind, PermissionState, RawFocusObservation,
+    TextHelperBackend,
+};
 use hub_proto::{TextHelperInputKind, TextHelperRect};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -272,40 +276,100 @@ fn is_pid_loginwindow(pid: PidT) -> bool {
     process_path_for_pid(pid).is_some_and(|p| is_loginwindow_bundle_or_path(&p))
 }
 
-/// Checks macOS Accessibility trust. When `prompt` is false, this is 100% passive and never shows UI.
-pub fn is_accessibility_trusted(prompt: bool) -> bool {
-    if !prompt {
-        return unsafe { AXIsProcessTrusted() != 0 };
+/// macOS 27.3 lets the user allow single apps, and `AXIsProcessTrusted` is then true as soon as any one is. Its two new
+/// constants are looked up at run time, because the Hub also runs on systems without them.
+fn per_app_constants() -> Option<(CFTypeRef, CFTypeRef)> {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
+    const RTLD_DEFAULT: isize = -2;
+    let constant = |name: &CStr| unsafe {
+        let at = dlsym(RTLD_DEFAULT as *mut c_void, name.as_ptr()).cast::<CFTypeRef>();
+        (!at.is_null()).then(|| *at).filter(|v| !v.is_null())
+    };
+    Some((
+        constant(c"kAXTrustedCheckOptionTargetBundleIdentifier")?,
+        constant(c"kAXTrustedCheckTargetAllApplications")?,
+    ))
+}
+
+fn trusted_with(options: &[(CFTypeRef, CFTypeRef)]) -> bool {
+    let keys: Vec<CFTypeRef> = options.iter().map(|o| o.0).collect();
+    let vals: Vec<CFTypeRef> = options.iter().map(|o| o.1).collect();
     unsafe {
-        let keys = [kAXTrustedCheckOptionPrompt as CFTypeRef];
-        let vals = [kCFBooleanTrue as CFTypeRef];
-        let opts = CFDictionaryCreate(
+        let made = CFDictionaryCreate(
             ptr::null(),
             keys.as_ptr(),
             vals.as_ptr(),
-            1,
+            keys.len() as _,
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
         );
-        let Some(guard) = CfGuard::new(opts) else {
-            return AXIsProcessTrusted() != 0;
-        };
-        AXIsProcessTrustedWithOptions(guard.as_ptr()) != 0
+        match CfGuard::new(made) {
+            Some(guard) => AXIsProcessTrustedWithOptions(guard.as_ptr()) != 0,
+            None => AXIsProcessTrusted() != 0,
+        }
     }
+}
+
+/// Whether macOS lets this process use Accessibility: with every app, or with `app` (a bundle id) only.
+/// With `prompt` the system may ask the user; without it this is passive and never shows UI.
+fn trusted(app: Option<&str>, prompt: bool) -> bool {
+    let mut options: Vec<(CFTypeRef, CFTypeRef)> = Vec::new();
+    if prompt {
+        options.push(unsafe {
+            (
+                kAXTrustedCheckOptionPrompt as CFTypeRef,
+                kCFBooleanTrue as CFTypeRef,
+            )
+        });
+    }
+    let named = app.and_then(cf_str);
+    if let Some((key, every_app)) = per_app_constants() {
+        let target = named
+            .as_ref()
+            .map_or(every_app, |n| n.as_ptr() as CFTypeRef);
+        options.push((key, target));
+    }
+    if options.is_empty() {
+        return unsafe { AXIsProcessTrusted() != 0 };
+    }
+    trusted_with(&options)
+}
+
+/// Checks trust for every app, as following the text cursor needs.
+pub fn is_accessibility_trusted(prompt: bool) -> bool {
+    trusted(None, prompt)
+}
+
+pub fn is_accessibility_trusted_for(app: &str) -> bool {
+    trusted(Some(app), false)
 }
 
 /// The app's own bundle id, as in `tauri.conf.json`; the reset below never touches another app's entry.
 const BUNDLE_ID: &str = "com.remotedesktop.agenthub";
 
-pub fn request_accessibility() -> Result<(), String> {
-    if !is_accessibility_trusted(false) {
-        // Best effort: without an entry there is nothing to drop, and the settings open all the same.
+pub fn request_accessibility(app: Option<&str>) -> Result<AccessRequest, String> {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if trusted(app, false) {
+        return Ok(AccessRequest::Granted);
+    }
+    // Nothing at all is allowed: an entry that is there anyway belongs to an earlier build and is void.
+    if unsafe { AXIsProcessTrusted() } == 0 {
         let _ = std::process::Command::new("/usr/bin/tccutil")
             .args(["reset", "Accessibility", BUNDLE_ID])
             .output();
     }
-    open_accessibility_settings()
+    let per_app = per_app_constants().is_some();
+    if per_app {
+        // For one app the system asks by itself; for all of them it only lists this app under 「Recently Requested」.
+        trusted(app, true);
+        if app.is_some() && !ASKED.swap(true, Ordering::SeqCst) {
+            return Ok(AccessRequest::Asked);
+        }
+    }
+    open_accessibility_settings()?;
+    Ok(AccessRequest::Settings)
 }
 
 /// Opens macOS System Settings -> Privacy & Security -> Accessibility.

@@ -31,6 +31,7 @@ pub use config::{CompatMatrix, HarnessConfigEntry, HubConfig, ModulesConfig};
 pub use diagnostics::{DiagnosticBundle, StorageStats};
 pub use error::{HubError, HubResult};
 pub use hub_adapters::HarnessAdapter;
+pub use hub_texthelper::AccessRequest;
 pub use hub_texthelper::{
     ApprovedBinding, PendingTextBinding, PermissionState, TextHelperBackend, TextHelperManager,
     TextHelperStatus,

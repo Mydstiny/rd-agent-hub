@@ -198,16 +198,42 @@ pub fn is_accessibility_trusted(prompt: bool) -> bool {
     }
 }
 
-/// Opens the Accessibility settings, ready for this app to be added. After an update the old entry can still look
-/// switched on although it belongs to the previous build, so a void one is dropped first. Never grants anything.
-pub fn request_accessibility() -> Result<(), String> {
+/// What happened when Accessibility was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessRequest {
+    /// It is allowed already.
+    Granted,
+    /// The system asks the user itself (macOS 27.3 and later, for a single app).
+    Asked,
+    /// System Settings is open where the user can allow it.
+    Settings,
+}
+
+/// Whether this process may use Accessibility with one app; before macOS 27.3 that is the same as with every app.
+pub fn is_accessibility_trusted_for(app: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
-        macos::request_accessibility()
+        macos::is_accessibility_trusted_for(app)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        open_accessibility_settings()
+        let _ = app;
+        is_accessibility_trusted(false)
+    }
+}
+
+/// Asks for Accessibility with every app, or with `app` only, in the way this system offers. A void entry of an
+/// earlier build is dropped first; allowing it stays with the user. Asked for one app a second time, it opens the
+/// settings, because the system does not repeat a question that was put off.
+pub fn request_accessibility(app: Option<&str>) -> Result<AccessRequest, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_accessibility(app)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        open_accessibility_settings().map(|()| AccessRequest::Settings)
     }
 }
 

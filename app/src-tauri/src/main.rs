@@ -879,7 +879,7 @@ fn main() {
             commands::update_device,
             commands::revoke_device,
             commands::set_texthelper_enabled,
-            commands::open_accessibility_settings,
+            commands::request_accessibility,
             commands::set_paused,
             commands::export_diagnostics,
             commands::hide_popover,
@@ -1162,7 +1162,7 @@ fn main() {
                     }
                     if rt_events.take_access_guide_request() {
                         #[cfg(target_os = "macos")]
-                        access_panel::show(&app_handle, cur_is_zh, false);
+                        access_panel::show(&app_handle, &rt_events, true, false);
                     }
 
                     prev_sas_id = cur_sas_id;

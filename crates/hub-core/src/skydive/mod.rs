@@ -10,6 +10,9 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::Bridge;
 
+/// The app the instructions go to; the only one the Hub needs to control for them.
+pub(crate) const BUNDLE_ID: &str = "com.openai.sky.dive";
+
 type Code = &'static str;
 
 impl HubRuntime {

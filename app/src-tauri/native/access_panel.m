@@ -1,20 +1,24 @@
-// The strip that sits under System Settings while the user allows Accessibility: the Hub's own icon, to be dragged
-// into the list above it. It reads only where the Settings window is; the permission is given by the user's drop.
+// The strip that sits beside System Settings while the user allows Accessibility. What there is to do depends on the
+// system: up to macOS 26 the Hub's own icon is dragged from the strip into the list; 27.0 to 27.2 list the Hub with a
+// switch; from 27.3 on the list takes neither, and the app is added with the button under it. The strip only reads
+// where the Settings windows are; whether the permission is there it asks its caller.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/QuartzCore.h>
 
 static NSString *const kSettings = @"com.apple.systempreferences";
-static const CGFloat kWidth = 452, kHeight = 112, kGap = 12, kIcon = 60;
+static const CGFloat kWidth = 468, kHeight = 112, kGap = 12, kIcon = 60;
 
 typedef void (*RDAccessDone)(bool granted);
+typedef bool (*RDAccessCheck)(void);
+typedef NS_ENUM(int, RDMode) { RDModeDrag, RDModeSwitch, RDModeAdd };
 
-#ifdef RD_PANEL_TEST
-bool rd_panel_test_granted = false;
-static bool trusted(void) { return rd_panel_test_granted; }
-#else
-static bool trusted(void) { return AXIsProcessTrusted(); }
-#endif
+/// How this system lets an app into the list.
+int rd_access_mode(void) {
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (v.majorVersion < 27) return RDModeDrag;
+    return v.majorVersion == 27 && v.minorVersion < 3 ? RDModeSwitch : RDModeAdd;
+}
 
 typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, RDStepDone };
 
@@ -25,6 +29,8 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 @property(nonatomic) NSImage *image;
 @property(nonatomic) NSPoint downAt;
 @property(nonatomic) BOOL dragging;
+@property(nonatomic) RDMode mode;
+@property(nonatomic) CGFloat press;
 @end
 
 @interface RDAccessPanel : NSObject
@@ -41,34 +47,68 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 @property(nonatomic) NSString *arrow;
 @property(nonatomic) RDStep step;
 @property(nonatomic) NSRect settings;
-@property(nonatomic) NSTimeInterval began, goneSince, stepSince;
+@property(nonatomic) NSTimeInterval asked, began, goneSince, stepSince;
 @property(nonatomic) BOOL seen, shown;
 @property(nonatomic) RDAccessDone done;
+@property(nonatomic) RDAccessCheck check;
+@property(nonatomic) RDMode mode;
+/// Settings shows another window of its own: the user is choosing the app, or confirming.
+@property(nonatomic) BOOL second;
 - (void)moveTo:(RDStep)step;
 @end
 
 @implementation RDDragIcon
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
-- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
+- (void)resetCursorRects { if (self.mode == RDModeDrag) [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
 
 - (void)drawRect:(NSRect)dirty {
+    if (self.mode == RDModeAdd) { [self drawAdd]; return; }
     NSRect slot = NSInsetRect(self.bounds, 1.5, 1.5);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:slot xRadius:18 yRadius:18];
     CGFloat dash[] = {5, 4};
     [path setLineDash:dash count:2 phase:0];
     path.lineWidth = 1.5;
     [[NSColor.labelColor colorWithAlphaComponent:self.dragging ? 0.35 : 0.18] setStroke];
-    [path stroke];
+    if (self.mode == RDModeDrag) [path stroke];
     NSRect at = NSMakeRect((NSWidth(self.bounds) - kIcon) / 2, (NSHeight(self.bounds) - kIcon) / 2, kIcon, kIcon);
     [self.image drawInRect:at fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
                   fraction:self.dragging ? 0.25 : 1 respectFlipped:YES hints:nil];
 }
 
+// The corner of the list with its two small buttons, the first one being pressed: what to look for in Settings.
+- (void)drawAdd {
+    CGFloat w = NSWidth(self.bounds), h = NSHeight(self.bounds);
+    NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1, 1) xRadius:18 yRadius:18];
+    [[NSColor.labelColor colorWithAlphaComponent:0.07] setFill];
+    [card fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.16] setFill];
+    for (int i = 0; i < 2; i++) {
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(13, h - 24 - i * 15, 9, 9) xRadius:3 yRadius:3] fill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(28, h - 21 - i * 15, i ? 24 : 36, 4) xRadius:2 yRadius:2] fill];
+    }
+    CGFloat r = 13 - 1.5 * self.press;
+    NSPoint at = NSMakePoint(26, 24);
+    [[NSColor colorWithSRGBRed:0 green:0.635 blue:0.969 alpha:1] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(at.x - r, at.y - r, 2 * r, 2 * r)] fill];
+    NSBezierPath *plus = [NSBezierPath bezierPath];
+    CGFloat arm = r * 0.44;
+    [plus moveToPoint:NSMakePoint(at.x - arm, at.y)]; [plus lineToPoint:NSMakePoint(at.x + arm, at.y)];
+    [plus moveToPoint:NSMakePoint(at.x, at.y - arm)]; [plus lineToPoint:NSMakePoint(at.x, at.y + arm)];
+    plus.lineWidth = 2.2; plus.lineCapStyle = NSLineCapStyleRound;
+    [NSColor.whiteColor setStroke];
+    [plus stroke];
+    NSBezierPath *minus = [NSBezierPath bezierPath];
+    [minus moveToPoint:NSMakePoint(w - 31, at.y)]; [minus lineToPoint:NSMakePoint(w - 21, at.y)];
+    minus.lineWidth = 2.2; minus.lineCapStyle = NSLineCapStyleRound;
+    [[NSColor.labelColor colorWithAlphaComponent:0.3] setStroke];
+    [minus stroke];
+}
+
 - (void)mouseDown:(NSEvent *)event { self.downAt = event.locationInWindow; }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (self.dragging) return;
+    if (self.dragging || self.mode != RDModeDrag) return;
     NSPoint p = event.locationInWindow;
     if (hypot(p.x - self.downAt.x, p.y - self.downAt.y) < 3) return;
     [self beginWith:event];
@@ -112,10 +152,12 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 
 @implementation RDAccessPanel
 
-- (instancetype)initWithTexts:(NSArray<NSString *> *)texts done:(RDAccessDone)done {
+- (instancetype)initWithTexts:(NSArray<NSString *> *)texts check:(RDAccessCheck)check done:(RDAccessDone)done {
     if (!(self = [super init])) return nil;
     _texts = texts;
     _done = done;
+    _check = check;
+    _mode = rd_access_mode();
     _began = CACurrentMediaTime();
 
     NSRect frame = NSMakeRect(0, 0, kWidth, kHeight);
@@ -148,6 +190,7 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     NSImage *art = [NSWorkspace.sharedWorkspace iconForFile:NSBundle.mainBundle.bundlePath];
     _icon = [[RDDragIcon alloc] initWithFrame:NSMakeRect(16, 16, 80, 80)];
     _icon.owner = self;
+    _icon.mode = _mode;
     _icon.image = art;
     _icon.toolTip = texts[0];
     _icon.accessibilityElement = YES;
@@ -219,8 +262,9 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 }
 
 - (void)showMark {
-    NSString *symbol = self.step == RDStepConfirm ? @"touchid" : self.step == RDStepDone ? @"checkmark.circle.fill"
-        : (self.arrow ?: @"arrow.up");
+    NSString *symbol = self.step == RDStepDone ? @"checkmark.circle.fill"
+        : self.step == RDStepConfirm ? (self.mode == RDModeAdd ? @"2.circle.fill" : @"touchid")
+        : self.mode == RDModeAdd ? @"1.circle.fill" : (self.arrow ?: @"arrow.up");
     NSImageSymbolConfiguration *size = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightSemibold];
     self.mark.image = [[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] imageWithSymbolConfiguration:size];
     self.mark.contentTintColor = [NSColor colorWithSRGBRed:0 green:0.635 blue:0.969 alpha:1];
@@ -235,12 +279,16 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     CGRect best = CGRectZero;
+    int large = 0;
     for (NSDictionary *w in windows) {
         CGRect r;
-        if ([w[(id)kCGWindowOwnerPID] intValue] != pid || [w[(id)kCGWindowLayer] intValue] != 0) continue;
+        if ([w[(id)kCGWindowOwnerPID] intValue] != pid) continue;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
+        if (r.size.width >= 240 && r.size.height >= 160) large++;
+        if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
         if (r.size.width * r.size.height > best.size.width * best.size.height) best = r;
     }
+    self.second = large > 1;
     if (best.size.width < 300 || best.size.height < 200) return NSZeroRect;
     CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
     return NSMakeRect(best.origin.x, top - CGRectGetMaxY(best), best.size.width, best.size.height);
@@ -277,6 +325,7 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 // The icon travels from the strip into the list and fades there, again and again, until the user takes it.
 - (void)demonstrate {
     [self.ghostIcon removeAllAnimations];
+    if (self.mode != RDModeDrag) return;
     if (NSIsEmptyRect(self.settings) || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
     NSPoint origin = self.ghost.frame.origin;
     NSRect slot = [self.panel convertRectToScreen:[self.icon convertRect:self.icon.bounds toView:nil]];
@@ -325,7 +374,7 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 
 - (void)tick {
     NSTimeInterval now = CACurrentMediaTime();
-    if (self.step != RDStepDone && trusted()) { [self moveTo:RDStepDone]; }
+    if (self.step != RDStepDone && now - self.asked > 0.5 && (self.asked = now) && self.check()) { [self moveTo:RDStepDone]; }
     if (self.step == RDStepDone && now - self.stepSince > 1.8) { [self finish:YES]; return; }
     BOOL running = NO;
     NSRect found = [self findSettings:&running];
@@ -339,11 +388,20 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     self.goneSince = 0;
     self.seen = YES;
     if (!NSEqualRects(found, self.settings)) { self.settings = found; [self place]; }
+    if (self.mode == RDModeAdd && self.step != RDStepDone) {
+        RDStep now2 = self.second ? RDStepConfirm : RDStepDrag;
+        if (now2 != self.step) [self moveTo:now2];
+        if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+            double beat = fmod(now - self.began, 1.8);
+            self.icon.press = beat < 0.5 ? sin(beat / 0.5 * M_PI) : 0;
+            if (beat < 0.6) self.icon.needsDisplay = YES;
+        }
+    }
     // Never over another app the user turned to; while dragging, whatever is in front does not matter.
     BOOL front = [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:kSettings];
     self.shown = front || self.step == RDStepDragging || self.step == RDStepDone;
     // Dropped but nothing came of it (the question was cancelled): show again how it goes.
-    if (self.step == RDStepConfirm && front && now - self.stepSince > 20) [self moveTo:RDStepDrag];
+    if (self.mode == RDModeDrag && self.step == RDStepConfirm && front && now - self.stepSince > 20) [self moveTo:RDStepDrag];
     if (now - self.began > 900) [self finish:NO];
 }
 
@@ -362,10 +420,10 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 
 static RDAccessPanel *current;
 
-/// Main thread only. Eight texts: title, hint, while dragging, after the drop, its hint, done, its hint, close.
-void rd_access_panel_show(const char *const *texts, RDAccessDone done) {
+/// Main thread only. Eight texts: title, hint, while dragging, second step, its hint, done, its hint, close.
+void rd_access_panel_show(const char *const *texts, RDAccessCheck check, RDAccessDone done) {
     NSMutableArray<NSString *> *words = [NSMutableArray array];
     for (int i = 0; i < 8; i++) [words addObject:@(texts[i])];
     [current finish:NO];
-    current = [[RDAccessPanel alloc] initWithTexts:words done:done];
+    current = [[RDAccessPanel alloc] initWithTexts:words check:check done:done];
 }

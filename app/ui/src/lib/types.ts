@@ -207,6 +207,8 @@ export interface HubSnapshotDto {
   globalCap: NormMode;
   discoveryPairing: boolean;
   skydiveEnabled: boolean | null;
+  /** Whether macOS lets the Hub control Skydive; null elsewhere. */
+  skydiveAllowed?: boolean | null;
   queueMode: QueueMode;
   worktreeDir: string;
   logLevel: string;

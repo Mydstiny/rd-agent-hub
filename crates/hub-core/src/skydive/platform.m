@@ -4,6 +4,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <Security/Security.h>
 #import <stdatomic.h>
+#import <dlfcn.h>
 #import <unistd.h>
 
 static NSString *const bundle = @"com.openai.sky.dive";
@@ -170,12 +171,20 @@ static void readFocus(RDStatus *out) {
     out->focusHeight = MAX(1u, MIN(height - out->focusY, (uint32_t)(shown.size.height * sy)));
 }
 
+// Whether macOS lets the Hub control Skydive. Since 27.3 that is allowed per app, and AXIsProcessTrusted is true as
+// soon as any app is; the option naming the app is looked up, because older systems do not have it.
+static bool trusted(void) {
+    CFStringRef const *target = dlsym(RTLD_DEFAULT, "kAXTrustedCheckOptionTargetBundleIdentifier");
+    if (!target || !*target) return AXIsProcessTrusted();
+    return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)*target: bundle});
+}
+
 bool rd_sky_status(RDStatus *out) {
     @autoreleasepool {
         if (!unlocked()) return false;
         out->installed = [NSFileManager.defaultManager fileExistsAtPath:installation];
         out->running = running() != nil;
-        out->accessibility = AXIsProcessTrusted();
+        out->accessibility = trusted();
         out->blackHole = blackHole() != kAudioObjectUnknown;
         readFocus(out);
         CGEventRef event = CGEventCreate(NULL);
@@ -302,7 +311,7 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
             }
             return "NOT_RUNNING";
         }
-        if (!AXIsProcessTrusted()) return "AX_REQUIRED";
+        if (!trusted()) return "AX_REQUIRED";
         pid_t pid = rd_sky_available();
         if (!pid) return "NOT_RUNNING";
         NSString *message = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];

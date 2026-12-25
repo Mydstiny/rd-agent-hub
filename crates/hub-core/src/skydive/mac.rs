@@ -17,7 +17,8 @@ pub(super) enum Request {
     Status {},
     #[serde(rename = "open")]
     Open {},
-    /// Opens the Accessibility settings on this Mac, with the Hub to drag into the list. The person there does it.
+    /// Asks for Accessibility with Skydive on this Mac: a question of the system, or its settings. The person
+    /// there answers.
     #[serde(rename = "authorize")]
     Authorize {},
     #[serde(rename = "send")]
@@ -299,11 +300,13 @@ impl Bridge {
                     return Err("LOCKED");
                 }
                 lease.check(rt)?;
-                if !status.accessibility {
-                    rt.request_accessibility().map_err(|_| "OPEN_FAILED")?;
+                let asked = rt.request_accessibility(true).map_err(|_| "OPEN_FAILED")?;
+                if asked == hub_texthelper::AccessRequest::Settings {
                     rt.ask_access_guide();
                 }
-                Ok(json!({"ok":true,"code":"OPENED"}))
+                // Which of the two is on the Mac's screen, so that the device can say what to do there.
+                let dialog = asked == hub_texthelper::AccessRequest::Asked;
+                Ok(json!({"ok":true,"code":"OPENED","dialog":dialog}))
             }
             Request::Send { op_id, text } => {
                 validate_send(&op_id, &text)?;

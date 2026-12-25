@@ -8,6 +8,7 @@
   import PairTab from './components/PairTab.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
   import SettingsTab from './components/SettingsTab.svelte';
+  import hubLogo from './assets/hub-logo.png';
   import { describeError, type UiError } from './lib/errors';
   import { detectInitialLocale, fmt, getDict, type Locale } from './lib/i18n';
   import { ipc, isTauriEnv, listenEvent } from './lib/ipc';
@@ -423,7 +424,7 @@
   <div class="shell-stage" bind:this={stageEl}>
     <header class="topbar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
-        <div class="brand-mark mono" aria-hidden="true">&gt;_</div>
+        <img class="brand-mark" src={hubLogo} alt="" draggable="false" />
         <div class="brand-meta">
           <div class="brand-title">{dict.appName}</div>
           {#if snapshot}
@@ -519,7 +520,7 @@
           })}
         onToggleTextHelper={(enabled: boolean) =>
           runAction('th', () => ipc.setTexthelperEnabled(enabled))}
-        onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
+        onOpenAxSettings={(skydive = false) => void ipc.requestAccessibility(skydive).catch(showError)}
         onComplete={finishOnboarding}
       />
     {:else}
@@ -652,7 +653,7 @@
                 })}
               onToggleTextHelper={(enabled: boolean) =>
                 runAction('th', () => ipc.setTexthelperEnabled(enabled))}
-              onOpenAxSettings={() => void ipc.openAccessibilitySettings().catch(showError)}
+              onOpenAxSettings={(skydive = false) => void ipc.requestAccessibility(skydive).catch(showError)}
               onToggleSkydive={(enabled: boolean) => runAction('skydive', () => ipc.setSkydiveEnabled(enabled))}
               onToggleDiscovery={(enabled: boolean) =>
                 runAction('disc', () => ipc.setDiscoveryPairing(enabled))}
@@ -748,18 +749,10 @@
   }
 
   .brand-mark {
-    width: 30px;
-    height: 30px;
-    border-radius: 9px;
-    background: var(--ink);
-    color: var(--on-ink);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: var(--fs-body);
-    font-weight: 700;
-    letter-spacing: -0.05em;
+    width: 32px;
+    height: 32px;
     flex-shrink: 0;
+    filter: drop-shadow(0 1px 2px rgba(11, 26, 48, 0.18));
   }
 
   .brand-meta {

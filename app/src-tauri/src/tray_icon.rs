@@ -56,7 +56,8 @@ pub fn render_tray_rgba_ex(state: TrayVisualState, running_dim: bool) -> Vec<u8>
                     alpha = alpha.max(ring);
                 }
                 TrayVisualState::Paused => {
-                    let dist = dist_to_segment(x, y, 7.5, 36.5, 36.5, 7.5);
+                    // Across the ribbon, not along it.
+                    let dist = dist_to_segment(x, y, 7.5, 7.5, 36.5, 36.5);
                     if dist < 3.6 {
                         alpha = 0.0;
                     }
@@ -118,27 +119,44 @@ pub fn build_tray_image_ex(state: TrayVisualState, running_dim: bool) -> Image<'
     )
 }
 
+/// The Hub's mark: an H whose ribbon runs from the foot of the left pillar to the head of the right one and passes
+/// over both with a gap. Same drawing as `tools/icons/hub-mark.svg`, 28 px high in the 44 px picture.
 fn base_glyph_alpha(x: f32, y: f32) -> f32 {
-    // Outer rounded square frame centered at (22, 22), half-extent 15.0, corner radius 5.5, stroke 3.0
-    let box_sdf = rounded_box_sdf(x - 22.0, y - 22.0, 15.0, 13.0, 5.5);
-    let frame = smooth_cov(1.65 - box_sdf.abs());
-
-    // Inner `>` chevron on left
-    let chev1 = smooth_cov(1.65 - dist_to_segment(x, y, 13.5, 16.5, 19.5, 22.0));
-    let chev2 = smooth_cov(1.65 - dist_to_segment(x, y, 19.5, 22.0, 13.5, 27.5));
-
-    // Inner `_` underscore on right
-    let bar = smooth_cov(1.65 - dist_to_segment(x, y, 22.5, 27.5, 30.5, 27.5));
-
-    frame.max(chev1).max(chev2).max(bar)
+    const HALF: f32 = 2.75;
+    const GAP: f32 = 1.7;
+    const LEFT: f32 = 12.0;
+    const RIGHT: f32 = 32.0;
+    const TOP: f32 = 10.0;
+    const BOTTOM: f32 = 34.0;
+    let ribbon = dist_to_ribbon(x, y, (LEFT, BOTTOM), (RIGHT, TOP));
+    let left = dist_to_segment(x, y, LEFT, TOP, LEFT, 22.0);
+    let right = dist_to_segment(x, y, RIGHT, 22.0, RIGHT, BOTTOM);
+    let pillars = smooth_cov(HALF - left.min(right)).min(smooth_cov(ribbon - HALF - GAP));
+    smooth_cov(HALF - ribbon).max(pillars)
 }
 
-fn rounded_box_sdf(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
-    let qx = px.abs() - (bx - r);
-    let qy = py.abs() - (by - r);
-    let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let inside = qx.max(qy).min(0.0);
-    out + inside - r
+/// Distance to the S-shaped band from `foot` to `head`: straight ends joined by a cubic curve.
+fn dist_to_ribbon(x: f32, y: f32, foot: (f32, f32), head: (f32, f32)) -> f32 {
+    const STEPS: usize = 14;
+    let mid = (foot.1 + head.1) / 2.0;
+    let (from, to) = (foot.1 - 3.5, head.1 + 3.5);
+    let at = |t: f32| {
+        let u = 1.0 - t;
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        (
+            (a + b) * foot.0 + (c + d) * head.0,
+            a * from + (b + c) * mid + d * to,
+        )
+    };
+    let mut best = dist_to_segment(x, y, foot.0, foot.1, foot.0, from)
+        .min(dist_to_segment(x, y, head.0, to, head.0, head.1));
+    let mut last = at(0.0);
+    for i in 1..=STEPS {
+        let next = at(i as f32 / STEPS as f32);
+        best = best.min(dist_to_segment(x, y, last.0, last.1, next.0, next.1));
+        last = next;
+    }
+    best
 }
 
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {

@@ -53,7 +53,7 @@
     onAddManualRoot: (path: string) => void;
     onRemoveRoot: (path: string) => void;
     onToggleTextHelper: (enabled: boolean) => void;
-    onOpenAxSettings: () => void;
+    onOpenAxSettings: (skydive?: boolean) => void;
     onToggleSkydive: (enabled: boolean) => void;
     onToggleDiscovery: (enabled: boolean) => void;
     onSetQueueMode: (mode: QueueMode) => void;
@@ -360,7 +360,7 @@
         </span>
 
         {#if snapshot.texthelper.permission !== 'granted'}
-          <button type="button" class="btn ghost sm" onclick={onOpenAxSettings}>
+          <button type="button" class="btn ghost sm" onclick={() => onOpenAxSettings()}>
             {dict.permAxGuide}
           </button>
         {/if}
@@ -383,11 +383,11 @@
             onchange={onToggleSkydive}
           />
         </div>
-        {#if snapshot.skydiveEnabled && snapshot.texthelper.permission === 'denied'}
+        {#if snapshot.skydiveEnabled && snapshot.skydiveAllowed === false}
           <div class="group-divider"></div>
           <div class="perm-row">
-            <span class="perm-pill warn"><Icon name="alert" size={11.5} /> {dict.permDenied}</span>
-            <button type="button" class="btn ghost sm" onclick={onOpenAxSettings}>{dict.permAxGuide}</button>
+            <span class="perm-pill warn"><Icon name="alert" size={11.5} /> {dict.permSkydive}</span>
+            <button type="button" class="btn ghost sm" onclick={() => onOpenAxSettings(true)}>{dict.permAxGuide}</button>
           </div>
         {/if}
       </div>
