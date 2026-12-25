@@ -1,13 +1,17 @@
 use crate::classify::classify_tool;
 use crate::common::{
-    EXTERNAL_ACTIVITY_WINDOW, ProcessSpawner, ProcessTerminator, RPC_REQUEST_TIMEOUT,
-    RealProcessSpawner, RecentlyClosedTracker, SPECTATE_FALLBACK_POLL, SpawnRequest,
-    VERSION_PROBE_TIMEOUT, classify_harness_error, encode_dash_cwd_dir, file_mtime_ms,
-    file_signature_changed, global_downgrade_cache, is_file_recently_modified, locate_binary,
-    make_id, now_ms, probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head,
-    run_cli_oneshot, stable_id, watch_path_changes, write_ndjson_line,
+    InlineSupport, ProcessSpawner, ProcessTerminator, RPC_REQUEST_TIMEOUT, ReadyAttachment,
+    RealProcessSpawner, RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT,
+    classify_harness_error, encode_dash_cwd_dir, env_dir, exit_notice_data, exit_reason,
+    file_mtime_ms, file_signature, file_signature_changed, global_downgrade_cache,
+    is_file_recently_modified, locate_binary, make_id, now_ms, probe_binary_version,
+    read_attachments, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, settle_stderr,
+    stable_id, text_with_file_paths, turn_failure_data, write_ndjson_line,
 };
+use crate::history_cache::HistoryCache;
 use crate::line_reader::LineReader;
+use crate::transcript_state::{QUIET_TOOL_TIMEOUT, TranscriptStates, pi_turn};
+use crate::watch::{WatchEmitter, spawn_watch};
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
     ConfigPatch, EnvSnapshot, EventSink, ExternalActivity, HarnessAdapter, HistoryPage, ItemRef,
@@ -16,7 +20,6 @@ use crate::{
     SpectateHandle, TurnRef, UserInput,
 };
 use async_trait::async_trait;
-use base64::Engine as _;
 use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgQueueItem, BgState, Capabilities,
     ChangeOp, ComputerCap, EnvCapabilities, EnvCommand, EnvCommandSource, EnvState,
@@ -30,7 +33,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
@@ -103,6 +106,8 @@ pub struct PiAdapter {
     model_providers: Arc<Mutex<HashMap<String, String>>>,
     model_context_windows: Arc<Mutex<HashMap<String, u64>>>,
     cached_env: Arc<Mutex<EnvState>>,
+    session_files: Arc<TranscriptStates>,
+    history: Arc<HistoryCache>,
 }
 
 impl PiAdapter {
@@ -123,6 +128,8 @@ impl PiAdapter {
             model_providers: Arc::new(Mutex::new(HashMap::new())),
             model_context_windows: Arc::new(Mutex::new(HashMap::new())),
             cached_env: Arc::new(Mutex::new(EnvState::default())),
+            session_files: Arc::new(TranscriptStates::new(pi_turn)),
+            history: Arc::new(HistoryCache::default()),
         }
     }
 
@@ -143,6 +150,8 @@ impl PiAdapter {
             model_providers: Arc::new(Mutex::new(HashMap::new())),
             model_context_windows: Arc::new(Mutex::new(HashMap::new())),
             cached_env: Arc::new(Mutex::new(EnvState::default())),
+            session_files: Arc::new(TranscriptStates::new(pi_turn)),
+            history: Arc::new(HistoryCache::default()),
         }
     }
 
@@ -150,12 +159,10 @@ impl PiAdapter {
         if let Some(ref custom) = self.sessions_dir_override {
             return Some(custom.clone());
         }
-        if let Ok(agent_dir) = std::env::var("PI_CODING_AGENT_DIR")
-            && !agent_dir.trim().is_empty()
-        {
-            return Some(PathBuf::from(agent_dir).join("sessions"));
-        }
-        dirs::home_dir().map(|h| h.join(".pi").join("agent").join("sessions"))
+        let env = self.last_env.lock().unwrap().clone();
+        env_dir(&env, "PI_CODING_AGENT_DIR")
+            .or_else(|| dirs::home_dir().map(|h| h.join(".pi").join("agent")))
+            .map(|d| d.join("sessions"))
     }
 
     fn resolve_exe(&self, env: &LoginEnv) -> Option<PathBuf> {
@@ -171,32 +178,36 @@ impl PiAdapter {
         locate_binary("pi", manual.as_deref(), env)
     }
 
-    fn discover_session_files(&self, cwd_filter: Option<&Path>) -> Vec<PathBuf> {
-        let Some(root) = self.sessions_root() else {
-            return Vec::new();
-        };
-        let mut files = Vec::new();
-        if let Some(cwd) = cwd_filter {
-            let encoded = encode_dash_cwd_dir(cwd);
-            collect_pi_jsonl(&root.join(encoded), &mut files);
-        } else if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    collect_pi_jsonl(&entry.path(), &mut files);
-                }
+    /// Looks through the session files on a blocking thread: telling them apart means opening them.
+    async fn find_session_file(&self, native_id: &str) -> Option<PathBuf> {
+        let root = self.sessions_root()?;
+        let id = native_id.to_string();
+        tokio::task::spawn_blocking(move || find_pi_session_file(&root, &id))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+fn pi_session_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                collect_pi_jsonl(&entry.path(), &mut files);
             }
         }
-        files
     }
+    files
+}
 
-    fn find_session_file(&self, native_id: &str) -> Option<PathBuf> {
-        self.discover_session_files(None).into_iter().find(|p| {
-            parse_pi_session_meta(p).is_some_and(|m| m.native_id == native_id)
-                || p.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
-                    stem == native_id || stem.ends_with(&format!("_{native_id}"))
-                })
-        })
-    }
+fn find_pi_session_file(root: &Path, native_id: &str) -> Option<PathBuf> {
+    pi_session_files(root).into_iter().find(|p| {
+        parse_pi_session_meta(p).is_some_and(|m| m.native_id == native_id)
+            || p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem == native_id || stem.ends_with(&format!("_{native_id}")))
+    })
 }
 
 fn collect_pi_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -469,24 +480,25 @@ impl HarnessAdapter for PiAdapter {
     }
 
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
-        let path = self
-            .find_session_file(native_id)
-            .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
-        let mut items = parse_pi_history_items(&path, native_id)?;
-        if let Some(before) = page.before {
-            items.retain(|it| it.seq < before);
-        }
-        let limit = if page.limit == 0 { 200 } else { page.limit };
-        let more = items.len() > limit;
-        if more {
-            let start = items.len() - limit;
-            items = items.split_off(start);
-        }
-        Ok(HistoryPage { items, more })
+        let root = self.sessions_root();
+        let id = native_id.to_string();
+        let parse_id = id.clone();
+        self.history
+            .read(
+                native_id,
+                page,
+                move || {
+                    let path = find_pi_session_file(&root?, &id)?;
+                    let key = vec![(path.clone(), file_signature(&path)?)];
+                    Some((path, key))
+                },
+                move |path| parse_pi_history_items(path, &parse_id),
+            )
+            .await
     }
 
     async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
-        let path = self.find_session_file(native_id)?;
+        let path = self.find_session_file(native_id).await?;
         tokio::task::spawn_blocking(move || pi_session_tail_config(&path))
             .await
             .ok()
@@ -494,11 +506,17 @@ impl HarnessAdapter for PiAdapter {
     }
 
     async fn open(&self, spec: OpenSpec, sink: EventSink) -> AdapterResult<Box<dyn LiveSession>> {
+        let existing_file = match spec.native_id {
+            Some(ref sid) => self.find_session_file(sid).await,
+            None => None,
+        };
         if let Some(ref sid) = spec.native_id
             && !spec.fork
-            && let Some(path) = self.find_session_file(sid)
-            && self.recently_closed.is_externally_modified(sid, &path)
+            && let Some(ref path) = existing_file
             && !self.active_sessions.lock().unwrap().contains(sid)
+            && self
+                .session_files
+                .busy_elsewhere(sid, path, &self.recently_closed)
         {
             return Err(AdapterError::SessionBusyElsewhere);
         }
@@ -566,16 +584,16 @@ impl HarnessAdapter for PiAdapter {
         let current_provider = Arc::new(Mutex::new(None::<String>));
 
         // Seed real entryId map if resuming an existing on-disk session
-        if let Some(ref existing_id) = spec.native_id
-            && let Some(path) = self.find_session_file(existing_id)
-        {
-            seed_pi_entry_ids_from_file(
-                &path,
-                existing_id,
-                &entry_ids,
-                &known_entry_ids,
-                &latest_user_entry_id,
+        if let (Some(existing_id), Some(path)) = (spec.native_id.clone(), existing_file) {
+            let (ids, known, latest) = (
+                Arc::clone(&entry_ids),
+                Arc::clone(&known_entry_ids),
+                Arc::clone(&latest_user_entry_id),
             );
+            let _ = tokio::task::spawn_blocking(move || {
+                seed_pi_entry_ids_from_file(&path, &existing_id, &ids, &known, &latest);
+            })
+            .await;
         }
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
@@ -598,6 +616,11 @@ impl HarnessAdapter for PiAdapter {
         let current_model_id: Arc<Mutex<Option<String>>> =
             Arc::new(Mutex::new(spec.config.model.clone()));
         let last_user_item_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let turn_open = Arc::new(AtomicBool::new(false));
+        let unshown_prompt = Arc::new(Mutex::new(None::<Item>));
+        let closing = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let live_id = Arc::new(Mutex::new(session_id.clone()));
         let reader_ctx = PiReaderCtx {
             sink: sink.clone(),
             seq: Arc::clone(&seq),
@@ -617,6 +640,13 @@ impl HarnessAdapter for PiAdapter {
             current_model_id: Arc::clone(&current_model_id),
             cached_env: Arc::clone(&self.cached_env),
             stderr_buf,
+            turn_open: Arc::clone(&turn_open),
+            unshown_prompt: Arc::clone(&unshown_prompt),
+            closing: Arc::clone(&closing),
+            exited: Arc::clone(&exited),
+            live_id: Arc::clone(&live_id),
+            active_sessions: Arc::clone(&self.active_sessions),
+            recently_closed: Arc::clone(&self.recently_closed),
         };
         tokio::spawn(run_pi_reader(io.stdout, reader_ctx));
 
@@ -643,6 +673,11 @@ impl HarnessAdapter for PiAdapter {
             model_providers: Arc::clone(&self.model_providers),
             current_provider,
             current_model_id,
+            turn_open,
+            unshown_prompt,
+            closing,
+            exited,
+            live_id,
             config: SessionConfig {
                 model: spec.config.model,
                 effort: spec.config.effort,
@@ -652,7 +687,14 @@ impl HarnessAdapter for PiAdapter {
             },
         };
 
-        if let Ok(state) = session.call_cmd("get_state", json!({})).await {
+        let state = session.call_cmd("get_state", json!({})).await;
+        if session.exited.load(Ordering::SeqCst) {
+            // It did not start (bad settings, no provider): say so now.
+            return Err(state.err().unwrap_or_else(|| {
+                AdapterError::Protocol("the pi process ended while opening".to_string())
+            }));
+        }
+        if let Ok(state) = state {
             if let Some(id) = state.get("sessionId").and_then(Value::as_str) {
                 session
                     .active_sessions
@@ -660,6 +702,7 @@ impl HarnessAdapter for PiAdapter {
                     .unwrap()
                     .remove(&session.native_id);
                 session.native_id = id.to_string();
+                *session.live_id.lock().unwrap() = id.to_string();
                 session
                     .active_sessions
                     .lock()
@@ -720,17 +763,19 @@ impl HarnessAdapter for PiAdapter {
 
     async fn external_activity(&self) -> AdapterResult<Vec<ExternalActivity>> {
         let active_set = self.active_sessions.lock().unwrap().clone();
-        let paths = self.discover_session_files(None);
+        let root = self.sessions_root();
         let recently_closed = Arc::clone(&self.recently_closed);
+        let session_files = Arc::clone(&self.session_files);
         let out = tokio::task::spawn_blocking(move || {
+            let paths = root.map(|r| pi_session_files(&r)).unwrap_or_default();
             let mut out = Vec::new();
             for path in paths {
-                if !is_file_recently_modified(&path, EXTERNAL_ACTIVITY_WINDOW) {
+                if !is_file_recently_modified(&path, QUIET_TOOL_TIMEOUT) {
                     continue;
                 }
                 if let Some(meta) = parse_pi_session_meta(&path)
                     && !active_set.contains(&meta.native_id)
-                    && recently_closed.is_externally_modified(&meta.native_id, &path)
+                    && session_files.busy_elsewhere(&meta.native_id, &path, &recently_closed)
                 {
                     out.push(ExternalActivity {
                         native_id: meta.native_id,
@@ -749,35 +794,22 @@ impl HarnessAdapter for PiAdapter {
     async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle> {
         let path = self
             .find_session_file(native_id)
+            .await
             .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
         let owned_id = native_id.to_string();
-        let (tx, mut rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            // Push by content version, not first sight of an id: a later tool result under the
-            // same id must reach the timeline (B14).
-            let mut seen = crate::watch::WatchEmitter::new();
-            let mut sig = None;
-            loop {
-                if file_signature_changed(&path, &mut sig)
-                    && let Ok(items) = parse_pi_history_items(&path, &owned_id)
-                {
-                    for item in items {
-                        seen.push(&sink, item);
-                    }
-                }
-                tokio::select! {
-                    _ = &mut rx => break,
-                    maybe_ev = fs_rx.recv() => {
-                        if maybe_ev.is_none() {
-                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
-                        }
-                    }
-                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
-                }
+        // Push by content version, not first sight of an id: a later tool result under the same id
+        // must reach the timeline (B14).
+        let (mut seen, mut sig) = (WatchEmitter::new(), None);
+        Ok(spawn_watch(path.clone(), sink, move || {
+            if !file_signature_changed(&path, &mut sig) {
+                return Vec::new();
             }
-        });
-        Ok(SpectateHandle::new(tx))
+            parse_pi_history_items(&path, &owned_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| seen.event_for(item))
+                .collect()
+        }))
     }
 
     async fn models(&self, _cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
@@ -916,6 +948,12 @@ struct PiSession {
     model_providers: Arc<Mutex<HashMap<String, String>>>,
     current_provider: Arc<Mutex<Option<String>>>,
     current_model_id: Arc<Mutex<Option<String>>>,
+    turn_open: Arc<AtomicBool>,
+    unshown_prompt: Arc<Mutex<Option<Item>>>,
+    /// Set by `close()`: the end of the process is then wanted.
+    closing: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    live_id: Arc<Mutex<String>>,
     config: SessionConfig,
 }
 
@@ -1017,6 +1055,13 @@ impl PiSession {
         let req_id = make_id("pi_cmd");
         let (tx, rx) = oneshot::channel();
         self.pending_cmds.lock().unwrap().insert(req_id.clone(), tx);
+        // The reader fails the open commands once, when the process ends.
+        if self.exited.load(Ordering::SeqCst) {
+            self.pending_cmds.lock().unwrap().remove(&req_id);
+            return Err(AdapterError::Protocol(
+                "the pi process has ended".to_string(),
+            ));
+        }
 
         if let Some(obj) = body.as_object_mut() {
             obj.insert("id".to_string(), Value::String(req_id.clone()));
@@ -1053,26 +1098,23 @@ impl LiveSession for PiSession {
     }
 
     async fn send(&mut self, input: UserInput, mode: SendMode) -> AdapterResult<TurnRef> {
-        let mut images = Vec::new();
-        for (blob, path) in &input.attachment_paths {
-            if blob.mime.starts_with("image/")
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                images.push(json!({
-                    "type": "image",
-                    "data": b64,
-                    "mimeType": blob.mime,
-                }));
-            }
+        let attachments = read_attachments(&input, InlineSupport::IMAGES_ONLY).await?;
+        let mut payload = json!({ "message": text_with_file_paths(&input.text, &attachments) });
+        let images: Vec<Value> = attachments
+            .iter()
+            .filter_map(|a| match a {
+                ReadyAttachment::Image { mime, base64, .. } => {
+                    Some(json!({ "type": "image", "data": base64, "mimeType": mime }))
+                }
+                _ => None,
+            })
+            .collect();
+        if !images.is_empty() {
+            payload["images"] = Value::Array(images);
         }
 
         match mode {
             SendMode::NativeQueue => {
-                let mut payload = json!({ "message": input.text });
-                if !images.is_empty() {
-                    payload["images"] = Value::Array(images);
-                }
                 let _ = self.call_cmd("follow_up", payload).await?;
                 let qid = make_id("q");
                 self.native_queue.lock().unwrap().push(QueuedMessage {
@@ -1083,10 +1125,6 @@ impl LiveSession for PiSession {
                 Ok(TurnRef { turn_id: qid })
             }
             SendMode::Steer => {
-                let mut payload = json!({ "message": input.text });
-                if !images.is_empty() {
-                    payload["images"] = Value::Array(images);
-                }
                 let _ = self.call_cmd("steer", payload).await?;
                 let turn_id = self
                     .current_turn
@@ -1121,19 +1159,24 @@ impl LiveSession for PiSession {
                         device: None,
                     },
                 };
-                let _ = self.sink.send(AdapterEvent::ItemStarted {
-                    item: user_item.clone(),
-                });
-                let _ = self
-                    .sink
-                    .send(AdapterEvent::ItemCompleted { item: user_item });
-
-                let mut payload = json!({ "message": input.text });
-                if !images.is_empty() {
-                    payload["images"] = Value::Array(images);
+                // Shown once pi has accepted the message; the reader does it as soon as the answer
+                // arrives, so that it comes before the turn's first event.
+                *self.unshown_prompt.lock().unwrap() = Some(user_item);
+                self.turn_open.store(true, Ordering::SeqCst);
+                let accepted = self.call_cmd("prompt", payload).await;
+                match accepted {
+                    Ok(_) => {
+                        show_pi_prompt(&self.sink, &self.unshown_prompt);
+                        Ok(TurnRef { turn_id })
+                    }
+                    Err(e) => {
+                        if self.unshown_prompt.lock().unwrap().take().is_some() {
+                            self.turn_open.store(false, Ordering::SeqCst);
+                            *self.current_turn.lock().unwrap() = None;
+                        }
+                        Err(e)
+                    }
                 }
-                self.call_cmd("prompt", payload).await?;
-                Ok(TurnRef { turn_id })
             }
         }
     }
@@ -1158,8 +1201,7 @@ impl LiveSession for PiSession {
     }
 
     async fn interrupt(&mut self) -> AdapterResult<()> {
-        let _ = self.call_cmd("abort", json!({})).await;
-        Ok(())
+        self.call_cmd("abort", json!({})).await.map(|_| ())
     }
 
     async fn answer_approval(&mut self, id: &str, d: ApprovalDecision) -> AdapterResult<()> {
@@ -1358,11 +1400,14 @@ impl LiveSession for PiSession {
     }
 
     async fn close(self: Box<Self>) -> AdapterResult<()> {
+        self.closing.store(true, Ordering::SeqCst);
         self.recently_closed.record(&self.native_id);
         self.active_sessions.lock().unwrap().remove(&self.native_id);
         if let Some(mut term) = self.terminator.lock().await.take() {
             term.terminate().await;
         }
+        // pi may write to the session file while it leaves.
+        self.recently_closed.record(&self.native_id);
         Ok(())
     }
 }
@@ -1386,6 +1431,21 @@ struct PiReaderCtx {
     current_model_id: Arc<Mutex<Option<String>>>,
     cached_env: Arc<Mutex<EnvState>>,
     stderr_buf: Arc<Mutex<String>>,
+    turn_open: Arc<AtomicBool>,
+    unshown_prompt: Arc<Mutex<Option<Item>>>,
+    closing: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    live_id: Arc<Mutex<String>>,
+    active_sessions: Arc<Mutex<HashSet<String>>>,
+    recently_closed: Arc<RecentlyClosedTracker>,
+}
+
+fn show_pi_prompt(sink: &EventSink, unshown: &Mutex<Option<Item>>) {
+    let mut unshown = unshown.lock().unwrap();
+    if let Some(item) = unshown.take() {
+        let _ = sink.send(AdapterEvent::ItemStarted { item: item.clone() });
+        let _ = sink.send(AdapterEvent::ItemCompleted { item });
+    }
 }
 
 struct PiStreamText {
@@ -1401,6 +1461,9 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
     let mut active_text: Option<PiStreamText> = None;
     let mut active_thinking: Option<PiStreamText> = None;
     let mut active_tools: HashMap<String, Item> = HashMap::new();
+    // How the last answer of the model ended: pi settles a failed turn like any other.
+    let mut model_error: Option<String> = None;
+    let mut model_aborted = false;
 
     while let Ok(Some(line)) = reader.next_line().await {
         let trimmed = line.trim();
@@ -1423,6 +1486,9 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                 let ok = msg.get("success").and_then(Value::as_bool).unwrap_or(false);
                 let data = msg.get("data").cloned().unwrap_or(Value::Null);
                 let cmd_name = msg.get("command").and_then(Value::as_str).unwrap_or("");
+                if ok && cmd_name == "prompt" {
+                    show_pi_prompt(&ctx.sink, &ctx.unshown_prompt);
+                }
                 if ok {
                     if cmd_name == "get_commands"
                         && let Some(cmds) = data.get("commands").and_then(Value::as_array)
@@ -1608,12 +1674,19 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                 });
             }
             "agent_start" => {
+                show_pi_prompt(&ctx.sink, &ctx.unshown_prompt);
+                model_error = None;
+                model_aborted = false;
                 let idx = ctx.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1;
-                let tid = ctx.current_turn.lock().unwrap().clone().unwrap_or_else(|| {
-                    let t = make_id("turn");
-                    *ctx.current_turn.lock().unwrap() = Some(t.clone());
-                    t
-                });
+                // Not opened by a prompt from here (a queued follow-up): a turn of its own.
+                let continues = ctx.turn_open.swap(true, Ordering::SeqCst);
+                let tid = {
+                    let mut current = ctx.current_turn.lock().unwrap();
+                    match current.clone().filter(|_| continues) {
+                        Some(t) => t,
+                        None => current.insert(make_id("turn")).clone(),
+                    }
+                };
                 let _ = ctx.sink.send(AdapterEvent::TurnStarted {
                     turn_id: tid,
                     index: idx,
@@ -1743,6 +1816,16 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                 }
             }
             "message_end" => {
+                if msg.pointer("/message/role").and_then(Value::as_str) == Some("assistant") {
+                    let str_of = |p: &str| msg.pointer(p).and_then(Value::as_str);
+                    let stop = str_of("/message/stopReason");
+                    model_aborted = stop == Some("aborted");
+                    model_error = (stop == Some("error")).then(|| {
+                        str_of("/message/errorMessage")
+                            .unwrap_or("The model request failed and pi gave no reason.")
+                            .to_string()
+                    });
+                }
                 if let Some(st) = active_thinking.take() {
                     let _ = ctx.sink.send(AdapterEvent::ItemCompleted {
                         item: Item {
@@ -1926,11 +2009,24 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
                 // or follow-up work may still follow. Wait for `agent_settled` to finish the turn (P1-14).
             }
             "agent_settled" => {
-                let aborted = msg.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                let aborted = std::mem::take(&mut model_aborted)
+                    || msg.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                let error = model_error.take().filter(|_| !aborted);
+                ctx.turn_open.store(false, Ordering::SeqCst);
+                if let Some(ref text) = error {
+                    let _ = ctx.sink.send(AdapterEvent::Notice {
+                        turn_id: turn_id.clone(),
+                        level: NoticeLevel::Error,
+                        code: NoticeCode::HarnessError,
+                        data: Some(turn_failure_data(text)),
+                    });
+                }
                 let _ = ctx.sink.send(AdapterEvent::TurnCompleted {
                     turn_id,
                     status: if aborted {
                         TurnStatus::Interrupted
+                    } else if error.is_some() {
+                        TurnStatus::Failed
                     } else {
                         TurnStatus::Completed
                     },
@@ -2029,6 +2125,9 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
         }
     }
 
+    // The channel does not close by itself: the session object holds a sender.
+    settle_stderr(&ctx.stderr_buf).await;
+    ctx.exited.store(true, Ordering::SeqCst);
     let stderr_tail = ctx.stderr_buf.lock().unwrap().clone();
     let waiters: Vec<_> = ctx
         .pending_cmds
@@ -2040,11 +2139,13 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
     for tx in waiters {
         let _ = tx.send(Err(stderr_tail.clone()));
     }
-    if !stderr_tail.trim().is_empty() {
-        let code_str = match classify_harness_error(&stderr_tail) {
-            AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
-            _ => "HARNESS_CRASHED",
-        };
+    if ctx.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    let live_id = ctx.live_id.lock().unwrap().clone();
+    ctx.recently_closed.record(&live_id);
+    ctx.active_sessions.lock().unwrap().remove(&live_id);
+    if !stderr_tail.trim().is_empty() || ctx.turn_open.load(Ordering::SeqCst) {
         let turn_id = ctx
             .current_turn
             .lock()
@@ -2055,9 +2156,12 @@ async fn run_pi_reader(stdout: Pin<Box<dyn tokio::io::AsyncRead + Send>>, ctx: P
             turn_id,
             level: NoticeLevel::Error,
             code: NoticeCode::HarnessError,
-            data: Some(json!({ "code": code_str, "stderr": stderr_tail })),
+            data: Some(exit_notice_data(&stderr_tail)),
         });
     }
+    let _ = ctx.sink.send(AdapterEvent::Exited {
+        reason: exit_reason(&stderr_tail),
+    });
 }
 
 fn pi_format_model_id(provider: Option<&str>, model: &str) -> Option<String> {

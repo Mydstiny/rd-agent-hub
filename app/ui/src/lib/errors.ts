@@ -17,6 +17,7 @@ const PROTOCOL_CODES: Record<string, DictKey> = {
   NotFound: 'errNotFound',
   PathOutsideRoot: 'errPathOutsideRoot',
   HarnessMissing: 'errHarnessMissing',
+  HarnessNotLoggedIn: 'errSignIn',
   Expired: 'errExpired',
   AlreadyResolved: 'errAlreadyResolved',
   TooManyRequests: 'errBusy',

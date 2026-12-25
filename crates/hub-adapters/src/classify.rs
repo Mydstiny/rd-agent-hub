@@ -87,12 +87,11 @@ pub fn classify_tool(native_name: &str, context_hint: Option<&str>) -> ToolClass
             category: ToolCategory::Edit,
             verb_key: "tool.edit",
         },
-        "bash" | "shell" | "exec" | "execute" | "commandexecution" | "run_command" | "terminal" => {
-            ToolClassification {
-                category: ToolCategory::Command,
-                verb_key: "tool.run",
-            }
-        }
+        "bash" | "powershell" | "shell" | "exec" | "execute" | "commandexecution"
+        | "run_command" | "terminal" => ToolClassification {
+            category: ToolCategory::Command,
+            verb_key: "tool.run",
+        },
         "webfetch" | "websearch" | "web_search" | "search_web" | "fetch" | "read_url" => {
             ToolClassification {
                 category: ToolCategory::Web,

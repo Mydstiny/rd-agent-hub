@@ -1,16 +1,17 @@
 use crate::agy::{
-    AcpSessionRoute, extract_acp_config_defaults, handle_acp_permission_request,
-    handle_acp_session_update, parse_acp_config_options_models, parse_acp_prompt_usage,
+    AcpSessionRoute, extract_acp_config_defaults, handle_acp_notification, handle_acp_request,
+    parse_acp_config_options_models, register_acp_route, send_acp_prompt,
 };
 use crate::classify::classify_tool;
 use crate::common::{
     IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
-    RecentlyClosedTracker, SPECTATE_FALLBACK_POLL, SpawnRequest, VERSION_PROBE_TIMEOUT,
-    classify_harness_error, encode_dash_cwd_dir, encode_dsh_project_key, file_mtime_ms,
-    file_signature_changed, global_downgrade_cache, locate_binary, make_id, now_ms,
-    probe_binary_version, read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
-    watch_path_changes,
+    RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT, encode_dash_cwd_dir,
+    encode_dsh_project_key, env_dir, file_mtime_ms, file_signature, file_signature_changed,
+    global_downgrade_cache, locate_binary, now_ms, probe_binary_version, read_jsonl_or_zstd,
+    read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
 };
+use crate::history_cache::HistoryCache;
+use crate::watch::{WatchEmitter, spawn_watch};
 use crate::{
     AdapterError, AdapterEvent, AdapterResult, AppliedConfig, ApprovalDecision, BgSnapshot,
     ConfigPatch, EnvSnapshot, EventSink, ExternalActivity, HarnessAdapter, HistoryPage, ItemRef,
@@ -19,22 +20,20 @@ use crate::{
     SpectateHandle, TurnRef, UserInput,
 };
 use async_trait::async_trait;
-use base64::Engine as _;
 use hub_proto::{
     ApprovalCap, ApprovalKind, ApprovalOption, ApprovalState, BgState, Capabilities, ChangeOp,
     ComputerCap, EnvCapabilities, EnvState, HarnessId, HarnessState, ImageCap, Item, ItemPayload,
     ItemStatus, ModeInfo, ModelInfo, NativeQueueCap, NormMode, NoticeCode, NoticeLevel, PlanState,
     Quota, QuotaState, ReadCap, RewindCap, SessionConfig, StreamingCap, SubagentState, TodoEntry,
-    TodoItemState, ToolOutput, TurnStatus, UsageCap, UserVia,
+    TodoItemState, ToolOutput, UsageCap, UserVia,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::Mutex as AsyncMutex;
 
 const DSH_SESSION_LOG_CANDIDATES: &[&str] = &[
     "session.jsonl.zstd",
@@ -285,22 +284,6 @@ struct DshDaemon {
     routes: Arc<Mutex<HashMap<String, Arc<AcpSessionRoute>>>>,
 }
 
-impl DshDaemon {
-    fn find_route(&self, params: &Value) -> Option<Arc<AcpSessionRoute>> {
-        let sid = params.get("sessionId").and_then(Value::as_str);
-        let guard = self.routes.lock().unwrap();
-        if let Some(id) = sid
-            && let Some(r) = guard.get(id)
-        {
-            return Some(Arc::clone(r));
-        }
-        if guard.len() == 1 {
-            return guard.values().next().cloned();
-        }
-        None
-    }
-}
-
 /// DeepSeek Harness (`dsh`) adapter — Scheme A ACP (`dsh --profile acp`, 04-adapters.md section 6).
 /// Pools one ACP process per permission preset (`DSH_PERMISSION_MODE`); never modifies user config.
 pub struct DshAdapter {
@@ -315,6 +298,7 @@ pub struct DshAdapter {
     recently_closed: Arc<RecentlyClosedTracker>,
     cached_models: Arc<Mutex<Vec<ModelInfo>>>,
     last_env_snapshot: Arc<Mutex<EnvState>>,
+    history: Arc<HistoryCache>,
 }
 
 impl DshAdapter {
@@ -338,6 +322,7 @@ impl DshAdapter {
             recently_closed: Arc::new(RecentlyClosedTracker::default()),
             cached_models: Arc::new(Mutex::new(Vec::new())),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
+            history: Arc::new(HistoryCache::default()),
         }
     }
 
@@ -358,6 +343,7 @@ impl DshAdapter {
             recently_closed: Arc::new(RecentlyClosedTracker::default()),
             cached_models: Arc::new(Mutex::new(Vec::new())),
             last_env_snapshot: Arc::new(Mutex::new(EnvState::default())),
+            history: Arc::new(HistoryCache::default()),
         }
     }
 
@@ -365,12 +351,10 @@ impl DshAdapter {
         if let Some(ref custom) = self.sessions_dir_override {
             return Some(custom.clone());
         }
-        if let Ok(dsh_home) = std::env::var("DSH_HOME")
-            && !dsh_home.trim().is_empty()
-        {
-            return Some(PathBuf::from(dsh_home).join("sessions"));
-        }
-        dirs::home_dir().map(|h| h.join(".dsh").join("sessions"))
+        let env = self.last_env.lock().unwrap().clone();
+        env_dir(&env, "DSH_HOME")
+            .or_else(|| dirs::home_dir().map(|h| h.join(".dsh")))
+            .map(|h| h.join("sessions"))
     }
 
     fn resolve_exe(&self, env: &LoginEnv) -> Option<PathBuf> {
@@ -418,51 +402,39 @@ impl DshAdapter {
         let daemon_loop = Arc::clone(&daemon);
         let daemons_map = Arc::clone(&self.daemons);
         let preset_key = preset.to_string();
+        let active_sessions = Arc::clone(&self.active_sessions);
+        let recently_closed = Arc::clone(&self.recently_closed);
         tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
                 match msg {
                     IncomingJsonRpc::Notification { method, params } => {
-                        if method == "session/update"
-                            && let Some(route) = daemon_loop.find_route(&params)
-                        {
-                            handle_acp_session_update(&route, &params);
-                        }
+                        handle_acp_notification(&daemon_loop.routes, &method, &params);
                     }
                     IncomingJsonRpc::ServerRequest { id, method, params } => {
-                        if method == "session/request_permission"
-                            && let Some(route) = daemon_loop.find_route(&params)
-                        {
-                            handle_acp_permission_request(&route, id, &params);
-                        }
+                        handle_acp_request(
+                            &daemon_loop.routes,
+                            &daemon_loop.rpc,
+                            id,
+                            &method,
+                            &params,
+                        );
                     }
                     IncomingJsonRpc::Exited { stderr_tail } => {
-                        if !stderr_tail.trim().is_empty() {
-                            let code_str = match classify_harness_error(&stderr_tail) {
-                                AdapterError::NotLoggedIn => "HARNESS_NOT_LOGGED_IN",
-                                _ => "HARNESS_CRASHED",
-                            };
-                            let routes: Vec<_> = daemon_loop
-                                .routes
-                                .lock()
-                                .unwrap()
-                                .values()
-                                .cloned()
-                                .collect();
-                            for r in routes {
-                                let _ = r.sink.send(AdapterEvent::Notice {
-                                    turn_id: r.active_turn_id(),
-                                    level: NoticeLevel::Error,
-                                    code: NoticeCode::HarnessError,
-                                    data: Some(json!({ "code": code_str, "stderr": stderr_tail })),
-                                });
+                        {
+                            let mut pool = daemons_map.lock().await;
+                            if pool
+                                .get(&preset_key)
+                                .is_some_and(|d| Arc::ptr_eq(d, &daemon_loop))
+                            {
+                                pool.remove(&preset_key);
                             }
                         }
-                        let mut guard = daemons_map.lock().await;
-                        if guard
-                            .get(&preset_key)
-                            .is_some_and(|d| Arc::ptr_eq(d, &daemon_loop))
-                        {
-                            guard.remove(&preset_key);
+                        // After the pool forgot it: a session reopened at once gets a new process.
+                        let routes: Vec<_> = daemon_loop.routes.lock().unwrap().drain().collect();
+                        for (session_id, route) in routes {
+                            active_sessions.lock().unwrap().remove(&session_id);
+                            recently_closed.record(&session_id);
+                            route.daemon_exited(&stderr_tail);
                         }
                         break;
                     }
@@ -470,39 +442,42 @@ impl DshAdapter {
             }
         });
 
-        rpc.request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false
-                },
-                "clientInfo": {
-                    "name": "rd-agent-hub",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        )
-        .await?;
+        let ready = rpc
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": {
+                        "name": "rd-agent-hub",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await;
+        if let Err(e) = ready {
+            // Nobody else owns the process yet.
+            rpc.shutdown().await;
+            return Err(e);
+        }
 
         pool.insert(preset.to_string(), Arc::clone(&daemon));
         Ok(daemon)
     }
 
-    fn discover_session_files(&self, cwd_filter: Option<&Path>) -> Vec<(String, PathBuf)> {
-        let Some(root) = self.sessions_root() else {
-            return Vec::new();
-        };
-        discover_dsh_session_files_in(&root, cwd_filter)
-    }
-
     fn find_session_file(&self, native_id: &str) -> Option<PathBuf> {
-        self.discover_session_files(None)
-            .into_iter()
-            .find(|(id, _)| id == native_id)
-            .map(|(_, p)| p)
+        find_dsh_session_file(&self.sessions_root()?, native_id)
     }
+}
+
+fn find_dsh_session_file(root: &Path, native_id: &str) -> Option<PathBuf> {
+    discover_dsh_session_files_in(root, None)
+        .into_iter()
+        .find(|(id, _)| id == native_id)
+        .map(|(_, p)| p)
 }
 
 fn discover_dsh_session_files_in(root: &Path, cwd_filter: Option<&Path>) -> Vec<(String, PathBuf)> {
@@ -653,20 +628,21 @@ impl HarnessAdapter for DshAdapter {
     }
 
     async fn read_history(&self, native_id: &str, page: PageReq) -> AdapterResult<HistoryPage> {
-        let path = self
-            .find_session_file(native_id)
-            .ok_or_else(|| AdapterError::NotFound(native_id.to_string()))?;
-        let mut items = parse_dsh_history_items(&path, native_id)?;
-        if let Some(before) = page.before {
-            items.retain(|it| it.seq < before);
-        }
-        let limit = if page.limit == 0 { 200 } else { page.limit };
-        let more = items.len() > limit;
-        if more {
-            let start = items.len() - limit;
-            items = items.split_off(start);
-        }
-        Ok(HistoryPage { items, more })
+        let root = self.sessions_root();
+        let id = native_id.to_string();
+        let parse_id = id.clone();
+        self.history
+            .read(
+                native_id,
+                page,
+                move || {
+                    let path = find_dsh_session_file(&root?, &id)?;
+                    let key = vec![(path.clone(), file_signature(&path)?)];
+                    Some((path, key))
+                },
+                move |path| parse_dsh_history_items(path, &parse_id),
+            )
+            .await
     }
 
     async fn read_config(&self, native_id: &str) -> Option<SessionConfig> {
@@ -754,11 +730,7 @@ impl HarnessAdapter for DshAdapter {
                 Arc::clone(&self.last_env_snapshot),
             ),
         );
-        daemon
-            .routes
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), Arc::clone(&route));
+        register_acp_route(&daemon.routes, &daemon.rpc, &session_id, &route)?;
 
         if let Some(ref model) = spec.config.model {
             let encoded = encode_dsh_model_value(model);
@@ -811,19 +783,25 @@ impl HarnessAdapter for DshAdapter {
 
     async fn external_activity(&self) -> AdapterResult<Vec<ExternalActivity>> {
         let active_set = self.active_sessions.lock().unwrap().clone();
-        let mut out = Vec::new();
-        for (sid, path) in self.discover_session_files(None) {
-            if !active_set.contains(&sid)
-                && self.recently_closed.is_externally_modified(&sid, &path)
-            {
-                out.push(ExternalActivity {
-                    native_id: sid,
+        let root = self.sessions_root();
+        let recently_closed = Arc::clone(&self.recently_closed);
+        Ok(tokio::task::spawn_blocking(move || {
+            let files = root.map(|r| discover_dsh_session_files_in(&r, None));
+            files
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(sid, path)| {
+                    !active_set.contains(sid) && recently_closed.is_externally_modified(sid, path)
+                })
+                .map(|(native_id, _)| ExternalActivity {
+                    native_id,
                     pid: None,
                     busy: true,
-                });
-            }
-        }
-        Ok(out)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default())
     }
 
     async fn spectate(&self, native_id: &str, sink: EventSink) -> AdapterResult<SpectateHandle> {
@@ -835,63 +813,41 @@ impl HarnessAdapter for DshAdapter {
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("zst") || e.eq_ignore_ascii_case("zstd"));
-        let (tx, mut rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let (_watcher, mut fs_rx) = watch_path_changes(&path);
-            // Push by content version, not first sight of an id: a later tool result under the
-            // same id must reach the timeline (B14).
-            let mut seen = crate::watch::WatchEmitter::new();
+        // Push by content version, not first sight of an id: a later tool result under the same id
+        // must reach the timeline (B14).
+        let mut seen = WatchEmitter::new();
+        if is_compressed {
             let mut sig = None;
-            let mut cursor = IncrementalJsonlCursor::new(path.clone());
-            let mut all_entries: Vec<Value> = Vec::new();
-
-            loop {
-                let updated = if is_compressed {
-                    if file_signature_changed(&path, &mut sig) {
-                        if let Ok(items) = parse_dsh_history_items(&path, &owned_id) {
-                            for item in items {
-                                seen.push(&sink, item);
-                            }
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    match cursor.poll_new_values() {
-                        Ok((new_vals, was_reset)) => {
-                            if was_reset {
-                                all_entries.clear();
-                                seen.clear();
-                            }
-                            if !new_vals.is_empty() || was_reset {
-                                all_entries.extend(new_vals);
-                                let items = parse_dsh_entries_to_items(&all_entries, &owned_id);
-                                for item in items {
-                                    seen.push(&sink, item);
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        Err(_) => false,
-                    }
-                };
-                let _ = updated;
-
-                tokio::select! {
-                    _ = &mut rx => break,
-                    maybe_ev = fs_rx.recv() => {
-                        if maybe_ev.is_none() {
-                            tokio::time::sleep(SPECTATE_FALLBACK_POLL).await;
-                        }
-                    }
-                    _ = tokio::time::sleep(SPECTATE_FALLBACK_POLL) => {}
+            return Ok(spawn_watch(path.clone(), sink, move || {
+                if !file_signature_changed(&path, &mut sig) {
+                    return Vec::new();
                 }
+                parse_dsh_history_items(&path, &owned_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|item| seen.event_for(item))
+                    .collect()
+            }));
+        }
+        let mut cursor = IncrementalJsonlCursor::new(path.clone());
+        let mut all_entries: Vec<Value> = Vec::new();
+        Ok(spawn_watch(path, sink, move || {
+            let Ok((new_vals, was_reset)) = cursor.poll_new_values() else {
+                return Vec::new();
+            };
+            if was_reset {
+                all_entries.clear();
+                seen.clear();
             }
-        });
-        Ok(SpectateHandle::new(tx))
+            if new_vals.is_empty() && !was_reset {
+                return Vec::new();
+            }
+            all_entries.extend(new_vals);
+            parse_dsh_entries_to_items(&all_entries, &owned_id)
+                .into_iter()
+                .filter_map(|item| seen.event_for(item))
+                .collect()
+        }))
     }
 
     async fn models(&self, cwd: &Path) -> AdapterResult<Vec<ModelInfo>> {
@@ -995,104 +951,7 @@ impl LiveSession for DshSession {
             return Err(AdapterError::Unsupported("steer".to_string()));
         }
 
-        let turn_id = make_id("turn");
-        let idx = self.route.turn_index.fetch_add(1, Ordering::SeqCst) as u32 + 1;
-        *self.route.current_turn.lock().unwrap() = Some(turn_id.clone());
-        let ts = now_ms();
-
-        let _ = self.route.sink.send(AdapterEvent::TurnStarted {
-            turn_id: turn_id.clone(),
-            index: idx,
-            started_at: ts,
-        });
-
-        let user_item = Item {
-            id: make_id("it"),
-            turn: turn_id.clone(),
-            seq: self.route.next_seq(),
-            ts,
-            status: ItemStatus::Done,
-            agent: None,
-            payload: ItemPayload::User {
-                text: input.text.clone(),
-                attachments: input
-                    .attachment_paths
-                    .iter()
-                    .map(|(b, _)| b.clone())
-                    .collect(),
-                refs: input.refs.clone(),
-                via: UserVia::Device,
-                device: None,
-            },
-        };
-        let _ = self.route.sink.send(AdapterEvent::ItemStarted {
-            item: user_item.clone(),
-        });
-        let _ = self
-            .route
-            .sink
-            .send(AdapterEvent::ItemCompleted { item: user_item });
-
-        let mut prompt_blocks = vec![json!({ "type": "text", "text": input.text })];
-        // DSH ACP expects base64 `image` content blocks for images (P1-13)
-        for (blob, path) in &input.attachment_paths {
-            if blob.mime.starts_with("image/")
-                && let Ok(bytes) = std::fs::read(path)
-            {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                prompt_blocks.push(json!({
-                    "type": "image",
-                    "data": b64,
-                    "mimeType": blob.mime,
-                }));
-            } else {
-                prompt_blocks.push(json!({
-                    "type": "resource_link",
-                    "uri": format!("file://{}", path.to_string_lossy()),
-                    "mimeType": blob.mime,
-                    "name": blob.name.clone().unwrap_or_else(|| blob.id.clone()),
-                }));
-            }
-        }
-
-        let rpc = Arc::clone(&self.daemon.rpc);
-        let route = Arc::clone(&self.route);
-        let sid = self.native_id.clone();
-        let tid = turn_id.clone();
-        tokio::spawn(async move {
-            // Long-running turns & approval waits must NEVER time out after 30s (P1-12)
-            let res = rpc
-                .request_with_timeout(
-                    "session/prompt",
-                    json!({
-                        "sessionId": sid,
-                        "prompt": prompt_blocks,
-                    }),
-                    None,
-                )
-                .await;
-            route.flush_streams();
-            let status = match res {
-                Ok(v) => {
-                    if let Some(usage) = parse_acp_prompt_usage(&v) {
-                        let _ = route.sink.send(AdapterEvent::UsageUpdated { usage });
-                    }
-                    match v.get("stopReason").and_then(Value::as_str) {
-                        Some("cancelled") => TurnStatus::Interrupted,
-                        Some("error") => TurnStatus::Failed,
-                        _ => TurnStatus::Completed,
-                    }
-                }
-                Err(_) => TurnStatus::Failed,
-            };
-            let _ = route.sink.send(AdapterEvent::TurnCompleted {
-                turn_id: tid,
-                status,
-                ended_at: now_ms(),
-            });
-        });
-
-        Ok(TurnRef { turn_id })
+        send_acp_prompt(&self.daemon.rpc, &self.route, &self.native_id, input, true).await
     }
 
     async fn native_queue(&mut self) -> AdapterResult<Vec<QueuedMessage>> {
@@ -1104,9 +963,8 @@ impl LiveSession for DshSession {
     }
 
     async fn interrupt(&mut self) -> AdapterResult<()> {
-        self.daemon
-            .rpc
-            .notify("session/cancel", json!({ "sessionId": self.native_id }))
+        self.route
+            .cancel_turn(&self.daemon.rpc, &self.native_id)
             .await
     }
 

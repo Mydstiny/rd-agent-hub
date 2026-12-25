@@ -4207,8 +4207,11 @@ impl HubRuntime {
     }
 
     async fn ensure_managed_capacity(&self, harness: HarnessId) -> HubResult<()> {
-        // 1. Enforce 6-process per-engine sub-cap for `claude` and `pi` (P1-04).
-        if matches!(harness, HarnessId::Claude | HarnessId::Pi) {
+        // 1. Enforce 6-process per-engine sub-cap for `claude`, `pi` and `workbuddy` (P1-04).
+        if matches!(
+            harness,
+            HarnessId::Claude | HarnessId::Pi | HarnessId::Workbuddy
+        ) {
             let evicted_sub = {
                 let mut guard = self.sessions.managed.lock().await;
                 let same_count = guard.values().filter(|s| s.harness == harness).count();

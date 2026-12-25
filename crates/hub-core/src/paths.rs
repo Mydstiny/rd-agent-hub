@@ -85,6 +85,11 @@ impl HubPaths {
         self.pki_dir().join("server.pem")
     }
 
+    /// The Hub's own WorkBuddy sign-in, written by WorkBuddy's CLI. The Hub never reads it.
+    pub fn workbuddy_auth_file(&self) -> PathBuf {
+        self.root.join("workbuddy").join("auth.info")
+    }
+
     pub fn blobs_dir(&self) -> PathBuf {
         self.root.join("blobs")
     }

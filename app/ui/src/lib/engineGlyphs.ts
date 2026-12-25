@@ -52,6 +52,12 @@ export const ENGINE_VISUALS: Record<string, EngineVisual> = {
     kind: 'svg',
     paths: ['M5 15l7-8 7 8', 'M8 19h8'],
   },
+  workbuddy: {
+    light: '#0F7EA8',
+    dark: '#5CC8F0',
+    kind: 'svg',
+    paths: ['M4 9h16v10H4z', 'M9 9V6h6v3', 'M9 13v2', 'M15 13v2'],
+  },
   echo: {
     light: '#5A6475',
     dark: '#9BA3B4',

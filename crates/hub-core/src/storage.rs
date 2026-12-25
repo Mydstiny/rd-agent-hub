@@ -3106,6 +3106,7 @@ fn encode_harness_id(h: HarnessId) -> &'static str {
         HarnessId::Pi => "pi",
         HarnessId::Agy => "agy",
         HarnessId::Dsh => "dsh",
+        HarnessId::Workbuddy => "workbuddy",
         HarnessId::Echo => "echo",
     }
 }
@@ -3117,6 +3118,7 @@ fn decode_harness_id(s: &str) -> Option<HarnessId> {
         "pi" => Some(HarnessId::Pi),
         "agy" => Some(HarnessId::Agy),
         "dsh" => Some(HarnessId::Dsh),
+        "workbuddy" => Some(HarnessId::Workbuddy),
         #[cfg(any(debug_assertions, test, feature = "dev-echo"))]
         "echo" => Some(HarnessId::Echo),
         _ => None,

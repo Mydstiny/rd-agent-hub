@@ -71,10 +71,11 @@ RD Agent Hub captures your interactive login shell `PATH` once at startup (macOS
 ### Harness shows `HARNESS_NOT_LOGGED_IN`
 RD Agent Hub **never** reads, stores, or refreshes agent credentials. Sign in directly in the harness's own CLI on your computer, then click **Re-detect** in RD Agent Hub:
 - **Codex**: run `codex` (or `codex login`) in Terminal.
-- **Claude Code**: run `claude` and complete its login flow.
+- **Claude Code**: expand its row in the popover, click **Sign in** and finish in the browser within 5 minutes (the Hub runs `claude auth login`; a paired device cannot start this). Or run `claude` in Terminal and complete its login flow. With an API key or another provider set for the CLI there is nothing to sign in to. A provider set only in a project's `.claude/settings.json` is not visible to `claude auth status`: the row may say **Not signed in** until the first answered turn, and messages can be sent all the same.
 - **pi**: configure your provider inside `pi` locally.
 - **Antigravity (`agy`)**: sign in via the Antigravity CLI/IDE on this computer.
 - **DSH**: sign in / configure your provider via `dsh` locally.
+- **WorkBuddy**: use **Sign in** in the Hub popover (see below).
 
 ### A usage card has no plan or windows
 The Hub reports why in `Quota.reason`:
@@ -87,6 +88,14 @@ Claude Code's plan and windows come from the CLI's own `/usage` data (a `get_usa
 
 ### Antigravity conversations started in the desktop app
 `agy acp` cannot load or resume a conversation owned by the Antigravity desktop app. The Hub lists those conversations, shows them as running while Antigravity works on them, and shows their history and subagents from Antigravity's local transcript, but sending a message to one returns `CAPABILITY_UNAVAILABLE` (`data.cap = "resume_antigravity_app_session"`). Continue such a conversation in Antigravity itself, or start a new one from the device.
+
+### WorkBuddy
+The Hub runs the CLI bundled inside the WorkBuddy desktop app (`WorkBuddy.app` in `/Applications` or `~/Applications`; `%LOCALAPPDATA%\Programs\WorkBuddy` on Windows). No separate CLI or Node.js install is needed; if the app lives elsewhere, enter the path of the app's executable in the harness row.
+
+- **Not signed in**: the desktop app encrypts its own login and the Hub does not touch it, so the Hub needs a sign-in of its own even when the app is signed in. Expand the WorkBuddy row in the popover, click **Sign in** and finish in the browser within 5 minutes. A paired device cannot start this. The credential file is written by WorkBuddy's CLI to `workbuddy/auth.info` in the Hub's data directory (folder readable by you only); delete that file to sign the Hub out.
+- **Signed in, but every turn says it is not**: the service refused the stored sign-in. The row changes to **Not signed in** at the next detection; sign in again.
+- Sessions are shared with the desktop app (`~/.workbuddy/projects`). A session the app is working on right now can only be watched.
+- Not available: fork, rename, rewind, archive, plan limits.
 
 ---
 

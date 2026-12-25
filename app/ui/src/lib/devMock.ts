@@ -41,6 +41,9 @@ function engine(
     version: installed ? '1.4.2' : null,
     untested: false,
     state: installed ? 'ready' : 'missing',
+    signedOut: false,
+    supportsSignIn: false,
+    signingIn: false,
     executable: installed ? `/opt/homebrew/bin/${id}` : null,
     manualPath: '',
     runningSessions: 0,
@@ -117,6 +120,7 @@ const snapshot: HubSnapshotDto = {
     engine('pi', 'pi', true, { version: '0.9.1' }),
     engine('dsh', 'DSH', scenario !== 'empty'),
     engine('agy', 'Antigravity', false),
+    engine('workbuddy', 'WorkBuddy', true, { state: 'error', signedOut: true, supportsSignIn: true }),
   ],
   activeSessionsCount: scenario === 'empty' ? 0 : 2,
   recentSessions:
@@ -277,6 +281,12 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case 'set_harness_enabled': {
       const eng = snapshot.engines.find((e) => e.id === args.id);
       if (eng) eng.enabled = Boolean(args.enabled);
+      return null;
+    }
+    case 'harness_sign_in': {
+      const eng = snapshot.engines.find((e) => e.id === args.id);
+      if (eng) eng.signingIn = !args.cancel;
+      emit('hub-state-changed', null);
       return null;
     }
     case 'add_project_root':
