@@ -304,6 +304,147 @@ static NSInteger lengthOf(id field) {
     return [count isKindOfClass:NSNumber.class] ? count.integerValue : -1;
 }
 
+// Whether the keyboard goes to Skydive. Its composer is a panel: once somebody clicks another window it stays on
+// screen, but takes neither text nor keys, although Accessibility goes on naming its text area as focused.
+static bool holdsKeys(pid_t pid) {
+    id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+    if (!system) return false;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)system, 0.2);
+    return owned(attr(system, kAXFocusedUIElementAttribute), pid) || owned(attr(system, kAXFocusedApplicationAttribute), pid);
+}
+
+// Somebody is typing at the Mac right now: their words must not end up in Skydive.
+static bool typing(void) {
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown) < 3;
+}
+
+// Gives the composer the keyboard for the moment of sending; true when it holds it.
+static bool takeKeys(id app, id window, id field, pid_t pid) {
+    AXUIElementSetAttributeValue((__bridge AXUIElementRef)app, kAXFrontmostAttribute, kCFBooleanTrue);
+    if (owned(window, pid)) AXUIElementPerformAction((__bridge AXUIElementRef)window, kAXRaiseAction);
+    for (int i = 0; i < 6; i++) {
+        AXUIElementSetAttributeValue((__bridge AXUIElementRef)field, kAXFocusedAttribute, kCFBooleanTrue);
+        usleep(60000);
+        if (holdsKeys(pid)) return true;
+    }
+    return false;
+}
+
+// Puts `app` in front. The panel may hold the keyboard while that app counts as the front one already, so activating it
+// alone changes nothing: the Hub steps in front for an instant and passes the turn on. It has no window to show.
+static void bringFront(NSRunningApplication *app) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (@available(macOS 14.0, *)) [NSApp yieldActivationToApplication:app];
+            [app activateWithOptions:0];
+        });
+    });
+}
+
+// Bringing Skydive up puts ChatGPT in front, sometimes a moment later. Any other app is one the user turned to.
+static bool hostInFront(NSRunningApplication *before) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    return front.processIdentifier != before.processIdentifier && [front.bundleURL.path isEqual:host];
+}
+
+static const char *handBack(const char *result, NSRunningApplication *before, pid_t pid) {
+    if (!before || before.terminated) return result;
+    if (holdsKeys(pid) || hostInFront(before)) {
+        bringFront(before);
+        for (int i = 0; i < 8 && holdsKeys(pid); i++) usleep(50000);
+        if (holdsKeys(pid)) os_log(OS_LOG_DEFAULT, "skydive still holds the keyboard after sending");
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!before.terminated && hostInFront(before)) bringFront(before);
+    });
+    return result;
+}
+
+// The placeholder is drawn over the text area while Skydive thinks it is empty.
+static bool placeholderOver(id element, pid_t pid, CGRect field, int depth, int *visited) {
+    if (depth > 9 || *visited > 400 || !owned(element, pid)) return false;
+    *visited += 1;
+    NSString *role = attr(element, kAXRoleAttribute);
+    if ([role isEqual:@"AXStaticText"]) {
+        CGRect at;
+        return frameOf(element, &at) && CGRectContainsPoint(CGRectInset(field, -4, -4), CGPointMake(CGRectGetMinX(at) + 2, CGRectGetMidY(at)));
+    }
+    if ([role isEqual:@"AXTextArea"]) return false;
+    NSArray *children = attr(element, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class] || children.count > 64) return false;
+    for (id child in children) if (placeholderOver(child, pid, field, depth + 1, visited)) return true;
+    return false;
+}
+
+// Whether Skydive took notice of the text in its field. After a stop its panel refuses the keyboard until it is
+// brought up again, and what is written then is neither shown nor sent.
+static bool noticed(id window, id field, pid_t pid) {
+    for (int i = 0; i < 4; i++) {
+        usleep(50000);
+        CGRect at;
+        int visited = 0;
+        if (frameOf(field, &at) && !placeholderOver(window, pid, at, 0, &visited)) return true;
+    }
+    return false;
+}
+
+static AXError writeField(id field, NSString *message) {
+    AXUIElementRef element = (__bridge AXUIElementRef)field;
+    AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
+    // Written as typing would, so that the composer notices; as a whole value where that is not offered.
+    AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)message);
+    if (error != kAXErrorSuccess && error != kAXErrorCannotComplete)
+        error = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)message);
+    return error;
+}
+
+// Skydive's own Session > Hide Composer. After a stop the composer stays on screen but takes no input at all, not
+// even a click, until it has been put away and brought up again.
+static bool hideComposer(id app, pid_t pid) {
+    id bar = attr(app, kAXMenuBarAttribute);
+    if (!owned(bar, pid)) return false;
+    for (id item in (NSArray *)attr(bar, kAXChildrenAttribute)) {
+        for (id menu in (NSArray *)attr(item, kAXChildrenAttribute)) {
+            for (id entry in (NSArray *)attr(menu, kAXChildrenAttribute)) {
+                if (!owned(entry, pid) || ![attr(entry, kAXTitleAttribute) isEqual:@"Hide Composer"]) continue;
+                return AXUIElementPerformAction((__bridge AXUIElementRef)entry, kAXPressAction) == kAXErrorSuccess;
+            }
+        }
+    }
+    return false;
+}
+
+// ChatGPT's own way to bring Skydive up. Opened directly, the app inside ChatGPT quits at once because nobody hands
+// it a session.
+static bool launch(void) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+    task.arguments = @[@"-a", host, @"codex://skydive"];
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:nil]) return false;
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+
+// Brings the composer up and waits until it is there: it grows out of the screen's edge for up to two seconds.
+static id bringUp(id app, pid_t pid, id __strong *window) {
+    if (!launch()) return nil;
+    for (int i = 0; i < 35; i++) {
+        usleep(100000);
+        id field = composerIn(app, pid, window);
+        CGRect at;
+        if (field && frameOf(field, &at) && at.size.height < 200) return field;
+    }
+    return nil;
+}
+
+// Takes back the Hub's own words, and nobody else's.
+static void clearField(id field, NSString *message) {
+    if ([attr(field, kAXValueAttribute) isEqual:message])
+        AXUIElementSetAttributeValue((__bridge AXUIElementRef)field, kAXValueAttribute, CFSTR(""));
+}
+
 // The composer has no send button; Command-Return submits it. The keys go to Skydive's process alone, so nothing
 // lands in the app somebody at the Mac is working in.
 static void pressSubmit(pid_t pid) {
@@ -317,18 +458,6 @@ static void pressSubmit(pid_t pid) {
         usleep(20000);
     }
     if (source) CFRelease(source);
-}
-
-// ChatGPT's own way to bring Skydive up. Opened directly, the app inside ChatGPT quits at once because nobody hands
-// it a session.
-static bool launch(void) {
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-    task.arguments = @[@"-a", host, @"codex://skydive"];
-    task.standardError = NSFileHandle.fileHandleWithNullDevice;
-    if (![task launchAndReturnError:nil]) return false;
-    [task waitUntilExit];
-    return task.terminationStatus == 0;
 }
 
 // What Skydive shows around its composer: a usage limit, a question, an error, each with its buttons. The composer's
@@ -438,41 +567,52 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
         id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
         if (!app) return "FOCUS_REQUIRED";
         AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.35);
-        id field = composer(app, pid);
+        NSRunningApplication *before = nil;
+        id window = nil, field = composerIn(app, pid, &window);
         if (!field) {
             // Put away on the Mac: bring the composer back, as the button on the phone does.
             if (!check(ctx)) return "FORBIDDEN";
-            if (!launch()) return "OPEN_FAILED";
-            for (int i = 0; i < 15 && !field; i++) {
-                usleep(100000);
-                field = composer(app, pid);
-            }
+            before = NSWorkspace.sharedWorkspace.frontmostApplication;
+            field = bringUp(app, pid, &window);
         }
-        if (!field || !owned(field, pid)) return "FOCUS_REQUIRED";
-        AXUIElementRef element = (__bridge AXUIElementRef)field;
-        // Somebody's words are in it: they are neither overwritten nor sent.
-        NSInteger present = lengthOf(field);
-        if (present < 0) return "FOCUS_REQUIRED";
-        if (present > 0) return "DRAFT_EXISTS";
-        if (!check(ctx)) return "FORBIDDEN";
-        AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
-        // Written as typing would, so that the composer notices; as a whole value where that is not offered.
-        AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)message);
-        if (error != kAXErrorSuccess && error != kAXErrorCannotComplete)
-            error = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)message);
-        if (error == kAXErrorAPIDisabled) return "AX_REQUIRED";
-        if (error == kAXErrorCannotComplete) return "OUTCOME_UNKNOWN";
-        if (error != kAXErrorSuccess) return "WRITE_FAILED";
-        usleep(80000);
-        if (![attr(field, kAXValueAttribute) isEqual:message]) return "OUTCOME_UNKNOWN";
-        if (!check(ctx) || rd_sky_available() != pid) return "FILLED";
+        if (!field || !owned(field, pid)) return handBack("FOCUS_REQUIRED", before, pid);
+        for (int attempt = 0;; attempt++) {
+            // Somebody's words are in it: they are neither overwritten nor sent.
+            NSInteger present = lengthOf(field);
+            if (present < 0) return handBack("FOCUS_REQUIRED", before, pid);
+            if (present > 0) return handBack("DRAFT_EXISTS", before, pid);
+            if (!check(ctx)) return handBack("FORBIDDEN", before, pid);
+            if (!holdsKeys(pid)) {
+                if (typing()) return handBack("MAC_IN_USE", before, pid);
+                NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+                if (!before && front.processIdentifier != pid) before = front;
+                takeKeys(app, window, field, pid);
+            }
+            AXError error = writeField(field, message);
+            if (error == kAXErrorAPIDisabled) return handBack("AX_REQUIRED", before, pid);
+            if (error == kAXErrorCannotComplete) return handBack("OUTCOME_UNKNOWN", before, pid);
+            if (error != kAXErrorSuccess) return handBack("WRITE_FAILED", before, pid);
+            if (noticed(window, field, pid)) break;
+            clearField(field, message);
+            os_log(OS_LOG_DEFAULT, "skydive did not notice the text, attempt %d", attempt);
+            if (typing()) return handBack("MAC_IN_USE", before, pid);
+            if (attempt > 0 || !check(ctx)) return handBack("FOCUS_REQUIRED", before, pid);
+            NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (!before && front.processIdentifier != pid) before = front;
+            if (!hideComposer(app, pid)) return handBack("FOCUS_REQUIRED", before, pid);
+            usleep(400000);
+            field = bringUp(app, pid, &window);
+            if (!field || !owned(field, pid)) return handBack("FOCUS_REQUIRED", before, pid);
+        }
+        if (![attr(field, kAXValueAttribute) isEqual:message]) return handBack("OUTCOME_UNKNOWN", before, pid);
+        if (!check(ctx) || rd_sky_available() != pid) return handBack("FILLED", before, pid);
         pressSubmit(pid);
         // Sent is what empties the composer (or replaces it); anything else is left filled for the user to see.
         for (int i = 0; i < 12; i++) {
             usleep(100000);
-            if (lengthOf(field) == 0 || composer(app, pid) == nil) return "SENT";
+            if (lengthOf(field) == 0 || composer(app, pid) == nil) return handBack("SENT", before, pid);
         }
-        return "FILLED";
+        return handBack("FILLED", before, pid);
     }
 }
 

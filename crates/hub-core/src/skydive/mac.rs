@@ -171,7 +171,7 @@ extern "C" fn check(ctx: *const c_void) -> bool {
     // The shim only calls this synchronously, before each local side effect.
     std::panic::catch_unwind(|| {
         let auth = unsafe { &*ctx.cast::<Authorization<'_>>() };
-        auth.issued.elapsed() < Duration::from_secs(4) && auth.lease.check(auth.rt).is_ok()
+        auth.issued.elapsed() < Duration::from_secs(9) && auth.lease.check(auth.rt).is_ok()
     })
     .unwrap_or(false)
 }

@@ -73,3 +73,6 @@ Checked after the Hub with this endpoint was installed:
 - The composer is a non-activating panel (`Skydive Launcher`, layer 104) with one `AXTextArea`. Skydive is never the active app while it shows, and there is no send button. Requiring both is why nothing could be sent before.
 - `codex://skydive` takes no text, so the instruction is written through Accessibility.
 - A line break written through Accessibility only adds a line; Command-Return as a key event submits.
+- `send` first makes sure that the keyboard goes to Skydive and hands it back to the app that had it. If a key was pressed at the Mac within the last three seconds it answers `MAC_IN_USE` and writes nothing.
+- After a stop the composer stays on screen but takes nothing: text written there is not shown (the placeholder stays) and Command-Return does not send it; a click or a key sent to its process does not help either. Session > Hide Composer followed by `codex://skydive` does, and takes about two seconds. `send` looks whether the placeholder went away, takes its own text back if not, and does this once.
+- The stop is always in the tree as `Stop Skydive`: 24 points wide while Skydive works, 8 at rest. `notice.canStop` is true only for the former.
