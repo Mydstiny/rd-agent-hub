@@ -361,7 +361,8 @@ static void collectNotice(id element, pid_t pid, CGRect row, int depth, int *vis
         if (!words || !frameOf(element, &at)) return;
         // Its label may be only one of several it carries.
         if (button && (isStop(words) || isStop(attr(element, kAXDescriptionAttribute)) || isStop(attr(element, kAXHelpAttribute)))) {
-            [stops addObject:element];
+            // At rest it stays in the tree, shrunk to a few points: there is nothing to stop then.
+            if (CGRectGetWidth(at) >= 16) [stops addObject:element];
             return;
         }
         CGFloat middle = CGRectGetMidY(at);
