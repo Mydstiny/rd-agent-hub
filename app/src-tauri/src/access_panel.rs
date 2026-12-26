@@ -88,8 +88,19 @@ fn steps(mode: i32, skydive: bool, zh: bool) -> [&'static str; 5] {
     }
 }
 
-fn done(skydive: bool, zh: bool) -> [&'static str; 3] {
+fn done(mode: i32, skydive: bool, zh: bool) -> [&'static str; 3] {
     match (skydive, zh) {
+        // macOS allows a single app only for a while at first; without the lasting choice a restart of the Hub ends it.
+        (true, true) if mode == 2 => [
+            "把 Skydive 改成 At Any Time",
+            "现在已经能用，但不改的话，Hub 重开后要重新授权",
+            "关闭",
+        ],
+        (true, false) if mode == 2 => [
+            "Set Skydive to At Any Time",
+            "It works now, but otherwise you must allow it again when the Hub restarts",
+            "Close",
+        ],
         (true, true) => ["已授权", "可以从手机给 Skydive 发指令了", "关闭"],
         (false, true) => ["已授权", "远程桌面会跟随输入框和光标", "关闭"],
         (true, false) => [
@@ -139,7 +150,7 @@ pub(crate) fn show(app: &AppHandle, rt: &Arc<HubRuntime>, skydive: bool, from_po
         let mode = unsafe { rd_access_mode() };
         let words: Vec<CString> = steps(mode, skydive, zh)
             .iter()
-            .chain(done(skydive, zh).iter())
+            .chain(done(mode, skydive, zh).iter())
             .map(|s| CString::new(*s).unwrap_or_default())
             .collect();
         let texts: Vec<*const c_char> = words.iter().map(|s| s.as_ptr()).collect();

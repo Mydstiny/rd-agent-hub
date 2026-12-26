@@ -60,6 +60,8 @@ typedef NS_ENUM(NSInteger, RDStep) { RDStepDrag, RDStepDragging, RDStepConfirm, 
 @property(nonatomic) NSRect secondFrame, lastSecond;
 /// The app to choose in the second step, if one is to be chosen.
 @property(nonatomic) NSURL *target;
+/// One app was allowed: macOS keeps that only for a while unless the user picks the lasting choice, so the last step says so.
+@property(nonatomic, readonly) BOOL lasting;
 - (void)moveTo:(RDStep)step;
 @end
 
@@ -252,6 +254,8 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     return self;
 }
 
+- (BOOL)lasting { return self.mode == RDModeAdd && self.target != nil; }
+
 - (void)moveTo:(RDStep)step {
     if (self.step == RDStepDone) return;
     self.step = step;
@@ -264,7 +268,7 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     self.hint.stringValue = hint;
     [self showMark];
     if (self.mode == RDModeAdd) {
-        self.icon.file = step == RDStepConfirm ? self.target : nil;
+        self.icon.file = step == RDStepConfirm || step == RDStepDone ? self.target : nil;
         self.icon.image = [NSWorkspace.sharedWorkspace iconForFile:(self.icon.file ?: NSBundle.mainBundle.bundleURL).path];
         self.ghostIcon.contents = self.icon.image;
         self.icon.needsDisplay = YES;
@@ -281,7 +285,7 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 }
 
 - (void)showMark {
-    NSString *symbol = self.step == RDStepDone ? @"checkmark.circle.fill"
+    NSString *symbol = self.step == RDStepDone ? (self.lasting ? @"3.circle.fill" : @"checkmark.circle.fill")
         : self.step == RDStepConfirm ? (self.mode == RDModeAdd ? @"2.circle.fill" : @"touchid")
         : self.mode == RDModeAdd ? @"1.circle.fill" : (self.arrow ?: @"arrow.up");
     NSImageSymbolConfiguration *size = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightSemibold];
@@ -403,12 +407,14 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
 - (void)tick {
     NSTimeInterval now = CACurrentMediaTime();
     if (self.step != RDStepDone && now - self.asked > 0.5 && (self.asked = now) && self.check()) { [self moveTo:RDStepDone]; }
-    if (self.step == RDStepDone && now - self.stepSince > 1.8) { [self finish:YES]; return; }
+    if (self.step == RDStepDone && !self.lasting && now - self.stepSince > 1.8) { [self finish:YES]; return; }
     BOOL running = NO;
     NSRect found = [self findSettings:&running];
     if (NSIsEmptyRect(found)) {
         self.shown = NO;
         if (self.goneSince == 0) self.goneSince = now;
+        // The lasting choice is made in Settings; leaving it ends that step. The permission itself is there already.
+        if (self.step == RDStepDone && !running && now - self.goneSince > 1.5) { [self finish:YES]; return; }
         // Settings was closed, or never came up.
         if (self.step != RDStepDone && !running && now - self.goneSince > (self.seen ? 1.5 : 12)) [self finish:NO];
         return;
@@ -431,13 +437,13 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSR
     }
     // Never over another app the user turned to; while dragging, whatever is in front does not matter.
     BOOL front = [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:kSettings];
-    self.shown = front || self.step == RDStepDragging || self.step == RDStepDone;
+    self.shown = front || self.step == RDStepDragging || (self.step == RDStepDone && !self.lasting);
     // Dropped but nothing came of it (the question was cancelled): show again how it goes.
     if (self.mode == RDModeDrag && self.step == RDStepConfirm && front && now - self.stepSince > 20) [self moveTo:RDStepDrag];
-    if (now - self.began > 900) [self finish:NO];
+    if (now - self.began > 900) [self finish:self.step == RDStepDone];
 }
 
-- (void)dismiss { [self finish:NO]; }
+- (void)dismiss { [self finish:self.step == RDStepDone]; }
 
 - (void)finish:(BOOL)granted {
     if (!self.timer) return;
