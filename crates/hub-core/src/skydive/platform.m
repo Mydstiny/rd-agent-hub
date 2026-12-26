@@ -399,8 +399,9 @@ bool rd_sky_notice(char *out, size_t size) {
         if (!readNotice(pid, texts, buttons, stops)) return false;
         NSMutableArray *labels = [NSMutableArray array];
         for (NSArray *b in buttons) [labels addObject:b[0]];
+        // @(a == b) boxes an int and goes out as 1, which a device does not take for true.
         NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"text": [texts componentsJoinedByString:@"\n"],
-            @"buttons": labels, @"canStop": @(stops.count == 1)} options:0 error:nil];
+            @"buttons": labels, @"canStop": stops.count == 1 ? @YES : @NO} options:0 error:nil];
         if (!json || json.length + 1 > size) return false;
         memcpy(out, json.bytes, json.length);
         out[json.length] = 0;
