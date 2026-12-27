@@ -808,6 +808,7 @@ impl HubRuntime {
     }
 
     /// Shows how to allow Accessibility on this computer, for a paired device that needs it.
+    #[cfg(target_os = "macos")]
     pub(crate) fn ask_access_guide(&self) {
         self.access_guide_asked
             .store(true, std::sync::atomic::Ordering::SeqCst);

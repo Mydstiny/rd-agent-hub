@@ -2,6 +2,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{SinkExt, StreamExt};
 use hub_adapters::testing::echo::EchoAdapter;
+use hub_core::error::HubError;
 use hub_core::paths::HubPaths;
 use hub_core::pki::{compute_sas, extract_first_cert_der, extract_private_key_der, sha256_hex};
 use hub_core::runtime::{HubRuntime, RuntimeTuning};
@@ -1472,13 +1473,22 @@ async fn e2e_rate_limit_timeouts_session_lifecycle_and_interrupt_queue() {
         skip_login_env_capture: true,
         ..RuntimeTuning::default()
     };
-    let rt2 = HubRuntime::start_with_adapters(
-        HubPaths::from_root(&data_dir),
-        tuning2,
-        vec![Arc::new(EchoAdapter::new())],
-    )
-    .await
-    .unwrap();
+    // Tasks of the closed connections still hold the first runtime, and with it the data folder's lock, for a moment.
+    let started = std::time::Instant::now();
+    let rt2 = loop {
+        match HubRuntime::start_with_adapters(
+            HubPaths::from_root(&data_dir),
+            tuning2.clone(),
+            vec![Arc::new(EchoAdapter::new())],
+        )
+        .await
+        {
+            Err(HubError::AlreadyRunning { .. }) if started.elapsed() < Duration::from_secs(5) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => break result.unwrap(),
+        }
+    };
     let server2 = start_server(Arc::clone(&rt2), bind).await.unwrap();
     let addr2 = server2.local_addr;
 
