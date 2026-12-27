@@ -257,6 +257,16 @@ echo "==> [5/5] Writing SHA256SUMS"
 DMG_DIR="$(cd "$(dirname "$FINAL_DMG")" && pwd)"
 (cd "$DMG_DIR" && shasum -a 256 "$(basename "$FINAL_DMG")" > SHA256SUMS)
 hdiutil verify "$FINAL_DMG" >/dev/null
+# What installed Hubs read to learn about a newer version: publish it beside the DMG. Every beta needs a higher version,
+# and the GitHub release must not be marked "pre-release", which would leave it out of /releases/latest.
+cat > "$DMG_DIR/latest.json" <<JSON
+{
+  "version": "${VERSION}",
+  "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "notes": "RD Agent Hub ${VERSION} Beta",
+  "url": "https://github.com/Mydstiny/rd-agent-hub/releases/tag/v${VERSION}"
+}
+JSON
 
 SIZE="$(du -h "$FINAL_DMG" | awk '{print $1}')"
 echo "Packaged: $FINAL_DMG ($SIZE)"

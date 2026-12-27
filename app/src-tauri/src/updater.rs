@@ -4,9 +4,7 @@ use std::env;
 use std::time::Duration;
 
 const DEFAULT_PRIMARY_MANIFEST_URL: &str =
-    "https://github.com/remotedesktop/rd-agent-hub/releases/latest/download/latest.json";
-const DEFAULT_MIRROR_MANIFEST_URL: &str =
-    "https://gitee.com/remotedesktop/rd-agent-hub/releases/download/latest/latest.json";
+    "https://github.com/Mydstiny/rd-agent-hub/releases/latest/download/latest.json";
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,7 +29,7 @@ struct UpdateManifest {
     notes: Option<String>,
 }
 
-/// Passively checks GitHub Releases + Gitee mirror `latest.json` (notify-only, never auto-installs).
+/// Passively checks GitHub Releases' `latest.json`, and a mirror where one is set (notify-only, never auto-installs).
 pub async fn check_for_updates(active_sessions_count: usize) -> UpdateInfoDto {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let checked_at = hub_core::storage::now_ms();
@@ -55,8 +53,7 @@ pub async fn check_for_updates(active_sessions_count: usize) -> UpdateInfoDto {
         .unwrap_or_else(|| DEFAULT_PRIMARY_MANIFEST_URL.to_string());
     let mirror = env::var("RD_AGENT_HUB_UPDATE_MIRROR_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MIRROR_MANIFEST_URL.to_string());
+        .filter(|s| !s.trim().is_empty());
 
     let client = match reqwest::Client::builder()
         .timeout(UPDATE_CHECK_TIMEOUT)
@@ -79,7 +76,7 @@ pub async fn check_for_updates(active_sessions_count: usize) -> UpdateInfoDto {
     };
 
     let mut last_err = None;
-    for url in [primary, mirror] {
+    for url in std::iter::once(primary).chain(mirror) {
         match fetch_manifest(&client, &url).await {
             Ok(manifest) => {
                 let latest_str = manifest.version.trim().trim_start_matches('v').to_string();
