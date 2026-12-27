@@ -35,15 +35,15 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --keep-going --workspace --all-targets -- -D warnings
       - name: Clippy (dev-echo)
-        run: cargo clippy --workspace --all-targets --features hub-core/dev-echo -- -D warnings
+        run: cargo clippy --keep-going --workspace --all-targets --features hub-core/dev-echo -- -D warnings
       - name: Check Tauri desktop app (custom-protocol)
         run: cargo check -p rd-agent-hub-app --features custom-protocol
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --no-fail-fast --workspace
       - name: Tests (dev-echo)
-        run: cargo test --workspace --features hub-core/dev-echo
+        run: cargo test --no-fail-fast --workspace --features hub-core/dev-echo
       - name: Schema parity
         run: |
           cargo run -p hub-proto --bin gen_schema -- --check

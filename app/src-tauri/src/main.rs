@@ -560,6 +560,7 @@ fn install_liquid_glass(win: &WebviewWindow) -> bool {
 /// 4 mica. Read by the UI through `popover_material` so CSS can pick matching translucent layers.
 static POPOVER_MATERIAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn announce_material(material: u8) {
     POPOVER_MATERIAL.store(material, Ordering::SeqCst);
 }

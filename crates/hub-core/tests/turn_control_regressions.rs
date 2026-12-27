@@ -18,10 +18,10 @@ use hub_core::runtime::{
 use hub_core::storage::{BlobRow, Database, DeviceRecord, now_ms};
 use hub_proto::{
     ApprovalKind, ApprovalOption, ApprovalState, Capabilities, ConnectionScope, DeviceKind,
-    DeviceRole, ErrorBody, ErrorCode, EventKind, HarnessErrorCode, HarnessId, HarnessState, Item,
-    ItemPayload, ItemStatus, MethodName, ModeInfo, NormMode, NoticeCode, NoticeLevel,
-    QuestionState, QueueItemState, SessionConfig, SessionControl, SessionOrigin, SessionStatus,
-    Turn, TurnStatus, UserVia,
+    DeviceRole, ErrorBody, EventKind, HarnessErrorCode, HarnessId, HarnessState, Item, ItemPayload,
+    ItemStatus, MethodName, ModeInfo, NormMode, NoticeCode, NoticeLevel, QuestionState,
+    QueueItemState, SessionConfig, SessionControl, SessionOrigin, SessionStatus, Turn, TurnStatus,
+    UserVia,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -1735,7 +1735,7 @@ async fn h13_claude_on_the_computer_is_never_signalled() {
         .rpc(MethodName::TurnInterrupt, json!({ "sid": f.sid }), "op_h13")
         .await
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+    assert_eq!(err.code, hub_proto::ErrorCode::CapabilityUnavailable);
     assert_eq!(err.data.unwrap()["hint"], "origin");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(child.try_wait().unwrap().is_none(), "still running");

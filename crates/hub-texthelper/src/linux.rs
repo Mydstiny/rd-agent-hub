@@ -186,8 +186,8 @@ fn find_focused_node(conn: &Connection) -> Option<FocusedNode> {
         if has_state(&states, ATSPI_STATE_FOCUSED) {
             let role: u32 = acc.call("GetRole", &()).unwrap_or(0);
             return Some(FocusedNode {
-                bus_name: bus,
-                path,
+                bus_name: bus.clone(),
+                path: path.clone(),
                 role,
                 states,
             });
