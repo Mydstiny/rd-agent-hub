@@ -1,0 +1,5 @@
+# The schema test compares bytes: keep generated and checked-in text files LF on every platform.
+* text=auto eol=lf
+*.png binary
+*.icns binary
+*.ico binary

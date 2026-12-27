@@ -1,0 +1,20 @@
+# Tested version ranges for each supported local coding agent.
+# Versions outside these ranges are still allowed and only marked `untested = true`.
+
+[codex]
+tested = ">=0.171.0, <0.180.0"
+
+[claude]
+tested = ">=2.1.300, <2.2.0"
+
+[pi]
+tested = ">=1.4.0, <2.0.0"
+
+[agy]
+tested = ">=1.5.0, <2.0.0"
+
+[dsh]
+tested = ">=0.1.2-rc.1, <0.2.0"
+
+[workbuddy]
+tested = ">=2.185.0, <2.190.0"

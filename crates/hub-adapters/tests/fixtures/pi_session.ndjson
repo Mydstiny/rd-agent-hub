@@ -1,0 +1,27 @@
+# Sanitized Pi RPC replay fixture (zero real credentials or PII)
+{"dir":"in","expect":{"type":"get_state"}}
+{"dir":"out","line":{"type":"response","id":"$last_id","command":"get_state","success":true,"data":{"sessionId":"pi_fix_01","model":{"id":"provider/model-a"},"thinkingLevel":"medium"}}}
+{"dir":"in","expect":{"type":"prompt"}}
+{"dir":"out","line":{"type":"response","id":"$last_id","command":"prompt","success":true,"data":{}}}
+{"dir":"out","line":{"type":"agent_start"}}
+{"dir":"out","line":{"type":"entry_appended","entry":{"id":"entry_u_01","type":"message","message":{"role":"user","content":"Format and edit main.rs"}}}}
+{"dir":"out","line":{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Analyzing src/main.rs"}}}
+{"dir":"out","line":{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","content":"Analyzing src/main.rs"}}}
+{"dir":"out","line":{"type":"extension_ui_request","id":"ext_cfm_1","method":"confirm","title":"Run formatter?","message":"Execute rustfmt on crate"}}
+{"dir":"in","expect":{"type":"extension_ui_response","id":"ext_cfm_1","confirmed":true}}
+{"dir":"out","line":{"type":"extension_ui_request","id":"ext_sel_1","method":"select","title":"Pick target","options":["lib","bin"]}}
+{"dir":"in","expect":{"type":"extension_ui_response","id":"ext_sel_1","value":"lib"}}
+{"dir":"out","line":{"type":"tool_execution_start","toolCallId":"tc_edit_1","toolName":"edit","args":{"path":"src/main.rs"}}}
+{"dir":"out","line":{"type":"tool_execution_end","toolCallId":"tc_edit_1","toolName":"edit","isError":false,"result":{"content":[{"type":"text","text":"Applied patch"}]}}}
+{"dir":"out","line":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Updated "}}}
+{"dir":"out","line":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"src/main.rs."}}}
+{"dir":"out","line":{"type":"message_update","assistantMessageEvent":{"type":"text_end","content":"Updated src/main.rs."}}}
+{"dir":"out","line":{"type":"message_end","message":{"role":"assistant","usage":{"input":900,"output":240,"totalTokens":1140,"cost":{"total":0.015}}}}}
+{"dir":"out","line":{"type":"agent_end","messages":[],"willRetry":false}}
+{"dir":"out","line":{"type":"agent_settled","aborted":false}}
+{"dir":"in","expect":{"type":"set_thinking_level"}}
+{"dir":"out","line":{"type":"response","id":"$last_id","command":"set_thinking_level","success":true,"data":{}}}
+{"dir":"in","expect":{"type":"fork","entryId":"entry_u_01"}}
+{"dir":"out","line":{"type":"response","id":"$last_id","command":"fork","success":true,"data":{"text":"Format and edit main.rs","cancelled":false}}}
+{"dir":"in","expect":{"type":"get_state"}}
+{"dir":"out","line":{"type":"response","id":"$last_id","command":"get_state","success":true,"data":{"sessionId":"pi_fix_01_fork","model":{"provider":"anthropic","id":"model-a"},"thinkingLevel":"high"}}}

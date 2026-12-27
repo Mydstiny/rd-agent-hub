@@ -1,0 +1,24 @@
+# Sanitized Claude Code stream-json replay fixture (zero real credentials or PII)
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"ok":true}}}}
+{"dir":"out","line":{"type":"system","subtype":"init","session_id":"cld_fix_01","skills":["rust-review"],"plugins":["git-helper"],"mcp_servers":[{"name":"docs","status":"connected"}],"slash_commands":["compact","clear"]}}
+{"dir":"in","expect":{"type":"user"}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Inspecting module layout"}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_stop","index":0}}}
+{"dir":"out","line":{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_todo_1","name":"TodoWrite","input":{"todos":[{"content":"Review handler","status":"completed"},{"content":"Run cargo test","status":"in_progress"}]}},{"type":"tool_use","id":"tu_bash_1","name":"Bash","input":{"command":"cargo test"}}]}}}
+{"dir":"out","line":{"type":"control_request","request_id":"req_perm_1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"}}}}
+{"dir":"in","expect":{"type":"control_response","response":{"request_id":"req_perm_1","response":{"behavior":"allow"}}}}
+{"dir":"out","line":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_bash_1","content":"ok. 8 passed","is_error":false}]}}}
+{"dir":"out","line":{"type":"control_request","request_id":"req_ask_1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"header":"scope","question":"Apply fix to all crates?","multiSelect":false,"options":[{"label":"Yes","description":"Workspace wide"},{"label":"No","description":"Single crate"}]}]}}}}
+{"dir":"in","expect":{"type":"control_response","response":{"request_id":"req_ask_1","response":{"behavior":"allow"}}}}
+{"dir":"out","line":{"type":"control_request","request_id":"req_plan_1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"## Plan\n1. Refactor handler\n2. Add test"}}}}
+{"dir":"in","expect":{"type":"control_response","response":{"request_id":"req_plan_1","response":{"behavior":"allow"}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text"}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Refactor "}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"complete."}}}}
+{"dir":"out","line":{"type":"stream_event","event":{"type":"content_block_stop","index":1}}}
+{"dir":"out","line":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800000000,"rateLimitType":"five_hour","utilization":0.72}}}
+{"dir":"out","line":{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.042,"usage":{"input_tokens":1500,"cache_read_input_tokens":500,"output_tokens":320}}}
+{"dir":"in","expect":{"type":"control_request","request":{"subtype":"set_permission_mode"}}}
+{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"$last_id","response":{"ok":true}}}}

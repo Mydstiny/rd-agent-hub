@@ -1,0 +1,5 @@
+Write a concise Git commit message for the uncommitted diff below.
+Requirements:
+- First line (subject) must be 72 characters or fewer.
+- Match the style and convention of the repository's recent commits when provided.
+- Output ONLY the commit message text (no code fences, no commentary).

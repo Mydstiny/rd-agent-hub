@@ -1,0 +1,782 @@
+:root {
+  color-scheme: light dark;
+
+  /* Motion tokens (mirrored in lib/motion.ts). Crisp Liquid Glass spring & settle curves. */
+  --dur-instant: 80ms;
+  --dur-quick: 170ms;
+  --dur-std: 240ms;
+  --dur-slow: 340ms;
+  --dur-value: 340ms;
+  --dur-grow: 620ms;
+  --dur-tick: 1000ms;
+  --dur-pulse: 1600ms;
+  --dur-skeleton: 1400ms;
+  --dur-spin: 850ms;
+  --ease-out: cubic-bezier(0.2, 0.85, 0.22, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-std: cubic-bezier(0.4, 0, 0.2, 1);
+  /* Settle curves, critically damped (rd-ui-craft: damping ratio ≥ 0.8, no overshoot on chrome). The names stay
+     for the call sites; ease-out-soft is heydamir's cubic-bezier(.22,1,.36,1). */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring-soft: cubic-bezier(0.25, 1, 0.4, 1);
+  --dur-pane: 380ms;
+  --pane-shift: 16px;
+  --rise: 8px;
+  --press-btn: 0.965;
+  --press-sm: 0.935;
+
+  /* Type scale: 11 / 12 / 13 / 15 / 17 (macOS popover metrics). Nothing below 11px. */
+  --fs-micro: 11px;
+  --fs-caption: 11px;
+  --fs-footnote: 12px;
+  --fs-body: 13px;
+  --fs-callout: 13px;
+  --fs-title: 15px;
+  --fs-headline: 15px;
+  --fs-display: 17px;
+  --fs-sas: 28px;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+
+  /* Radii: 12–20 for surfaces, smaller only for chips inside them. */
+  --radius-shell: 18px;
+  --radius-card: 16px;
+  --radius-md: 12px;
+  --radius-sm: 10px;
+  --radius-xs: 7px;
+  --radius-full: 999px;
+
+  /* Calm near-white surfaces, hairline borders, one accent (sky blue) for primary actions. */
+  --bg: rgba(246, 246, 248, 0.9);
+  --bg-win: rgba(246, 246, 248, 0.94);
+  --bg-solid: #f6f6f8;
+  --card: #ffffff;
+  --card-hover: #ffffff;
+  --card-solid: #ffffff;
+  --surface: rgba(0, 0, 0, 0.045);
+  --surface-hover: rgba(0, 0, 0, 0.075);
+  --seg-track: rgba(0, 0, 0, 0.055);
+  --seg-thumb: #ffffff;
+  --seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+
+  --glass-specular-top: rgba(255, 255, 255, 0.7);
+  --glass-specular-edge: rgba(255, 255, 255, 0.4);
+  --glass-sheen: none;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+  /* Tactile edges (heydamir lips, glisse field rim): solid fills get a bright top and a dark bottom lip, quiet
+     fills a glass rim. Inset shadows, so layout never moves. */
+  --lip-solid: inset 0 1px 0 rgba(255, 255, 255, 0.25), inset 0 -1px 0 rgba(0, 0, 0, 0.15);
+  --lip-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.75), inset 0 -1px 0 rgba(0, 0, 0, 0.035), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+  --drop-solid: 0 3px 10px -3px color-mix(in srgb, var(--accent) 55%, transparent);
+
+  --border: rgba(0, 0, 0, 0.07);
+  --border-strong: rgba(0, 0, 0, 0.13);
+  --shell-ring: rgba(255, 255, 255, 0.6);
+  --shell-outer-ring: rgba(0, 0, 0, 0.1);
+  --divider: rgba(0, 0, 0, 0.065);
+
+  --text-1: #111113;
+  --text-2: #55555c;
+  --text-3: #75757c;
+
+  --hover-overlay: rgba(0, 0, 0, 0.035);
+  --pressed-overlay: rgba(0, 0, 0, 0.065);
+  --select-soft: rgba(0, 0, 0, 0.07);
+  --focus-ring: color-mix(in srgb, var(--accent) 70%, transparent);
+
+  --accent: #00a2f7;
+  --accent-soft: rgba(0, 162, 247, 0.1);
+  --accent-soft-hover: rgba(0, 162, 247, 0.16);
+  --accent-border: rgba(0, 162, 247, 0.3);
+  --on-accent: #ffffff;
+  /* The primary action is the single accent; neutral strong fills use --ink. */
+  --primary-bg: var(--accent);
+  --primary-fg: var(--on-accent);
+  --ink: #111113;
+  --on-ink: #ffffff;
+
+  /* Status: green only means "connected / ready"; red only for errors and destructive actions.
+     Warnings stay neutral (no amber) so the surface remains calm. */
+  --ok: #1f9d57;
+  --ok-soft: rgba(31, 157, 87, 0.1);
+  --on-ok: #ffffff;
+  --warn: var(--text-2);
+  --warn-soft: var(--surface);
+  --err: #e5484d;
+  --err-soft: rgba(229, 72, 77, 0.09);
+  --on-err: #ffffff;
+  --dot-idle: #a1a1a8;
+
+  --scrim: rgba(246, 246, 248, 0.82);
+  --scrim-text: #111113;
+  --shadow-float: 0 8px 24px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  --shadow-qr: 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: rgba(18, 18, 20, 0.9);
+    --bg-win: rgba(18, 18, 20, 0.94);
+    --bg-solid: #121214;
+    --card: rgba(255, 255, 255, 0.055);
+    --card-hover: rgba(255, 255, 255, 0.075);
+    --card-solid: #1e1e21;
+    --surface: rgba(255, 255, 255, 0.07);
+    --surface-hover: rgba(255, 255, 255, 0.11);
+    --seg-track: rgba(255, 255, 255, 0.07);
+    --seg-thumb: #3a3a3f;
+    --seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0.5px 0 rgba(255, 255, 255, 0.1);
+
+    --glass-specular-top: rgba(255, 255, 255, 0.1);
+    --glass-specular-edge: rgba(255, 255, 255, 0.06);
+    --glass-sheen: none;
+    --card-shadow: none;
+    --lip-solid: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+    --lip-quiet: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+    --drop-solid: 0 3px 10px -3px rgba(0, 0, 0, 0.5);
+
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --shell-ring: rgba(255, 255, 255, 0.1);
+    --shell-outer-ring: rgba(0, 0, 0, 0.5);
+    --divider: rgba(255, 255, 255, 0.07);
+
+    --text-1: #f5f5f7;
+    --text-2: #a8a8b0;
+    --text-3: #85858d;
+
+    --hover-overlay: rgba(255, 255, 255, 0.045);
+    --pressed-overlay: rgba(255, 255, 255, 0.08);
+    --select-soft: rgba(255, 255, 255, 0.1);
+
+    --accent: #1aaeff;
+    --accent-soft: rgba(26, 174, 255, 0.14);
+    --accent-soft-hover: rgba(26, 174, 255, 0.22);
+    --accent-border: rgba(26, 174, 255, 0.36);
+    --on-accent: #ffffff;
+    --ink: #f5f5f7;
+    --on-ink: #111113;
+
+    --ok: #34c77b;
+    --ok-soft: rgba(52, 199, 123, 0.14);
+    --on-ok: #04210f;
+    --err: #ff6b6f;
+    --err-soft: rgba(255, 107, 111, 0.13);
+    --on-err: #2b0705;
+    --dot-idle: #6c6c74;
+
+    --scrim: rgba(18, 18, 20, 0.82);
+    --scrim-text: #f5f5f7;
+    --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    --shadow-qr: none;
+  }
+}
+
+/* ── Liquid Glass (macOS 26+): a native NSGlassEffectView sits behind the transparent WebView.
+   The glass provides blur and edge lensing; the web layer adds a calm near-white (near-black)
+   tint on top so text sits on a quiet surface, keeping only a hint of the desktop through. */
+:root[data-material="glass"] {
+  --bg: rgba(248, 248, 250, 0.82);
+  --shell-ring: rgba(255, 255, 255, 0.5);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-material="glass"] {
+    --bg: rgba(20, 20, 22, 0.8);
+    --shell-ring: rgba(255, 255, 255, 0.08);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: 1.45;
+  letter-spacing: -0.003em;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button,
+input {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: none;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-instant) var(--ease-out),
+    border-color var(--dur-instant) var(--ease-out),
+    color var(--dur-instant) var(--ease-out),
+    opacity var(--dur-quick) var(--ease-std),
+    transform var(--dur-quick) var(--ease-out);
+}
+
+/* Press feedback: buttons .97, icon buttons and pills .94. Rows and links never scale. */
+.btn:active:not(:disabled) {
+  transform: scale(var(--press-btn));
+  transition-duration: var(--dur-instant);
+}
+.icon-btn:active:not(:disabled),
+.press-sm:active:not(:disabled) {
+  transform: scale(var(--press-sm));
+  transition-duration: var(--dur-instant);
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* Mouse clicks never leave a ring behind; only keyboard focus shows one. */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+/* Full-bleed rows inside overflow-hidden cards draw the ring inside so it is not clipped. */
+.focus-inset:focus-visible {
+  outline-offset: -2px;
+}
+
+input[type="text"],
+input[type="search"] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Popover shell: a calm near-white (near-black) tint over the native material, with a hairline
+   rim. The native NSGlassEffectView / vibrancy view keeps providing blur and edge lensing. */
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  border-radius: var(--radius-shell);
+  background: var(--bg-solid);
+  box-shadow:
+    inset 0 1px 0 var(--glass-specular-top),
+    inset 0 0 0 1px var(--shell-ring),
+    0 0 0 0.5px var(--shell-outer-ring);
+  overflow: hidden;
+  position: relative;
+  isolation: isolate;
+}
+.shell::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--glass-sheen);
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-platform="mac"] .shell {
+  background: var(--bg);
+}
+/* Glass: the shell is only a faint tint plus a specular rim; the lensing edge is native. */
+:root[data-material="glass"] .shell {
+  background: var(--bg);
+  box-shadow:
+    inset 0 1px 0 var(--glass-specular-top),
+    inset 0 0 0 0.5px var(--shell-ring);
+}
+:root[data-material="glass"] .group-card,
+:root[data-material="glass"] .card,
+:root[data-material="glass"] .hero-card,
+:root[data-material="glass"] .alert-card,
+:root[data-material="glass"] .seg {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-platform="windows"] .shell {
+  background: var(--bg-win);
+}
+
+.shell-stage {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  will-change: transform, opacity;
+}
+
+.content {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: padding-bottom var(--dur-std) var(--ease-out);
+  scrollbar-width: none;
+  /* Soft fades where rows slide under the tab bar and past the bottom edge (no hard cut). */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 20px),
+    transparent 100%
+  );
+}
+.content.has-toast {
+  padding-bottom: 64px;
+}
+
+/* No visible scrollbars anywhere in the popover (trackpad and wheel scrolling still work). */
+*::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+* {
+  scrollbar-width: none;
+}
+
+.tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  animation: rise var(--dur-std) var(--ease-out) both;
+}
+/* Tab switch: the old pane slips 8px against the direction of travel and fades (110ms ease-in),
+   then the new one slides in 16px from the side it came from on a soft spring. --pane-dir is
+   +1 when moving right in the segmented control, -1 when moving left. */
+.pane-host {
+  --pane-dir: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition:
+    opacity 110ms var(--ease-in),
+    transform 110ms var(--ease-in);
+}
+.pane-host.leaving {
+  opacity: 0;
+  transform: translateX(calc(var(--pane-dir) * -8px));
+}
+.pane-host > .tab-pane {
+  animation: paneIn var(--dur-pane) var(--ease-spring-soft) backwards;
+}
+@keyframes paneIn {
+  from {
+    opacity: 0;
+    transform: translateX(calc(var(--pane-dir) * var(--pane-shift)));
+  }
+  40% {
+    opacity: 1;
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+/* Children of a fresh pane arrive in a short cascade (structure first, then detail). */
+.pane-host > .tab-pane > * {
+  animation: rise var(--dur-std) var(--ease-out) backwards;
+}
+.pane-host > .tab-pane > :nth-child(2) {
+  animation-delay: 30ms;
+}
+.pane-host > .tab-pane > :nth-child(3) {
+  animation-delay: 60ms;
+}
+.pane-host > .tab-pane > :nth-child(n + 4) {
+  animation-delay: 90ms;
+}
+
+/* Inset-grouped sections */
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 24px;
+  padding: 0 4px;
+  gap: 8px;
+}
+
+.section-title {
+  font-size: var(--fs-footnote);
+  font-weight: var(--fw-semibold);
+  color: var(--text-2);
+}
+
+/* Cards: quiet solid layer with a hairline border; no blur of their own. */
+.group-card {
+  background: var(--card);
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  transition:
+    border-color var(--dur-quick) var(--ease-out),
+    box-shadow var(--dur-quick) var(--ease-out);
+}
+
+.card {
+  background: var(--card);
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--card-shadow);
+  padding: 12px;
+  transition:
+    border-color var(--dur-quick) var(--ease-out),
+    box-shadow var(--dur-quick) var(--ease-out);
+}
+
+/* Rows inside grouped cards: a soft highlight that fades in rather than snapping. */
+.row-hover {
+  transition: background-color var(--dur-quick) var(--ease-out);
+}
+.row-hover:hover {
+  background: var(--hover-overlay);
+}
+.row-hover:active {
+  background: var(--pressed-overlay);
+  transition-duration: var(--dur-instant);
+}
+
+.group-divider {
+  height: 0.5px;
+  background: var(--divider);
+  margin-left: 12px;
+  margin-right: 12px;
+}
+
+/* Shared buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}
+
+.btn.sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--fs-footnote);
+  border-radius: 8px;
+}
+
+.btn.lg {
+  height: 40px;
+  padding: 0 16px;
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semibold);
+  border-radius: var(--radius-md);
+}
+
+.btn.full {
+  width: 100%;
+}
+
+/* The one accent colour: primary actions only (continue, allow, pair, confirm). */
+.btn.primary,
+.btn.accent {
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: var(--fw-semibold);
+  box-shadow: var(--lip-solid), var(--drop-solid);
+}
+.btn.primary:hover:not(:disabled),
+.btn.accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 90%, #000);
+}
+
+/* Secondary actions stay neutral (former soft-accent buttons included). */
+.btn.accent-soft {
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: var(--lip-quiet);
+}
+.btn.accent-soft:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.btn.ghost {
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: var(--lip-quiet);
+}
+.btn.ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+/* Destructive but not yet confirmed: neutral fill, red label. */
+.btn.danger {
+  background: var(--surface);
+  color: var(--err);
+  box-shadow: var(--lip-quiet);
+}
+.btn.danger:hover:not(:disabled) {
+  background: var(--err-soft);
+}
+
+.btn.danger-solid {
+  background: var(--err);
+  color: var(--on-err);
+  box-shadow: var(--lip-solid);
+}
+.btn.danger-solid:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--err) 90%, var(--text-1));
+}
+
+/* "Done" confirmation fill (e.g. link copied): neutral ink, not green. */
+.btn.ok-solid {
+  background: var(--ink);
+  color: var(--on-ink);
+  box-shadow: var(--lip-solid);
+}
+
+/* Busy button: label fades, a 12px spinner sits in place, width unchanged. */
+.btn.busy {
+  position: relative;
+  pointer-events: none;
+}
+.btn.busy > :not(.btn-spinner) {
+  opacity: 0;
+  transition: opacity 120ms var(--ease-std);
+}
+.btn-spinner {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  animation: spin var(--dur-spin) linear infinite;
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  background: var(--surface);
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-1);
+}
+
+/* Text link actions in section heads: quiet grey text, 24px hit target, no scaling. */
+.link-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  font-size: var(--fs-footnote);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+  padding: 0 8px;
+  border-radius: var(--radius-full);
+  white-space: nowrap;
+}
+.link-action:hover:not(:disabled) {
+  background: var(--hover-overlay);
+  color: var(--text-1);
+}
+
+.text-input {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 0.5px solid var(--border-strong);
+  background: var(--card-solid);
+  color: var(--text-1);
+  font-size: var(--fs-body);
+  outline: none;
+  transition:
+    border-color var(--dur-quick) var(--ease-out),
+    box-shadow var(--dur-quick) var(--ease-out);
+}
+/* One focus indicator only: border + soft ring, no outline on top. */
+.text-input:focus,
+.text-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.text-input.mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-footnote);
+}
+
+/* Utilities */
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--text-2);
+}
+
+.subtle {
+  color: var(--text-3);
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+/* Skeleton: slow opacity breathing between 40% and 70%, never a sweep. */
+.skeleton {
+  background: var(--surface-hover);
+  border-radius: var(--radius-sm);
+  animation: skeletonPulse var(--dur-skeleton) ease-in-out infinite;
+}
+
+/* Animations */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(var(--rise));
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes skeletonPulse {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.7;
+  }
+}
+
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.7);
+  }
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Progress fills grow from zero once, on first appearance; later changes transition. */
+@keyframes growX {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+.spin {
+  animation: spin var(--dur-spin) linear infinite;
+}
+
+/* "Needs you / running" breathing dot. */
+.pulse-loop {
+  animation: pulseDot var(--dur-pulse) ease-in-out infinite;
+}
+
+/* Reduced motion: positional and scale motion become opacity-only, colour/opacity transitions
+   keep a short 120ms, loops stop on a static frame (spec 06 §7.3). */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --rise: 0px;
+    --pane-shift: 0px;
+    --dur-pane: 120ms;
+    --dur-quick: 120ms;
+    --dur-std: 120ms;
+    --dur-slow: 120ms;
+    --dur-value: 120ms;
+    --dur-grow: 0ms;
+    --press-btn: 1;
+    --press-sm: 1;
+  }
+  .spin,
+  .skeleton,
+  .pulse-loop,
+  .btn-spinner {
+    animation: none !important;
+  }
+  .skeleton {
+    opacity: 0.55;
+  }
+}

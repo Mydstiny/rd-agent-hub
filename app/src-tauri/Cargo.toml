@@ -1,0 +1,34 @@
+[package]
+name = "rd-agent-hub-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+dev-echo = ["hub-core/dev-echo"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+dirs = { workspace = true }
+hub-core = { workspace = true }
+hub-proto = { workspace = true }
+qrcode = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rfd = "0.15"
+rustls = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

@@ -1,0 +1,5 @@
+Summarize this coding session for handoff to another coding agent.
+Requirements:
+- Cover: goal, completed work, key decisions, remaining work, and relevant file paths.
+- Keep the summary concise and at most 600 characters.
+- Output ONLY the handoff summary.

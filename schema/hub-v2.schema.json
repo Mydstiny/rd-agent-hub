@@ -1,0 +1,6038 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HubProtocolV2Schema",
+  "description": "Root bundle used for generating the complete JSON Schema.",
+  "type": "object",
+  "required": [
+    "approvalAnswerParams",
+    "approvalPendingEvent",
+    "approvalResolvedEvent",
+    "bgQueueMeta",
+    "bgState",
+    "bgUpdatedEvent",
+    "blobBeginParams",
+    "blobBeginResult",
+    "checkpoint",
+    "checkpointListResult",
+    "checkpointRestoreParams",
+    "checkpointRestoreResult",
+    "clientFrame",
+    "deviceAuthErrorCode",
+    "deviceRenameParams",
+    "deviceRenewParams",
+    "deviceRenewResult",
+    "envState",
+    "envUpdatedEvent",
+    "errorCode",
+    "eventKind",
+    "fsEntry",
+    "fsListParams",
+    "fsListResult",
+    "fsReadParams",
+    "fsReadResult",
+    "fsSearchParams",
+    "fsSearchResult",
+    "gitCommitParams",
+    "gitCommitResult",
+    "gitDiffParams",
+    "gitDiffResult",
+    "gitDraftResult",
+    "gitPrParams",
+    "gitPrResult",
+    "gitState",
+    "gitStateResult",
+    "gitUpdatedEvent",
+    "harnessInfo",
+    "harnessModelsParams",
+    "harnessModelsResult",
+    "harnessSetSourceParams",
+    "harnessSetSourceResult",
+    "harnessUpdatedEvent",
+    "hubHelloParams",
+    "hubHelloResult",
+    "hubInfo",
+    "hubSetCapParams",
+    "hubSetCapResult",
+    "hubStateResult",
+    "hubUpdatedEvent",
+    "item",
+    "itemDeltaEvent",
+    "itemEvent",
+    "itemUpdatedEvent",
+    "methodName",
+    "noticeCode",
+    "opReadParams",
+    "opReadResult",
+    "pairFinishPending",
+    "pairFinishRequest",
+    "pairInvite",
+    "pairRequest",
+    "pairResponse",
+    "pairRevealRequest",
+    "pairRevealResponse",
+    "pairStartRequest",
+    "pairStartResponse",
+    "project",
+    "projectBrowseParams",
+    "projectBrowseResult",
+    "projectListResult",
+    "questionAnswerParams",
+    "queuePromoteParams",
+    "queueRemoveParams",
+    "quota",
+    "quotaReadParams",
+    "quotaReadResult",
+    "quotaUpdatedEvent",
+    "sendInput",
+    "serverFrame",
+    "sessionAgentItemsParams",
+    "sessionAgentItemsResult",
+    "sessionAgentsResult",
+    "sessionArtifactsResult",
+    "sessionBgResult",
+    "sessionBgStopParams",
+    "sessionConfigParams",
+    "sessionConfigPatch",
+    "sessionConfigResult",
+    "sessionCreateParams",
+    "sessionEnvResult",
+    "sessionForkParams",
+    "sessionHandoffParams",
+    "sessionListParams",
+    "sessionListResult",
+    "sessionReadParams",
+    "sessionReadResult",
+    "sessionRemovedEvent",
+    "sessionRenameParams",
+    "sessionSummary",
+    "sessionTakeParams",
+    "sessionUpsertedEvent",
+    "sessionWatchParams",
+    "sidParams",
+    "sidResult",
+    "spectateStateEvent",
+    "stateResult",
+    "textHelperBindParams",
+    "textHelperBindResult",
+    "textHelperReleaseParams",
+    "textHelperSnapshotParams",
+    "textHelperSnapshotResult",
+    "turn",
+    "turnEvent",
+    "turnInterruptParams",
+    "turnInterruptResult",
+    "turnSendParams",
+    "turnSendResult",
+    "usageUpdatedEvent",
+    "worktreeRemoveParams"
+  ],
+  "properties": {
+    "approvalAnswerParams": {
+      "$ref": "#/definitions/ApprovalAnswerParams"
+    },
+    "approvalPendingEvent": {
+      "$ref": "#/definitions/ApprovalPendingEvent"
+    },
+    "approvalResolvedEvent": {
+      "$ref": "#/definitions/ApprovalResolvedEvent"
+    },
+    "bgQueueMeta": {
+      "$ref": "#/definitions/BgQueueMeta"
+    },
+    "bgState": {
+      "$ref": "#/definitions/BgState"
+    },
+    "bgUpdatedEvent": {
+      "$ref": "#/definitions/BgUpdatedEvent"
+    },
+    "blobBeginParams": {
+      "$ref": "#/definitions/BlobBeginParams"
+    },
+    "blobBeginResult": {
+      "$ref": "#/definitions/BlobBeginResult"
+    },
+    "checkpoint": {
+      "$ref": "#/definitions/Checkpoint"
+    },
+    "checkpointListResult": {
+      "$ref": "#/definitions/CheckpointListResult"
+    },
+    "checkpointRestoreParams": {
+      "$ref": "#/definitions/CheckpointRestoreParams"
+    },
+    "checkpointRestoreResult": {
+      "$ref": "#/definitions/CheckpointRestoreResult"
+    },
+    "clientFrame": {
+      "$ref": "#/definitions/ClientFrame"
+    },
+    "deviceAuthErrorCode": {
+      "$ref": "#/definitions/DeviceAuthErrorCode"
+    },
+    "deviceRenameParams": {
+      "$ref": "#/definitions/DeviceRenameParams"
+    },
+    "deviceRenewParams": {
+      "$ref": "#/definitions/DeviceRenewParams"
+    },
+    "deviceRenewResult": {
+      "$ref": "#/definitions/DeviceRenewResult"
+    },
+    "envState": {
+      "$ref": "#/definitions/EnvState"
+    },
+    "envUpdatedEvent": {
+      "$ref": "#/definitions/EnvUpdatedEvent"
+    },
+    "errorCode": {
+      "$ref": "#/definitions/ErrorCode"
+    },
+    "eventKind": {
+      "$ref": "#/definitions/EventKind"
+    },
+    "fsEntry": {
+      "$ref": "#/definitions/FsEntry"
+    },
+    "fsListParams": {
+      "$ref": "#/definitions/FsListParams"
+    },
+    "fsListResult": {
+      "$ref": "#/definitions/FsListResult"
+    },
+    "fsReadParams": {
+      "$ref": "#/definitions/FsReadParams"
+    },
+    "fsReadResult": {
+      "$ref": "#/definitions/FsReadResult"
+    },
+    "fsSearchParams": {
+      "$ref": "#/definitions/FsSearchParams"
+    },
+    "fsSearchResult": {
+      "$ref": "#/definitions/FsSearchResult"
+    },
+    "gitCommitParams": {
+      "$ref": "#/definitions/GitCommitParams"
+    },
+    "gitCommitResult": {
+      "$ref": "#/definitions/GitCommitResult"
+    },
+    "gitDiffParams": {
+      "$ref": "#/definitions/GitDiffParams"
+    },
+    "gitDiffResult": {
+      "$ref": "#/definitions/GitDiffResult"
+    },
+    "gitDraftResult": {
+      "$ref": "#/definitions/GitDraftResult"
+    },
+    "gitPrParams": {
+      "$ref": "#/definitions/GitPrParams"
+    },
+    "gitPrResult": {
+      "$ref": "#/definitions/GitPrResult"
+    },
+    "gitState": {
+      "$ref": "#/definitions/GitState"
+    },
+    "gitStateResult": {
+      "$ref": "#/definitions/GitStateResult"
+    },
+    "gitUpdatedEvent": {
+      "$ref": "#/definitions/GitUpdatedEvent"
+    },
+    "harnessInfo": {
+      "$ref": "#/definitions/HarnessInfo"
+    },
+    "harnessModelsParams": {
+      "$ref": "#/definitions/HarnessModelsParams"
+    },
+    "harnessModelsResult": {
+      "$ref": "#/definitions/HarnessModelsResult"
+    },
+    "harnessSetSourceParams": {
+      "$ref": "#/definitions/HarnessSetSourceParams"
+    },
+    "harnessSetSourceResult": {
+      "$ref": "#/definitions/HarnessSetSourceResult"
+    },
+    "harnessUpdatedEvent": {
+      "$ref": "#/definitions/HarnessUpdatedEvent"
+    },
+    "hubHelloParams": {
+      "$ref": "#/definitions/HubHelloParams"
+    },
+    "hubHelloResult": {
+      "$ref": "#/definitions/HubHelloResult"
+    },
+    "hubInfo": {
+      "$ref": "#/definitions/HubInfo"
+    },
+    "hubSetCapParams": {
+      "$ref": "#/definitions/HubSetCapParams"
+    },
+    "hubSetCapResult": {
+      "$ref": "#/definitions/HubSetCapResult"
+    },
+    "hubStateResult": {
+      "$ref": "#/definitions/HubStateResult"
+    },
+    "hubUpdatedEvent": {
+      "$ref": "#/definitions/HubUpdatedEvent"
+    },
+    "item": {
+      "$ref": "#/definitions/Item"
+    },
+    "itemDeltaEvent": {
+      "$ref": "#/definitions/ItemDeltaEvent"
+    },
+    "itemEvent": {
+      "$ref": "#/definitions/ItemEvent"
+    },
+    "itemUpdatedEvent": {
+      "$ref": "#/definitions/ItemUpdatedEvent"
+    },
+    "methodName": {
+      "$ref": "#/definitions/MethodName"
+    },
+    "noticeCode": {
+      "$ref": "#/definitions/NoticeCode"
+    },
+    "opReadParams": {
+      "$ref": "#/definitions/OpReadParams"
+    },
+    "opReadResult": {
+      "$ref": "#/definitions/OpReadResult"
+    },
+    "pairFinishPending": {
+      "$ref": "#/definitions/PairFinishPendingResponse"
+    },
+    "pairFinishRequest": {
+      "$ref": "#/definitions/PairFinishRequest"
+    },
+    "pairInvite": {
+      "$ref": "#/definitions/PairInvitePayload"
+    },
+    "pairRequest": {
+      "$ref": "#/definitions/PairRequest"
+    },
+    "pairResponse": {
+      "$ref": "#/definitions/PairResponse"
+    },
+    "pairRevealRequest": {
+      "$ref": "#/definitions/PairRevealRequest"
+    },
+    "pairRevealResponse": {
+      "$ref": "#/definitions/PairRevealResponse"
+    },
+    "pairStartRequest": {
+      "$ref": "#/definitions/PairStartRequest"
+    },
+    "pairStartResponse": {
+      "$ref": "#/definitions/PairStartResponse"
+    },
+    "project": {
+      "$ref": "#/definitions/Project"
+    },
+    "projectBrowseParams": {
+      "$ref": "#/definitions/ProjectBrowseParams"
+    },
+    "projectBrowseResult": {
+      "$ref": "#/definitions/ProjectBrowseResult"
+    },
+    "projectListResult": {
+      "$ref": "#/definitions/ProjectListResult"
+    },
+    "questionAnswerParams": {
+      "$ref": "#/definitions/QuestionAnswerParams"
+    },
+    "queuePromoteParams": {
+      "$ref": "#/definitions/QueuePromoteParams"
+    },
+    "queueRemoveParams": {
+      "$ref": "#/definitions/QueueRemoveParams"
+    },
+    "quota": {
+      "$ref": "#/definitions/Quota"
+    },
+    "quotaReadParams": {
+      "$ref": "#/definitions/QuotaReadParams"
+    },
+    "quotaReadResult": {
+      "$ref": "#/definitions/QuotaReadResult"
+    },
+    "quotaUpdatedEvent": {
+      "$ref": "#/definitions/QuotaUpdatedEvent"
+    },
+    "sendInput": {
+      "$ref": "#/definitions/SendInput"
+    },
+    "serverFrame": {
+      "$ref": "#/definitions/ServerFrame"
+    },
+    "sessionAgentItemsParams": {
+      "$ref": "#/definitions/SessionAgentItemsParams"
+    },
+    "sessionAgentItemsResult": {
+      "$ref": "#/definitions/SessionAgentItemsResult"
+    },
+    "sessionAgentsResult": {
+      "$ref": "#/definitions/SessionAgentsResult"
+    },
+    "sessionArtifactsResult": {
+      "$ref": "#/definitions/SessionArtifactsResult"
+    },
+    "sessionBgResult": {
+      "$ref": "#/definitions/SessionBgResult"
+    },
+    "sessionBgStopParams": {
+      "$ref": "#/definitions/SessionBgStopParams"
+    },
+    "sessionConfigParams": {
+      "$ref": "#/definitions/SessionConfigParams"
+    },
+    "sessionConfigPatch": {
+      "$ref": "#/definitions/SessionConfigPatch"
+    },
+    "sessionConfigResult": {
+      "$ref": "#/definitions/SessionConfigResult"
+    },
+    "sessionCreateParams": {
+      "$ref": "#/definitions/SessionCreateParams"
+    },
+    "sessionEnvResult": {
+      "$ref": "#/definitions/SessionEnvResult"
+    },
+    "sessionForkParams": {
+      "$ref": "#/definitions/SessionForkParams"
+    },
+    "sessionHandoffParams": {
+      "$ref": "#/definitions/SessionHandoffParams"
+    },
+    "sessionListParams": {
+      "$ref": "#/definitions/SessionListParams"
+    },
+    "sessionListResult": {
+      "$ref": "#/definitions/SessionListResult"
+    },
+    "sessionReadParams": {
+      "$ref": "#/definitions/SessionReadParams"
+    },
+    "sessionReadResult": {
+      "$ref": "#/definitions/SessionReadResult"
+    },
+    "sessionRemovedEvent": {
+      "$ref": "#/definitions/SessionRemovedEvent"
+    },
+    "sessionRenameParams": {
+      "$ref": "#/definitions/SessionRenameParams"
+    },
+    "sessionSummary": {
+      "$ref": "#/definitions/SessionSummary"
+    },
+    "sessionTakeParams": {
+      "$ref": "#/definitions/SessionTakeParams"
+    },
+    "sessionUpsertedEvent": {
+      "$ref": "#/definitions/SessionUpsertedEvent"
+    },
+    "sessionWatchParams": {
+      "$ref": "#/definitions/SessionWatchParams"
+    },
+    "sidParams": {
+      "$ref": "#/definitions/SidParams"
+    },
+    "sidResult": {
+      "$ref": "#/definitions/SidResult"
+    },
+    "spectateStateEvent": {
+      "$ref": "#/definitions/SpectateStateEvent"
+    },
+    "stateResult": {
+      "$ref": "#/definitions/StateResult"
+    },
+    "textHelperBindParams": {
+      "$ref": "#/definitions/TextHelperBindParams"
+    },
+    "textHelperBindResult": {
+      "$ref": "#/definitions/TextHelperBindResult"
+    },
+    "textHelperReleaseParams": {
+      "$ref": "#/definitions/TextHelperReleaseParams"
+    },
+    "textHelperSnapshotParams": {
+      "$ref": "#/definitions/TextHelperSnapshotParams"
+    },
+    "textHelperSnapshotResult": {
+      "$ref": "#/definitions/TextHelperSnapshotResult"
+    },
+    "turn": {
+      "$ref": "#/definitions/Turn"
+    },
+    "turnEvent": {
+      "$ref": "#/definitions/TurnEvent"
+    },
+    "turnInterruptParams": {
+      "$ref": "#/definitions/TurnInterruptParams"
+    },
+    "turnInterruptResult": {
+      "$ref": "#/definitions/TurnInterruptResult"
+    },
+    "turnSendParams": {
+      "$ref": "#/definitions/TurnSendParams"
+    },
+    "turnSendResult": {
+      "$ref": "#/definitions/TurnSendResult"
+    },
+    "usageUpdatedEvent": {
+      "$ref": "#/definitions/UsageUpdatedEvent"
+    },
+    "worktreeRemoveParams": {
+      "$ref": "#/definitions/WorktreeRemoveParams"
+    }
+  },
+  "definitions": {
+    "ApprovalAnswerParams": {
+      "type": "object",
+      "required": [
+        "approvalId",
+        "decision",
+        "sid"
+      ],
+      "properties": {
+        "approvalId": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/definitions/ApprovalOption"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "extension"
+          ]
+        }
+      ]
+    },
+    "ApprovalKind": {
+      "type": "string",
+      "enum": [
+        "command",
+        "change",
+        "permission",
+        "mcp",
+        "plan"
+      ]
+    },
+    "ApprovalOption": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "allow_turn",
+        "deny"
+      ]
+    },
+    "ApprovalPendingEvent": {
+      "type": "object",
+      "required": [
+        "item",
+        "sid",
+        "title"
+      ],
+      "properties": {
+        "item": {
+          "$ref": "#/definitions/Item"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalResolvedEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "sid",
+        "state"
+      ],
+      "properties": {
+        "by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/PendingResolutionKind"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "allowed",
+        "allowed_turn",
+        "denied",
+        "expired",
+        "cancelled"
+      ]
+    },
+    "ArtifactKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "document",
+        "walkthrough",
+        "file"
+      ]
+    },
+    "BgGoal": {
+      "type": "object",
+      "required": [
+        "id",
+        "state",
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "BgQueueItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "text",
+        "ts"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "BgQueueMeta": {
+      "description": "Extra facts about a Hub-queued message, keyed by queue id. Hubs with `HubFeatures.queueDispatchState` add them to the serialized `bg` object as `bg.queueMeta` (engine-native queue entries have none).",
+      "type": "object",
+      "required": [
+        "attachments",
+        "comments",
+        "id",
+        "refs",
+        "state"
+      ],
+      "properties": {
+        "attachments": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "comments": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "error": {
+          "description": "Error code of the last failed hand-over.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "op": {
+          "description": "`TurnSendParams.clientOp` of the send that queued it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "state": {
+          "$ref": "#/definitions/QueueItemState"
+        }
+      }
+    },
+    "BgSchedule": {
+      "type": "object",
+      "required": [
+        "id",
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "next": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "BgState": {
+      "type": "object",
+      "required": [
+        "goals",
+        "queue",
+        "schedules",
+        "terminals"
+      ],
+      "properties": {
+        "goals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BgGoal"
+          }
+        },
+        "queue": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BgQueueItem"
+          }
+        },
+        "schedules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BgSchedule"
+          }
+        },
+        "terminals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BgTerminal"
+          }
+        }
+      }
+    },
+    "BgTerminal": {
+      "type": "object",
+      "required": [
+        "command",
+        "cwd",
+        "id",
+        "startedAt"
+      ],
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "BgUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "bg"
+      ],
+      "properties": {
+        "bg": {
+          "$ref": "#/definitions/BgState"
+        }
+      }
+    },
+    "BlobBeginParams": {
+      "type": "object",
+      "required": [
+        "mime",
+        "name",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "BlobBeginResult": {
+      "type": "object",
+      "required": [
+        "uploadId"
+      ],
+      "properties": {
+        "uploadId": {
+          "type": "string"
+        }
+      }
+    },
+    "BlobRef": {
+      "type": "object",
+      "required": [
+        "id",
+        "mime",
+        "size"
+      ],
+      "properties": {
+        "height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "id": {
+          "type": "string"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "Capabilities": {
+      "type": "object",
+      "required": [
+        "approvals",
+        "background",
+        "compact",
+        "computer",
+        "env",
+        "fast",
+        "files",
+        "fork",
+        "images",
+        "interrupt",
+        "modeSwitch",
+        "modes",
+        "nativeQueue",
+        "plan",
+        "questions",
+        "quotaWindows",
+        "reasons",
+        "rename",
+        "rewindConversation",
+        "spectate",
+        "steer",
+        "streaming",
+        "subagents",
+        "todo",
+        "usage"
+      ],
+      "properties": {
+        "approvals": {
+          "$ref": "#/definitions/ApprovalCap"
+        },
+        "background": {
+          "$ref": "#/definitions/ReadCap"
+        },
+        "compact": {
+          "type": "boolean"
+        },
+        "computer": {
+          "$ref": "#/definitions/ComputerCap"
+        },
+        "env": {
+          "$ref": "#/definitions/EnvCapabilities"
+        },
+        "fast": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "boolean"
+        },
+        "fork": {
+          "type": "boolean"
+        },
+        "images": {
+          "$ref": "#/definitions/ImageCap"
+        },
+        "interrupt": {
+          "type": "boolean"
+        },
+        "modeSwitch": {
+          "type": "boolean"
+        },
+        "modes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModeInfo"
+          }
+        },
+        "nativeQueue": {
+          "$ref": "#/definitions/NativeQueueCap"
+        },
+        "plan": {
+          "type": "boolean"
+        },
+        "questions": {
+          "$ref": "#/definitions/ApprovalCap"
+        },
+        "quotaWindows": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "rename": {
+          "type": "boolean"
+        },
+        "rewindConversation": {
+          "$ref": "#/definitions/RewindCap"
+        },
+        "spectate": {
+          "type": "boolean"
+        },
+        "steer": {
+          "type": "boolean"
+        },
+        "streaming": {
+          "$ref": "#/definitions/StreamingCap"
+        },
+        "subagents": {
+          "$ref": "#/definitions/ReadCap"
+        },
+        "todo": {
+          "type": "boolean"
+        },
+        "usage": {
+          "$ref": "#/definitions/UsageCap"
+        }
+      }
+    },
+    "ChangeOp": {
+      "type": "string",
+      "enum": [
+        "modify",
+        "create",
+        "delete",
+        "rename"
+      ]
+    },
+    "Checkpoint": {
+      "type": "object",
+      "required": [
+        "conversation",
+        "files",
+        "id",
+        "index",
+        "label",
+        "ts",
+        "turn"
+      ],
+      "properties": {
+        "conversation": {
+          "$ref": "#/definitions/RewindCap"
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "id": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "label": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "turn": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckpointListResult": {
+      "type": "object",
+      "required": [
+        "checkpoints"
+      ],
+      "properties": {
+        "checkpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Checkpoint"
+          }
+        }
+      }
+    },
+    "CheckpointRestoreParams": {
+      "type": "object",
+      "required": [
+        "code",
+        "conversation",
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "code": {
+          "type": "boolean"
+        },
+        "conversation": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckpointRestoreResult": {
+      "type": "object",
+      "required": [
+        "restored",
+        "safety"
+      ],
+      "properties": {
+        "restored": {
+          "$ref": "#/definitions/CheckpointRestoredDetail"
+        },
+        "safety": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckpointRestoredDetail": {
+      "type": "object",
+      "required": [
+        "code",
+        "conversation"
+      ],
+      "properties": {
+        "code": {
+          "type": "boolean"
+        },
+        "conversation": true,
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ClientFrame": {
+      "type": "object",
+      "required": [
+        "id",
+        "m",
+        "p",
+        "t"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "m": {
+          "$ref": "#/definitions/MethodName"
+        },
+        "op": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "p": true,
+        "t": {
+          "$ref": "#/definitions/RequestTag"
+        }
+      }
+    },
+    "CommentSide": {
+      "type": "string",
+      "enum": [
+        "new",
+        "old"
+      ]
+    },
+    "ComputerCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "actions"
+          ]
+        }
+      ]
+    },
+    "ConnectionScope": {
+      "type": "string",
+      "enum": [
+        "full",
+        "texthelper"
+      ]
+    },
+    "DeviceAuthErrorCode": {
+      "description": "Device authentication failure codes returned in HTTP 401 bodies (03-hub.md section 6).",
+      "type": "string",
+      "enum": [
+        "DEVICE_UNKNOWN",
+        "DEVICE_REVOKED",
+        "DEVICE_EXPIRED"
+      ]
+    },
+    "DeviceKind": {
+      "type": "string",
+      "enum": [
+        "phone",
+        "tablet",
+        "pc"
+      ]
+    },
+    "DeviceRenameParams": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "DeviceRenewParams": {
+      "type": "object",
+      "required": [
+        "csr"
+      ],
+      "properties": {
+        "csr": {
+          "type": "string"
+        }
+      }
+    },
+    "DeviceRenewResult": {
+      "type": "object",
+      "required": [
+        "certificate"
+      ],
+      "properties": {
+        "certificate": {
+          "type": "string"
+        }
+      }
+    },
+    "DeviceRole": {
+      "type": "string",
+      "enum": [
+        "operator",
+        "viewer"
+      ]
+    },
+    "DiffScope": {
+      "type": "string",
+      "enum": [
+        "turn",
+        "uncommitted",
+        "branch"
+      ]
+    },
+    "EnvCapabilities": {
+      "type": "object",
+      "required": [
+        "commands",
+        "mcp",
+        "plugins",
+        "skills"
+      ],
+      "properties": {
+        "commands": {
+          "type": "boolean"
+        },
+        "mcp": {
+          "type": "boolean"
+        },
+        "plugins": {
+          "type": "boolean"
+        },
+        "skills": {
+          "type": "boolean"
+        }
+      }
+    },
+    "EnvCommand": {
+      "type": "object",
+      "required": [
+        "name",
+        "source"
+      ],
+      "properties": {
+        "desc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/EnvCommandSource"
+        }
+      }
+    },
+    "EnvCommandSource": {
+      "type": "string",
+      "enum": [
+        "builtin",
+        "skill",
+        "prompt",
+        "extension"
+      ]
+    },
+    "EnvMcp": {
+      "type": "object",
+      "required": [
+        "name",
+        "state"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/EnvMcpState"
+        },
+        "tools": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "EnvMcpState": {
+      "type": "string",
+      "enum": [
+        "connected",
+        "needs_auth",
+        "failed",
+        "disabled"
+      ]
+    },
+    "EnvPlugin": {
+      "type": "object",
+      "required": [
+        "name",
+        "state"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "EnvSkill": {
+      "type": "object",
+      "required": [
+        "name",
+        "source"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      }
+    },
+    "EnvState": {
+      "type": "object",
+      "required": [
+        "commands",
+        "mcp",
+        "plugins",
+        "skills"
+      ],
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EnvCommand"
+          }
+        },
+        "mcp": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EnvMcp"
+          }
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EnvPlugin"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EnvSkill"
+          }
+        }
+      }
+    },
+    "EnvUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "env"
+      ],
+      "properties": {
+        "env": {
+          "$ref": "#/definitions/EnvState"
+        }
+      }
+    },
+    "ErrorBody": {
+      "type": "object",
+      "required": [
+        "code",
+        "msg"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/ErrorCode"
+        },
+        "data": true,
+        "msg": {
+          "type": "string"
+        }
+      }
+    },
+    "ErrorCode": {
+      "description": "Protocol error codes (02-protocol.md section 11).",
+      "type": "string",
+      "enum": [
+        "HELLO_REQUIRED",
+        "PROTOCOL_UNSUPPORTED",
+        "BAD_REQUEST",
+        "FORBIDDEN",
+        "CAP_EXCEEDED",
+        "NOT_FOUND",
+        "PATH_OUTSIDE_ROOT",
+        "HARNESS_MISSING",
+        "HARNESS_NOT_READY",
+        "HARNESS_NOT_LOGGED_IN",
+        "HARNESS_SPAWN_FAILED",
+        "HARNESS_CRASHED",
+        "HARNESS_PROTOCOL_ERROR",
+        "CAPABILITY_UNAVAILABLE",
+        "SESSION_BUSY",
+        "SESSION_BUSY_ELSEWHERE",
+        "SESSION_NOT_MANAGED",
+        "ALREADY_RESOLVED",
+        "EXPIRED",
+        "OP_CONFLICT",
+        "TOO_MANY_REQUESTS",
+        "TOO_MANY_SESSIONS",
+        "NOT_A_REPO",
+        "GIT_FAILED",
+        "WORKTREE_DIRTY",
+        "PUSH_REJECTED",
+        "NO_REMOTE",
+        "CHECKPOINT_UNAVAILABLE",
+        "FILE_TOO_LARGE",
+        "FILE_NOT_PREVIEWABLE",
+        "BLOB_REJECTED",
+        "USAGE_LIMITED",
+        "PAIR_BUSY",
+        "PAIR_EXPIRED",
+        "PAIR_DENIED",
+        "PAIR_DISABLED",
+        "PAIR_COMMIT_MISMATCH",
+        "PAIR_CODE_INVALID",
+        "PAIR_LIMIT",
+        "MODULE_DISABLED",
+        "SCOPE_FORBIDDEN",
+        "TEXT_BINDING_PENDING",
+        "CAPTURE_BINDING_MISMATCH",
+        "LEASE_EXPIRED",
+        "LEASE_LIMIT",
+        "INTERNAL"
+      ]
+    },
+    "EventKind": {
+      "description": "Event kinds pushed on the primary WebSocket channel (02-protocol.md section 10).",
+      "type": "string",
+      "enum": [
+        "session.upserted",
+        "session.removed",
+        "approval.pending",
+        "approval.resolved",
+        "quota.updated",
+        "harness.updated",
+        "hub.updated",
+        "device.revoked",
+        "sync.reset",
+        "turn.started",
+        "turn.completed",
+        "item.started",
+        "item.completed",
+        "item.updated",
+        "item.delta",
+        "usage.updated",
+        "git.updated",
+        "bg.updated",
+        "env.updated",
+        "spectate.state"
+      ]
+    },
+    "EventTag": {
+      "type": "string",
+      "enum": [
+        "ev"
+      ]
+    },
+    "FsEntry": {
+      "type": "object",
+      "required": [
+        "dir",
+        "name"
+      ],
+      "properties": {
+        "changed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dir": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "FsListParams": {
+      "type": "object",
+      "required": [
+        "path",
+        "projectId"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FsListResult": {
+      "type": "object",
+      "required": [
+        "entries"
+      ],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FsEntry"
+          }
+        }
+      }
+    },
+    "FsReadParams": {
+      "type": "object",
+      "required": [
+        "path",
+        "projectId"
+      ],
+      "properties": {
+        "maxBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "path": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FsReadResult": {
+      "type": "object",
+      "required": [
+        "truncated"
+      ],
+      "properties": {
+        "blob": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lang": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FsSearchParams": {
+      "type": "object",
+      "required": [
+        "projectId",
+        "query"
+      ],
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "sid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "FsSearchResult": {
+      "type": "object",
+      "required": [
+        "paths"
+      ],
+      "properties": {
+        "partial": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "GitCommitParams": {
+      "type": "object",
+      "required": [
+        "message",
+        "sid"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "GitCommitResult": {
+      "type": "object",
+      "required": [
+        "commit",
+        "git"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "git": {
+          "$ref": "#/definitions/GitState"
+        }
+      }
+    },
+    "GitDiffFile": {
+      "type": "object",
+      "required": [
+        "added",
+        "binary",
+        "op",
+        "path",
+        "removed"
+      ],
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "binary": {
+          "type": "boolean"
+        },
+        "op": {
+          "type": "string"
+        },
+        "patch": {
+          "description": "Inline unified patch text (only with `allPatches: true`; absent for binary files).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "patchOmitted": {
+          "description": "`true` when the patch was left out because the response patch budget ran out or the single file was too large (only with `allPatches: true`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GitDiffParams": {
+      "type": "object",
+      "required": [
+        "scope",
+        "sid"
+      ],
+      "properties": {
+        "allPatches": {
+          "description": "When `true` and `path` is absent, every text file in `files` carries its unified `-U3` patch inline (`GitDiffFile.patch`) so clients need a single round trip. Patches share a total budget of [`crate::MAX_ALL_PATCHES_BYTES`]; files beyond it keep their stats, get `patchOmitted: true`, and the result reports `truncated: true`. Ignored when `path` is set.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/definitions/DiffScope"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "GitDiffResult": {
+      "type": "object",
+      "required": [
+        "files",
+        "truncated"
+      ],
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GitDiffFile"
+          }
+        },
+        "patch": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "description": "Single-path mode: the patch blob was cut at 2 MiB. `allPatches` mode: at least one patch was omitted for budget, or the untracked file list was capped (see `untrackedTotal`).",
+          "type": "boolean"
+        },
+        "untrackedTotal": {
+          "description": "Total number of untracked files when the listed untracked files were capped at [`crate::MAX_UNTRACKED_LISTED`]; absent when every untracked file is listed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GitDraftResult": {
+      "type": "object",
+      "required": [
+        "message"
+      ],
+      "properties": {
+        "fallback": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "GitFile": {
+      "type": "object",
+      "required": [
+        "added",
+        "op",
+        "path",
+        "removed",
+        "staged"
+      ],
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "op": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "staged": {
+          "type": "boolean"
+        }
+      }
+    },
+    "GitPr": {
+      "type": "object",
+      "required": [
+        "number",
+        "state",
+        "title",
+        "url"
+      ],
+      "properties": {
+        "checks": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "state": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "GitPrParams": {
+      "type": "object",
+      "required": [
+        "sid",
+        "title"
+      ],
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "GitPrResult": {
+      "type": "object",
+      "properties": {
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitPr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "GitState": {
+      "type": "object",
+      "required": [
+        "ahead",
+        "behind",
+        "branch",
+        "files"
+      ],
+      "properties": {
+        "ahead": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "behind": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "branch": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GitFile"
+          }
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitPr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "description": "`true` when `files` lists only the first [`crate::MAX_UNTRACKED_LISTED`] untracked files.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "untrackedTotal": {
+          "description": "Total number of untracked files when the untracked listing was capped.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitWorktree"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "GitStateResult": {
+      "type": "object",
+      "required": [
+        "git"
+      ],
+      "properties": {
+        "git": {
+          "$ref": "#/definitions/GitState"
+        }
+      }
+    },
+    "GitUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "git"
+      ],
+      "properties": {
+        "git": {
+          "$ref": "#/definitions/GitState"
+        }
+      }
+    },
+    "GitWorktree": {
+      "type": "object",
+      "required": [
+        "managed",
+        "path"
+      ],
+      "properties": {
+        "managed": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      }
+    },
+    "HandoffCarry": {
+      "type": "object",
+      "required": [
+        "summary",
+        "todos",
+        "worktree"
+      ],
+      "properties": {
+        "summary": {
+          "type": "boolean"
+        },
+        "todos": {
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "boolean"
+        }
+      }
+    },
+    "HarnessApp": {
+      "description": "One of the apps an engine comes as: its command line tool, or its desktop app.",
+      "type": "string",
+      "enum": [
+        "cli",
+        "desktop"
+      ]
+    },
+    "HarnessError": {
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/HarnessErrorCode"
+        }
+      }
+    },
+    "HarnessErrorCode": {
+      "type": "string",
+      "enum": [
+        "HARNESS_NOT_LOGGED_IN",
+        "HARNESS_SPAWN_FAILED",
+        "HARNESS_CRASHED",
+        "HARNESS_PROTOCOL_ERROR"
+      ]
+    },
+    "HarnessId": {
+      "description": "Harness identifiers (02-protocol.md section 7). `echo` is only emitted by dev builds with `dev-echo` enabled and only shown in HarmonyOS Debug builds.",
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude",
+        "pi",
+        "agy",
+        "dsh",
+        "workbuddy",
+        "echo"
+      ]
+    },
+    "HarnessInfo": {
+      "type": "object",
+      "required": [
+        "caps",
+        "enabled",
+        "id",
+        "installed",
+        "state"
+      ],
+      "properties": {
+        "apps": {
+          "description": "Which of the engine's apps are on this computer. Older Hubs omit it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessApp"
+          }
+        },
+        "caps": {
+          "$ref": "#/definitions/Capabilities"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "models": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ModelInfo"
+          }
+        },
+        "source": {
+          "description": "Whose conversations are listed, and whose program is preferred (`harness.setSource`).",
+          "default": "both",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HarnessSource"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/HarnessState"
+        },
+        "untested": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "HarnessModelsParams": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "HarnessModelsResult": {
+      "type": "object",
+      "required": [
+        "models"
+      ],
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelInfo"
+          }
+        }
+      }
+    },
+    "HarnessSetSourceParams": {
+      "description": "`harness.setSource`: whose conversations of an engine are listed on this computer.",
+      "type": "object",
+      "required": [
+        "harness",
+        "source"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "source": {
+          "$ref": "#/definitions/HarnessSource"
+        }
+      }
+    },
+    "HarnessSetSourceResult": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessInfo"
+        }
+      }
+    },
+    "HarnessSource": {
+      "type": "string",
+      "enum": [
+        "both",
+        "cli",
+        "desktop"
+      ]
+    },
+    "HarnessState": {
+      "type": "string",
+      "enum": [
+        "ready",
+        "starting",
+        "error",
+        "missing"
+      ]
+    },
+    "HarnessUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessInfo"
+        }
+      }
+    },
+    "HelloClientInfo": {
+      "type": "object",
+      "required": [
+        "app",
+        "device",
+        "locale",
+        "version"
+      ],
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "HelloDeviceSummary": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "role"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/DeviceRole"
+        }
+      }
+    },
+    "HelloResumeReq": {
+      "type": "object",
+      "required": [
+        "seq"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "HelloResumeResult": {
+      "type": "object",
+      "required": [
+        "ok"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    },
+    "HostOs": {
+      "type": "string",
+      "enum": [
+        "mac",
+        "win",
+        "linux"
+      ]
+    },
+    "HubDefaults": {
+      "type": "object",
+      "required": [
+        "mode",
+        "worktree"
+      ],
+      "properties": {
+        "mode": {
+          "$ref": "#/definitions/NormMode"
+        },
+        "worktree": {
+          "type": "boolean"
+        }
+      }
+    },
+    "HubFeatures": {
+      "type": "object",
+      "required": [
+        "gh",
+        "textHelper"
+      ],
+      "properties": {
+        "gh": {
+          "type": "boolean"
+        },
+        "harnessSource": {
+          "description": "`harness.setSource` and `session.openInApp` are available.",
+          "default": false,
+          "type": "boolean"
+        },
+        "interruptByTurn": {
+          "description": "`turn.interrupt` takes the expected `turn` and answers with `TurnInterruptResult`; it fails with `CAPABILITY_UNAVAILABLE` instead of claiming a stop it cannot deliver.",
+          "default": false,
+          "type": "boolean"
+        },
+        "queueDispatchState": {
+          "description": "The Hub tracks dispatch state of its queue (`bg.queueMeta`: queued, dispatching, failed, unknown) and keeps a message until the engine accepted it.",
+          "default": false,
+          "type": "boolean"
+        },
+        "queuePromote": {
+          "description": "`queue.promote` is available: 「立即发送」 sends a queued message under its own id with its attachments, refs and comments. Older Hubs omit the field (= false).",
+          "default": false,
+          "type": "boolean"
+        },
+        "textHelper": {
+          "type": "boolean"
+        }
+      }
+    },
+    "HubHelloParams": {
+      "type": "object",
+      "required": [
+        "client",
+        "protocol"
+      ],
+      "properties": {
+        "client": {
+          "$ref": "#/definitions/HelloClientInfo"
+        },
+        "protocol": {
+          "$ref": "#/definitions/ProtocolRange"
+        },
+        "resume": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HelloResumeReq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConnectionScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "HubHelloResult": {
+      "type": "object",
+      "required": [
+        "device",
+        "harnesses",
+        "hub",
+        "protocol",
+        "quotas",
+        "resume",
+        "seq"
+      ],
+      "properties": {
+        "device": {
+          "$ref": "#/definitions/HelloDeviceSummary"
+        },
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessInfo"
+          }
+        },
+        "hub": {
+          "$ref": "#/definitions/HubInfo"
+        },
+        "protocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "quotas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Quota"
+          }
+        },
+        "resume": {
+          "$ref": "#/definitions/HelloResumeResult"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "HubInfo": {
+      "type": "object",
+      "required": [
+        "addresses",
+        "cap",
+        "defaults",
+        "features",
+        "instance",
+        "name",
+        "os",
+        "protocol",
+        "queueMode",
+        "roots",
+        "version"
+      ],
+      "properties": {
+        "addresses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PairAddress"
+          }
+        },
+        "cap": {
+          "$ref": "#/definitions/NormMode"
+        },
+        "defaults": {
+          "$ref": "#/definitions/HubDefaults"
+        },
+        "features": {
+          "$ref": "#/definitions/HubFeatures"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "os": {
+          "$ref": "#/definitions/HostOs"
+        },
+        "protocol": {
+          "$ref": "#/definitions/ProtocolRange"
+        },
+        "queueMode": {
+          "$ref": "#/definitions/QueueMode"
+        },
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "HubSetCapParams": {
+      "description": "`hub.setCap` params: the new global permission cap for the computer (persisted to `config.toml`, broadcast as `hub.updated` with `HubInfo.cap`).",
+      "type": "object",
+      "required": [
+        "cap"
+      ],
+      "properties": {
+        "cap": {
+          "$ref": "#/definitions/NormMode"
+        }
+      }
+    },
+    "HubSetCapResult": {
+      "type": "object",
+      "required": [
+        "cap",
+        "previous"
+      ],
+      "properties": {
+        "cap": {
+          "description": "The cap now in force.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NormMode"
+            }
+          ]
+        },
+        "previous": {
+          "description": "The cap before this call (equal to `cap` when nothing changed).",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NormMode"
+            }
+          ]
+        }
+      }
+    },
+    "HubStateResult": {
+      "type": "object",
+      "required": [
+        "harnesses",
+        "hub",
+        "quotas"
+      ],
+      "properties": {
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessInfo"
+          }
+        },
+        "hub": {
+          "$ref": "#/definitions/HubInfo"
+        },
+        "quotas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Quota"
+          }
+        }
+      }
+    },
+    "HubUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "hub"
+      ],
+      "properties": {
+        "hub": {
+          "$ref": "#/definitions/HubInfo"
+        }
+      }
+    },
+    "ImageCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "route"
+          ]
+        }
+      ]
+    },
+    "InlineComment": {
+      "type": "object",
+      "required": [
+        "line",
+        "path",
+        "side",
+        "text"
+      ],
+      "properties": {
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "path": {
+          "type": "string"
+        },
+        "side": {
+          "$ref": "#/definitions/CommentSide"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "InterruptState": {
+      "oneOf": [
+        {
+          "description": "The engine was asked to stop. The real outcome is the turn's terminal status (`turn.completed`), or the session leaving `external` for a desktop session.",
+          "type": "string",
+          "enum": [
+            "requested"
+          ]
+        },
+        {
+          "description": "The targeted turn was already over (or another turn is running now); nothing was sent.",
+          "type": "string",
+          "enum": [
+            "ended"
+          ]
+        }
+      ]
+    },
+    "Item": {
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "attachments",
+            "kind",
+            "refs",
+            "text",
+            "via"
+          ],
+          "properties": {
+            "attachments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/BlobRef"
+              }
+            },
+            "device": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "user"
+              ]
+            },
+            "refs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "text": {
+              "type": "string"
+            },
+            "via": {
+              "$ref": "#/definitions/UserVia"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "text"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "assistant"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "text"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "reasoning"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "category",
+            "kind",
+            "name",
+            "target",
+            "verbKey"
+          ],
+          "properties": {
+            "category": {
+              "$ref": "#/definitions/ToolCategory"
+            },
+            "images": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/BlobRef"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "tool"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "output": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ToolOutput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "stats": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ToolStats"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "type": "string"
+            },
+            "verbKey": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "added",
+            "kind",
+            "op",
+            "path",
+            "removed"
+          ],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "change"
+              ]
+            },
+            "op": {
+              "$ref": "#/definitions/ChangeOp"
+            },
+            "path": {
+              "type": "string"
+            },
+            "removed": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "markdown",
+            "state"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "plan"
+              ]
+            },
+            "markdown": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/definitions/PlanState"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "items",
+            "kind"
+          ],
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/TodoEntry"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "todo"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "agentId",
+            "kind",
+            "name",
+            "startedAt",
+            "state",
+            "tools"
+          ],
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "endedAt": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "subagent"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "startedAt": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "state": {
+              "$ref": "#/definitions/SubagentState"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tools": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "akind",
+            "approvalId",
+            "body",
+            "kind",
+            "options",
+            "state",
+            "title"
+          ],
+          "properties": {
+            "akind": {
+              "$ref": "#/definitions/ApprovalKind"
+            },
+            "approvalId": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "approval"
+              ]
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ApprovalOption"
+              }
+            },
+            "preview": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BlobRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "$ref": "#/definitions/ApprovalState"
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "questionId",
+            "questions",
+            "state"
+          ],
+          "properties": {
+            "answers": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": {
+                "$ref": "#/definitions/QuestionAnswer"
+              }
+            },
+            "by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "question"
+              ]
+            },
+            "questionId": {
+              "type": "string"
+            },
+            "questions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/QuestionPrompt"
+              }
+            },
+            "state": {
+              "$ref": "#/definitions/QuestionState"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "akind",
+            "artifactId",
+            "kind",
+            "title"
+          ],
+          "properties": {
+            "akind": {
+              "$ref": "#/definitions/ArtifactKind"
+            },
+            "artifactId": {
+              "type": "string"
+            },
+            "blob": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BlobRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "artifact"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "code",
+            "kind",
+            "level"
+          ],
+          "properties": {
+            "code": {
+              "$ref": "#/definitions/NoticeCode"
+            },
+            "data": true,
+            "kind": {
+              "type": "string",
+              "enum": [
+                "notice"
+              ]
+            },
+            "level": {
+              "$ref": "#/definitions/NoticeLevel"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "cpId",
+            "kind"
+          ],
+          "properties": {
+            "cpId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "checkpoint"
+              ]
+            }
+          }
+        }
+      ],
+      "required": [
+        "id",
+        "seq",
+        "status",
+        "ts",
+        "turn"
+      ],
+      "properties": {
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status": {
+          "$ref": "#/definitions/ItemStatus"
+        },
+        "ts": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "turn": {
+          "type": "string"
+        }
+      }
+    },
+    "ItemDeltaEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "off",
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "off": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "ItemEvent": {
+      "type": "object",
+      "required": [
+        "item"
+      ],
+      "properties": {
+        "item": {
+          "$ref": "#/definitions/Item"
+        }
+      }
+    },
+    "ItemStatus": {
+      "type": "string",
+      "enum": [
+        "running",
+        "done",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "ItemUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "patch"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "patch": true
+      }
+    },
+    "MethodName": {
+      "description": "All RPC method names defined in Hub Protocol v2 (02-protocol.md section 8).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "hub.hello",
+            "blob.begin",
+            "hub.state",
+            "hub.setCap",
+            "harness.setSource",
+            "session.openInApp",
+            "op.read",
+            "device.renew",
+            "device.rename",
+            "harness.models",
+            "quota.read",
+            "project.list",
+            "project.browse",
+            "fs.list",
+            "fs.read",
+            "fs.search",
+            "session.list",
+            "session.read",
+            "session.watch",
+            "session.create",
+            "session.take",
+            "session.release",
+            "session.rename",
+            "session.archive",
+            "session.unarchive",
+            "session.fork",
+            "session.compact",
+            "session.config",
+            "session.handoff",
+            "session.agents",
+            "session.agentItems",
+            "session.artifacts",
+            "session.bg",
+            "session.bgStop",
+            "session.env",
+            "turn.send",
+            "turn.interrupt",
+            "queue.remove",
+            "approval.answer",
+            "question.answer",
+            "git.state",
+            "git.diff",
+            "git.draft",
+            "git.commit",
+            "git.push",
+            "git.pr",
+            "worktree.remove",
+            "checkpoint.list",
+            "checkpoint.restore",
+            "texthelper.bind",
+            "texthelper.snapshot",
+            "texthelper.release"
+          ]
+        },
+        {
+          "description": "Sends one Hub-queued message now under its original queue id, with its attachments, refs and comments. Optional: only Hubs whose `HubFeatures.queuePromote` is true accept it.",
+          "type": "string",
+          "enum": [
+            "queue.promote"
+          ]
+        }
+      ]
+    },
+    "ModeInfo": {
+      "type": "object",
+      "required": [
+        "id",
+        "labelKey",
+        "norm",
+        "rank"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "labelKey": {
+          "type": "string"
+        },
+        "norm": {
+          "$ref": "#/definitions/NormMode"
+        },
+        "rank": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ModelInfo": {
+      "type": "object",
+      "required": [
+        "efforts",
+        "id",
+        "label"
+      ],
+      "properties": {
+        "defaultEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "efforts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fast": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "images": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "NativeQueueCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "clear_only"
+          ]
+        }
+      ]
+    },
+    "NormMode": {
+      "type": "string",
+      "enum": [
+        "native",
+        "read_only",
+        "ask",
+        "auto_edit",
+        "plan",
+        "full",
+        "other"
+      ]
+    },
+    "NoticeCode": {
+      "description": "NoticeItem.code values (02-protocol.md line 317).",
+      "type": "string",
+      "enum": [
+        "compacted",
+        "interrupted",
+        "interrupt_timeout",
+        "usage_limited",
+        "model_rerouted",
+        "handoff_from",
+        "handoff_to",
+        "rewound",
+        "external_started",
+        "external_finished",
+        "harness_restarted",
+        "review_started",
+        "review_finished",
+        "harness_error"
+      ]
+    },
+    "NoticeLevel": {
+      "type": "string",
+      "enum": [
+        "info",
+        "warn",
+        "error"
+      ]
+    },
+    "OpReadParams": {
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "type": "string"
+        }
+      }
+    },
+    "OpReadResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ErrorBody"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": true,
+        "state": {
+          "$ref": "#/definitions/OpState"
+        }
+      }
+    },
+    "OpState": {
+      "type": "string",
+      "enum": [
+        "running",
+        "done",
+        "failed",
+        "unknown",
+        "not_found"
+      ]
+    },
+    "PairAddress": {
+      "type": "object",
+      "required": [
+        "h",
+        "t"
+      ],
+      "properties": {
+        "d": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "h": {
+          "type": "string"
+        },
+        "t": {
+          "$ref": "#/definitions/PairAddressKind"
+        }
+      }
+    },
+    "PairAddressKind": {
+      "type": "string",
+      "enum": [
+        "lan",
+        "tailscale",
+        "easytier",
+        "wireguard",
+        "other"
+      ]
+    },
+    "PairFinishPendingResponse": {
+      "type": "object",
+      "required": [
+        "pending"
+      ],
+      "properties": {
+        "pending": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PairFinishRequest": {
+      "type": "object",
+      "required": [
+        "pairId"
+      ],
+      "properties": {
+        "pairId": {
+          "type": "string"
+        }
+      }
+    },
+    "PairInvitePayload": {
+      "type": "object",
+      "required": [
+        "a",
+        "c",
+        "e",
+        "i",
+        "k",
+        "n",
+        "p",
+        "v"
+      ],
+      "properties": {
+        "a": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PairAddress"
+          }
+        },
+        "c": {
+          "type": "string"
+        },
+        "e": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "i": {
+          "type": "string"
+        },
+        "k": {
+          "type": "string"
+        },
+        "n": {
+          "type": "string"
+        },
+        "p": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "v": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "PairRequest": {
+      "type": "object",
+      "required": [
+        "code",
+        "csr",
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "csr": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/DeviceKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "PairResponse": {
+      "type": "object",
+      "required": [
+        "addresses",
+        "certificate",
+        "deviceId",
+        "instance",
+        "name",
+        "role",
+        "serverName"
+      ],
+      "properties": {
+        "addresses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PairAddress"
+          }
+        },
+        "certificate": {
+          "type": "string"
+        },
+        "deviceId": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/DeviceRole"
+        },
+        "serverName": {
+          "type": "string"
+        }
+      }
+    },
+    "PairRevealRequest": {
+      "type": "object",
+      "required": [
+        "pairId",
+        "phoneNonce"
+      ],
+      "properties": {
+        "pairId": {
+          "type": "string"
+        },
+        "phoneNonce": {
+          "type": "string"
+        }
+      }
+    },
+    "PairRevealResponse": {
+      "type": "object",
+      "required": [
+        "ok"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PairStartRequest": {
+      "type": "object",
+      "required": [
+        "commit",
+        "csr",
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "csr": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/DeviceKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "PairStartResponse": {
+      "type": "object",
+      "required": [
+        "expires",
+        "hubNonce",
+        "instance",
+        "pairId"
+      ],
+      "properties": {
+        "expires": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "hubNonce": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "pairId": {
+          "type": "string"
+        }
+      }
+    },
+    "PendingResolutionKind": {
+      "type": "string",
+      "enum": [
+        "approval",
+        "question"
+      ]
+    },
+    "PlanState": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "approved",
+        "rejected"
+      ]
+    },
+    "Project": {
+      "type": "object",
+      "required": [
+        "harnesses",
+        "id",
+        "lastActiveAt",
+        "name",
+        "path",
+        "root"
+      ],
+      "properties": {
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectGit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HarnessId"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "lastActiveAt": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      }
+    },
+    "ProjectBrowseEntry": {
+      "type": "object",
+      "required": [
+        "dir",
+        "name"
+      ],
+      "properties": {
+        "dir": {
+          "type": "boolean"
+        },
+        "hasSessions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "isRepo": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "ProjectBrowseParams": {
+      "type": "object",
+      "required": [
+        "path",
+        "root"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      }
+    },
+    "ProjectBrowseResult": {
+      "type": "object",
+      "required": [
+        "entries"
+      ],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProjectBrowseEntry"
+          }
+        }
+      }
+    },
+    "ProjectGit": {
+      "type": "object",
+      "required": [
+        "branch",
+        "dirty"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "dirty": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ProjectListResult": {
+      "type": "object",
+      "required": [
+        "projects"
+      ],
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Project"
+          }
+        }
+      }
+    },
+    "ProtocolRange": {
+      "type": "object",
+      "required": [
+        "max",
+        "min"
+      ],
+      "properties": {
+        "max": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "min": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "QuestionAnswer": {
+      "type": "object",
+      "required": [
+        "options"
+      ],
+      "properties": {
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "other": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "QuestionAnswerParams": {
+      "type": "object",
+      "required": [
+        "answers",
+        "questionId",
+        "sid"
+      ],
+      "properties": {
+        "answers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/QuestionAnswer"
+          }
+        },
+        "questionId": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "QuestionOption": {
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "desc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "QuestionPrompt": {
+      "type": "object",
+      "required": [
+        "allowOther",
+        "id",
+        "multi",
+        "options",
+        "text"
+      ],
+      "properties": {
+        "allowOther": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "multi": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/QuestionOption"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "QuestionState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "answered",
+        "expired",
+        "cancelled"
+      ]
+    },
+    "QueueItemState": {
+      "description": "Dispatch state of one Hub-queued message.",
+      "oneOf": [
+        {
+          "description": "Waiting for the session to become idle.",
+          "type": "string",
+          "enum": [
+            "queued"
+          ]
+        },
+        {
+          "description": "Handed to the engine; removed once the engine accepted it.",
+          "type": "string",
+          "enum": [
+            "dispatching"
+          ]
+        },
+        {
+          "description": "The engine or the Hub refused it; it stays in place with `error` until the user sends or removes it.",
+          "type": "string",
+          "enum": [
+            "failed"
+          ]
+        },
+        {
+          "description": "The Hub restarted while it was being handed over, so whether the engine got it is unknown. It is never sent again on its own.",
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        }
+      ]
+    },
+    "QueueMode": {
+      "type": "string",
+      "enum": [
+        "hub",
+        "native"
+      ]
+    },
+    "QueuePromoteParams": {
+      "type": "object",
+      "required": [
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "id": {
+          "description": "Hub queue id from `bg.queue[].id`.",
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "QueueRemoveParams": {
+      "type": "object",
+      "required": [
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "Quota": {
+      "type": "object",
+      "required": [
+        "harness",
+        "state",
+        "updatedAt",
+        "windows"
+      ],
+      "properties": {
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "limited": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/QuotaLimited"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Machine-readable reason why `plan` / `windows` are missing, so a client can explain it instead of showing an empty card. Known values: `not_logged_in` (the harness CLI on the computer has no sign-in), `no_plan_limits` (signed in with an API key / third-party provider: plan windows do not apply), `needs_run` (the harness only reports limits while a turn runs), `probe_failed` (the harness could not be asked). Absent when windows are present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/QuotaState"
+        },
+        "updatedAt": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/QuotaUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/QuotaWindow"
+          }
+        }
+      }
+    },
+    "QuotaLimited": {
+      "type": "object",
+      "properties": {
+        "resetsAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      }
+    },
+    "QuotaModelUsage": {
+      "type": "object",
+      "required": [
+        "model",
+        "requests",
+        "tokens"
+      ],
+      "properties": {
+        "cacheReadTokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cacheWriteTokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "costUsd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "inputTokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "model": {
+          "type": "string"
+        },
+        "outputTokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "requests": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sharePercent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "QuotaReadParams": {
+      "type": "object",
+      "properties": {
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refresh": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "QuotaReadResult": {
+      "type": "object",
+      "required": [
+        "quotas"
+      ],
+      "properties": {
+        "quotas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Quota"
+          }
+        }
+      }
+    },
+    "QuotaState": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "unavailable",
+        "needs_run"
+      ]
+    },
+    "QuotaUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "quota"
+      ],
+      "properties": {
+        "quota": {
+          "$ref": "#/definitions/Quota"
+        }
+      }
+    },
+    "QuotaUsage": {
+      "type": "object",
+      "required": [
+        "daily",
+        "tokensToday"
+      ],
+      "properties": {
+        "cacheHitPercent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cost30d": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cost7d": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "costToday": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "daily": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "models": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/QuotaModelUsage"
+          }
+        },
+        "requests7d": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sessions7d": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "tokens30d": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "tokens7d": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "tokensToday": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "QuotaWindow": {
+      "type": "object",
+      "required": [
+        "kind",
+        "usedPercent"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/QuotaWindowKind"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resetsAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "usedPercent": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "QuotaWindowKind": {
+      "type": "string",
+      "enum": [
+        "5h",
+        "week",
+        "month",
+        "other"
+      ]
+    },
+    "ReadCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "read"
+          ]
+        }
+      ]
+    },
+    "RequestTag": {
+      "type": "string",
+      "enum": [
+        "req"
+      ]
+    },
+    "ResponseTag": {
+      "type": "string",
+      "enum": [
+        "res"
+      ]
+    },
+    "RewindCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "fork"
+          ]
+        }
+      ]
+    },
+    "SendInput": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "attachments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "comments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/InlineComment"
+          }
+        },
+        "refs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "SendWhen": {
+      "type": "string",
+      "enum": [
+        "now",
+        "steer",
+        "queue"
+      ]
+    },
+    "ServerFrame": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "ok",
+            "t"
+          ],
+          "properties": {
+            "e": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ErrorBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "r": true,
+            "t": {
+              "$ref": "#/definitions/ResponseTag"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "d",
+            "k",
+            "seq",
+            "t",
+            "ts"
+          ],
+          "properties": {
+            "d": true,
+            "k": {
+              "$ref": "#/definitions/EventKind"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "sid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "t": {
+              "$ref": "#/definitions/EventTag"
+            },
+            "ts": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        }
+      ]
+    },
+    "SessionAgentItemsParams": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "sid"
+      ],
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionAgentItemsResult": {
+      "type": "object",
+      "required": [
+        "items",
+        "more"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        },
+        "more": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SessionAgentsResult": {
+      "type": "object",
+      "required": [
+        "agents"
+      ],
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        }
+      }
+    },
+    "SessionArtifactsResult": {
+      "type": "object",
+      "required": [
+        "artifacts"
+      ],
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        }
+      }
+    },
+    "SessionBgResult": {
+      "type": "object",
+      "required": [
+        "bg"
+      ],
+      "properties": {
+        "bg": {
+          "$ref": "#/definitions/BgState"
+        }
+      }
+    },
+    "SessionBgStopParams": {
+      "type": "object",
+      "required": [
+        "id",
+        "sid"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionChange": {
+      "type": "object",
+      "required": [
+        "added",
+        "files",
+        "removed"
+      ],
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SessionConfig": {
+      "type": "object",
+      "required": [
+        "mode",
+        "norm"
+      ],
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fast": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "norm": {
+          "$ref": "#/definitions/NormMode"
+        }
+      }
+    },
+    "SessionConfigParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fast": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionConfigPatch": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fast": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SessionConfigResult": {
+      "type": "object",
+      "required": [
+        "config"
+      ],
+      "properties": {
+        "config": {
+          "$ref": "#/definitions/SessionConfig"
+        }
+      }
+    },
+    "SessionControl": {
+      "type": "string",
+      "enum": [
+        "managed",
+        "resumable",
+        "external",
+        "archived"
+      ]
+    },
+    "SessionCreateParams": {
+      "type": "object",
+      "required": [
+        "harness"
+      ],
+      "properties": {
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "first": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SendInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WorktreeOption"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SessionEnvResult": {
+      "type": "object",
+      "required": [
+        "env"
+      ],
+      "properties": {
+        "env": {
+          "$ref": "#/definitions/EnvState"
+        }
+      }
+    },
+    "SessionForkParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "atItem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionHandoffParams": {
+      "type": "object",
+      "required": [
+        "carry",
+        "sid",
+        "to"
+      ],
+      "properties": {
+        "carry": {
+          "$ref": "#/definitions/HandoffCarry"
+        },
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sid": {
+          "type": "string"
+        },
+        "to": {
+          "$ref": "#/definitions/HarnessId"
+        }
+      }
+    },
+    "SessionListFilter": {
+      "type": "object",
+      "properties": {
+        "archived": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "control": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionControl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SessionListParams": {
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionListFilter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SessionListResult": {
+      "type": "object",
+      "required": [
+        "sessions"
+      ],
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SessionSummary"
+          }
+        }
+      }
+    },
+    "SessionLive": {
+      "type": "object",
+      "required": [
+        "kind",
+        "text"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionOrigin": {
+      "type": "string",
+      "enum": [
+        "hub",
+        "desktop"
+      ]
+    },
+    "SessionPending": {
+      "type": "object",
+      "required": [
+        "approvals",
+        "questions"
+      ],
+      "properties": {
+        "approvals": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "questions": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SessionProjectRef": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionReadParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "maxBytes": {
+          "description": "Upper bound for the serialized items of one page. Older clients omit it and get the Hub's safe default, which keeps a page well under the 4 MiB WebSocket message limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sid": {
+          "type": "string"
+        },
+        "tail": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "SessionReadResult": {
+      "type": "object",
+      "required": [
+        "items",
+        "more",
+        "seq",
+        "session",
+        "turns"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Item"
+          }
+        },
+        "more": {
+          "type": "boolean"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "session": {
+          "$ref": "#/definitions/SessionSummary"
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Turn"
+          }
+        }
+      }
+    },
+    "SessionRemovedEvent": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionRenameParams": {
+      "type": "object",
+      "required": [
+        "sid",
+        "title"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionStatus": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "running",
+        "awaiting_approval",
+        "awaiting_input",
+        "error"
+      ]
+    },
+    "SessionSummary": {
+      "type": "object",
+      "required": [
+        "config",
+        "control",
+        "createdAt",
+        "harness",
+        "origin",
+        "pending",
+        "project",
+        "queued",
+        "sid",
+        "spectatable",
+        "status",
+        "statusSince",
+        "title",
+        "turnCount",
+        "updatedAt"
+      ],
+      "properties": {
+        "app": {
+          "description": "The app the conversation belongs to; absent for those started from a phone or tablet.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessApp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "change": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionChange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "config": {
+          "$ref": "#/definitions/SessionConfig"
+        },
+        "control": {
+          "$ref": "#/definitions/SessionControl"
+        },
+        "createdAt": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "harness": {
+          "$ref": "#/definitions/HarnessId"
+        },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionLive"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "$ref": "#/definitions/SessionOrigin"
+        },
+        "pending": {
+          "$ref": "#/definitions/SessionPending"
+        },
+        "project": {
+          "$ref": "#/definitions/SessionProjectRef"
+        },
+        "queued": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sid": {
+          "type": "string"
+        },
+        "spectatable": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/definitions/SessionStatus"
+        },
+        "statusSince": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "title": {
+          "type": "string"
+        },
+        "turnCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionWorktree"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SessionTakeParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fork": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SessionUpsertedEvent": {
+      "type": "object",
+      "required": [
+        "session"
+      ],
+      "properties": {
+        "session": {
+          "$ref": "#/definitions/SessionSummary"
+        }
+      }
+    },
+    "SessionUsage": {
+      "type": "object",
+      "required": [
+        "contextUsed",
+        "contextWindow"
+      ],
+      "properties": {
+        "contextUsed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "contextWindow": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "costUsd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SessionWatchParams": {
+      "type": "object",
+      "required": [
+        "sids"
+      ],
+      "properties": {
+        "sids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SessionWorktree": {
+      "type": "object",
+      "required": [
+        "base",
+        "branch"
+      ],
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        }
+      }
+    },
+    "SidParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SidResult": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        }
+      }
+    },
+    "SpectateStateEvent": {
+      "type": "object",
+      "required": [
+        "active"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "StateResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "StreamingCap": {
+      "anyOf": [
+        {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        },
+        {
+          "type": "string",
+          "enum": [
+            "coarse"
+          ]
+        }
+      ]
+    },
+    "SubagentState": {
+      "type": "string",
+      "enum": [
+        "running",
+        "done",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "TextHelperBindParams": {
+      "type": "object",
+      "required": [
+        "connectionKey",
+        "displayId",
+        "frameHeight",
+        "frameWidth",
+        "ownerNonce",
+        "protocol",
+        "protocolSessionId"
+      ],
+      "properties": {
+        "connectionKey": {
+          "type": "string"
+        },
+        "displayId": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "frameHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "frameWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "ownerNonce": {
+          "type": "string"
+        },
+        "protocol": {
+          "$ref": "#/definitions/TextHelperProtocol"
+        },
+        "protocolSessionId": {
+          "type": "string"
+        }
+      }
+    },
+    "TextHelperBindResult": {
+      "type": "object",
+      "required": [
+        "bindingId",
+        "desktopBinding",
+        "lease",
+        "runtime",
+        "ttlMs"
+      ],
+      "properties": {
+        "bindingId": {
+          "type": "string"
+        },
+        "desktopBinding": {
+          "type": "string"
+        },
+        "lease": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "ttlMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "TextHelperInputKind": {
+      "type": "string",
+      "enum": [
+        "password",
+        "text"
+      ]
+    },
+    "TextHelperProtocol": {
+      "type": "string",
+      "enum": [
+        "rdp",
+        "rustdesk",
+        "vnc",
+        "moonlight"
+      ]
+    },
+    "TextHelperRect": {
+      "type": "object",
+      "required": [
+        "height",
+        "width",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "TextHelperReleaseParams": {
+      "type": "object",
+      "required": [
+        "lease"
+      ],
+      "properties": {
+        "lease": {
+          "type": "string"
+        }
+      }
+    },
+    "TextHelperSnapshotParams": {
+      "type": "object",
+      "required": [
+        "lease",
+        "ownerNonce"
+      ],
+      "properties": {
+        "lease": {
+          "type": "string"
+        },
+        "ownerNonce": {
+          "type": "string"
+        }
+      }
+    },
+    "TextHelperSnapshotResult": {
+      "type": "object",
+      "required": [
+        "available",
+        "bindingId",
+        "desktopBinding",
+        "displayId",
+        "focus",
+        "frameHeight",
+        "frameWidth",
+        "geometry",
+        "ownerNonce",
+        "protocolSessionId",
+        "reason",
+        "runtime",
+        "sequence"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "bindingId": {
+          "type": "string"
+        },
+        "desktopBinding": {
+          "type": "string"
+        },
+        "displayId": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "focus": {
+          "type": "boolean"
+        },
+        "frameHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "frameWidth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "geometry": {
+          "type": "boolean"
+        },
+        "ownerNonce": {
+          "type": "string"
+        },
+        "protocolSessionId": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TextHelperTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "TextHelperTarget": {
+      "type": "object",
+      "required": [
+        "editable",
+        "enabled",
+        "focusToken",
+        "inputKind",
+        "readOnly",
+        "visible"
+      ],
+      "properties": {
+        "caretRect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TextHelperRect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "controlRect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TextHelperRect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "editable": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "focusToken": {
+          "type": "string"
+        },
+        "inputKind": {
+          "$ref": "#/definitions/TextHelperInputKind"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      }
+    },
+    "TodoEntry": {
+      "type": "object",
+      "required": [
+        "state",
+        "text"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/TodoItemState"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "TodoItemState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "done"
+      ]
+    },
+    "ToolCategory": {
+      "type": "string",
+      "enum": [
+        "read",
+        "search",
+        "edit",
+        "command",
+        "web",
+        "mcp",
+        "browser",
+        "computer",
+        "task",
+        "other"
+      ]
+    },
+    "ToolOutput": {
+      "type": "object",
+      "required": [
+        "text",
+        "truncated"
+      ],
+      "properties": {
+        "blob": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ToolStats": {
+      "type": "object",
+      "properties": {
+        "added": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "durationMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "lines": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "matches": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "removed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "Turn": {
+      "type": "object",
+      "required": [
+        "id",
+        "index",
+        "startedAt",
+        "status"
+      ],
+      "properties": {
+        "checkpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endedAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "id": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "startedAt": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "status": {
+          "$ref": "#/definitions/TurnStatus"
+        }
+      }
+    },
+    "TurnEvent": {
+      "type": "object",
+      "required": [
+        "turn"
+      ],
+      "properties": {
+        "turn": {
+          "$ref": "#/definitions/Turn"
+        }
+      }
+    },
+    "TurnInterruptParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "sid": {
+          "type": "string"
+        },
+        "turn": {
+          "description": "The turn the user meant to stop. When it is no longer the active turn the Hub interrupts nothing and answers `state: \"ended\"`. Older Hubs ignore it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TurnInterruptResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/InterruptState"
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TurnSendParams": {
+      "type": "object",
+      "required": [
+        "input",
+        "sid",
+        "when"
+      ],
+      "properties": {
+        "clientOp": {
+          "description": "The client's operation id for this send. When the Hub queues the message it keeps this id next to the queue entry (`bg.queueMeta[].op`), so the client can match its pending row to the Hub entry even if `bg.updated` arrives before the RPC result. Older Hubs ignore it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionConfigPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "$ref": "#/definitions/SendInput"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "when": {
+          "$ref": "#/definitions/SendWhen"
+        }
+      }
+    },
+    "TurnSendResult": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TurnStatus": {
+      "type": "string",
+      "enum": [
+        "running",
+        "completed",
+        "interrupted",
+        "failed"
+      ]
+    },
+    "UsageCap": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "context"
+          ]
+        }
+      ]
+    },
+    "UsageUpdatedEvent": {
+      "type": "object",
+      "required": [
+        "usage"
+      ],
+      "properties": {
+        "usage": {
+          "$ref": "#/definitions/SessionUsage"
+        }
+      }
+    },
+    "UserVia": {
+      "type": "string",
+      "enum": [
+        "device",
+        "desktop",
+        "steer",
+        "queue",
+        "comments",
+        "handoff"
+      ]
+    },
+    "WorktreeOption": {
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WorktreeRemoveParams": {
+      "type": "object",
+      "required": [
+        "sid"
+      ],
+      "properties": {
+        "force": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sid": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,59 @@
+[package]
+name = "hub-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+dev-echo = ["hub-adapters/dev-echo"]
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hub-adapters = { workspace = true }
+hub-proto = { workspace = true }
+hub-texthelper = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+if-addrs = { workspace = true }
+ignore = { workspace = true }
+mdns-sd = { workspace = true }
+notify = { workspace = true }
+nucleo-matcher = { workspace = true }
+qrcode = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+toml = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+ulid = { workspace = true }
+x509-parser = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+hub-adapters = { workspace = true, features = ["dev-echo"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { workspace = true }
