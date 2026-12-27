@@ -319,6 +319,8 @@ pub struct HubRuntime {
     pub(crate) desktop_drains: Mutex<HashMap<String, crate::lifecycle::DrainRetry>>,
     auth_recheck: Mutex<HashSet<HarnessId>>,
     auth_recheck_wake: Arc<Notify>,
+    /// Someone needs the harnesses' own sessions listed soon: a client came, a folder was added.
+    local_sync_wake: Arc<Notify>,
     pub(crate) usage_scanner: Arc<crate::usage_scanner::UsageScanner>,
     pub(crate) ui_notify_tx: broadcast::Sender<()>,
     /// A paired device asked for the Accessibility guide; the menu-bar app takes it and shows it.
@@ -340,6 +342,15 @@ const NETWORK_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 const SIGNED_OUT_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum spacing between idle `PRAGMA wal_checkpoint(TRUNCATE)` runs.
 const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
+/// How often the harnesses' own sessions are listed while no client is connected; with one, every minute.
+const UNWATCHED_SYNC_INTERVAL: Duration = Duration::from_secs(600);
+/// A client that connects this soon after a listing (a flaky network) waits for the next minute's.
+const CONNECT_SYNC_MIN_AGE: Duration = Duration::from_secs(15);
+
+/// Whether the minute's maintenance lists the harnesses' own sessions.
+fn local_sync_due(clients: usize, since_last: Duration) -> bool {
+    clients > 0 || since_last >= UNWATCHED_SYNC_INTERVAL
+}
 
 /// Ends the "sign-in in progress" state however the sign-in stopped.
 struct SignInGuard(Arc<HubRuntime>, HarnessId);
@@ -507,6 +518,7 @@ impl HubRuntime {
             desktop_drains: Mutex::new(HashMap::new()),
             auth_recheck: Mutex::new(HashSet::new()),
             auth_recheck_wake: Arc::new(Notify::new()),
+            local_sync_wake: Arc::new(Notify::new()),
             usage_scanner: Arc::new(crate::usage_scanner::UsageScanner::default_os()),
             ui_notify_tx,
             access_guide_asked: std::sync::atomic::AtomicBool::new(false),
@@ -554,8 +566,11 @@ impl HubRuntime {
         let idle_timeout = self.tuning.idle_session_timeout;
         // Its own handle: waiting on it must not keep the runtime alive.
         let auth_wake = Arc::clone(&self.auth_recheck_wake);
+        let sync_wake = Arc::clone(&self.local_sync_wake);
 
         let handle = tokio::spawn(async move {
+            let mut last_sync = tokio::time::Instant::now();
+            let mut sync_wanted = false;
             if !defer_probes && let Some(rt) = rt_weak.upgrade() {
                 tokio::select! {
                     biased;
@@ -631,7 +646,12 @@ impl HubRuntime {
                                 }
                             }
                             _ = async {
-                                let _ = rt.sync_local_sessions().await;
+                                let clients = rt.active_connection_count();
+                                if sync_wanted || local_sync_due(clients, last_sync.elapsed()) {
+                                    sync_wanted = false;
+                                    last_sync = tokio::time::Instant::now();
+                                    let _ = rt.sync_local_sessions().await;
+                                }
                                 let _ = rt.evict_idle_managed_sessions(idle_timeout).await;
                                 let _ = rt.cleanup_old_checkpoints().await;
                                 let rt_files = Arc::clone(&rt);
@@ -662,6 +682,27 @@ impl HubRuntime {
                                         Err(_) => {}
                                     }
                                 }
+                            } => {}
+                        }
+                    }
+                    _ = sync_wake.notified() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        if last_sync.elapsed() < CONNECT_SYNC_MIN_AGE {
+                            sync_wanted = true;
+                            continue;
+                        }
+                        last_sync = tokio::time::Instant::now();
+                        tokio::select! {
+                            biased;
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = async {
+                                // What runs right now comes first; listing can take seconds.
+                                let _ = rt.poll_external_activity().await;
+                                let _ = rt.sync_local_sessions().await;
                             } => {}
                         }
                     }
@@ -1051,6 +1092,7 @@ impl HubRuntime {
         }
         self.db.add_root(&canon.to_string_lossy(), now_ms())?;
         let _ = self.publish_hub_updated();
+        self.local_sync_wake.notify_one();
         self.notify_ui_changed();
         Ok(canon)
     }
@@ -1800,6 +1842,8 @@ impl HubRuntime {
                 self.skydive.release(&old.device_id, Some(&old.conn_id));
             }
         }
+        // Without a client the list was refreshed only now and then.
+        self.local_sync_wake.notify_one();
         self.notify_ui_changed();
     }
 
@@ -3128,4 +3172,18 @@ pub fn canonical_json(value: &Value) -> String {
 
 pub fn make_conn_id() -> String {
     format!("conn_{}", Ulid::new())
+}
+
+#[cfg(test)]
+mod local_sync_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_are_listed_every_minute_only_for_a_client() {
+        let minute = Duration::from_secs(60);
+        assert!(local_sync_due(1, minute));
+        assert!(!local_sync_due(0, minute));
+        assert!(!local_sync_due(0, 9 * minute));
+        assert!(local_sync_due(0, 10 * minute));
+    }
 }

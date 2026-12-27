@@ -4,6 +4,7 @@ pub mod classify;
 pub mod claude;
 mod claude_live;
 pub mod codex;
+mod codex_listing;
 pub mod common;
 pub mod desktop_apps;
 pub mod dsh;

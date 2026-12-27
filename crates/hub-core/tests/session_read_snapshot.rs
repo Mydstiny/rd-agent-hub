@@ -8,7 +8,9 @@ use hub_adapters::{
 };
 use hub_core::paths::HubPaths;
 use hub_core::pki::sha256_hex;
-use hub_core::runtime::{HubRuntime, RequestContext, RuntimeTuning};
+use hub_core::runtime::{
+    ConnectionHandle, HubRuntime, OutboundMsg, OutboundQueue, RequestContext, RuntimeTuning,
+};
 use hub_core::storage::{DeviceRecord, now_ms};
 use hub_proto::{
     Capabilities, ConnectionScope, DeviceKind, DeviceRole, EventKind, HarnessId, HarnessState,
@@ -18,6 +20,7 @@ use hub_proto::{
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -30,6 +33,8 @@ struct HookAdapter {
     history: Mutex<Vec<Item>>,
     on_read_history: Mutex<Option<Hook>>,
     on_read_config: Mutex<Option<Hook>>,
+    /// How often the sessions were listed.
+    lists: AtomicUsize,
 }
 
 impl HookAdapter {
@@ -39,6 +44,7 @@ impl HookAdapter {
             history: Mutex::new(Vec::new()),
             on_read_history: Mutex::new(None),
             on_read_config: Mutex::new(None),
+            lists: AtomicUsize::new(0),
         })
     }
 }
@@ -72,6 +78,7 @@ impl HarnessAdapter for HookAdapter {
     }
 
     async fn list_sessions(&self, _q: ListQuery) -> AdapterResult<Page<NativeSessionMeta>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         Ok(Page {
             items: self.sessions.lock().unwrap().clone(),
             next: None,
@@ -232,6 +239,19 @@ async fn start(
     RequestContext,
     String,
 ) {
+    start_tuned(label, fast_tuning()).await
+}
+
+async fn start_tuned(
+    label: &str,
+    tuning: RuntimeTuning,
+) -> (
+    PathBuf,
+    Arc<HubRuntime>,
+    Arc<HookAdapter>,
+    RequestContext,
+    String,
+) {
     let base = make_temp_dir(label);
     let proj = base.join("proj");
     fs::create_dir_all(&proj).unwrap();
@@ -268,7 +288,7 @@ async fn start(
     }
     let rt = HubRuntime::start_with_adapters(
         HubPaths::from_root(base.join("hub")),
-        fast_tuning(),
+        tuning,
         vec![adapter.clone()],
     )
     .await
@@ -509,5 +529,69 @@ async fn history_pages_are_bounded_by_bytes_and_carry_only_their_turns() {
     assert_eq!(single["more"], true);
 
     rt.close_all_sessions().await;
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Without a client the harnesses' own sessions are listed rarely; one that connects gets a fresh list at once.
+#[tokio::test(start_paused = true)]
+async fn local_sessions_are_listed_rarely_until_a_client_connects() {
+    let tuning = RuntimeTuning {
+        enable_maintenance_loop: true,
+        enable_local_usage_scan: false,
+        ..fast_tuning()
+    };
+    let (base, rt, adapter, ctx, _sid) = start_tuned("cadence", tuning).await;
+    // Those installed on this computer answer in real time, which the paused clock skips.
+    for other in hub_core::probe::REAL_HARNESSES {
+        if other != HarnessId::Codex {
+            rt.set_harness_enabled(other, false).unwrap();
+        }
+    }
+    let lists = || adapter.lists.load(Ordering::SeqCst);
+    // The folder just added asks for one more listing in the first minute.
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    let settled = lists();
+    tokio::time::sleep(Duration::from_secs(8 * 60)).await;
+    assert_eq!(lists(), settled, "listed though nobody is connected");
+    let more_than = async |n: usize, secs: u64| {
+        for _ in 0..secs {
+            if lists() > n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        lists()
+    };
+    assert_eq!(more_than(settled, 4 * 60).await, settled + 1);
+
+    // Meanwhile the title changed on this computer.
+    adapter.sessions.lock().unwrap()[0].title = Some("Renamed".into());
+    // Between two of the loop's minutes.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let before = lists();
+    let outbound = Arc::new(OutboundQueue::new(1024));
+    rt.register_connection(Arc::new(ConnectionHandle {
+        conn_id: ctx.conn_id.clone(),
+        device_id: ctx.device.id.clone(),
+        peer_fingerprint: ctx.device.fingerprint.clone(),
+        scope: ConnectionScope::Full,
+        outbound: Arc::clone(&outbound),
+        cancel_tx: tokio::sync::watch::channel(false).0,
+        watched: Default::default(),
+    }));
+    assert_eq!(
+        more_than(before, 25).await,
+        before + 1,
+        "a client that connects gets a fresh list"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut told = false;
+    while let Ok(Some(OutboundMsg::Frame { text, .. })) =
+        tokio::time::timeout(Duration::from_millis(100), outbound.pop()).await
+    {
+        told |= text.contains("session.upserted") && text.contains("Renamed");
+    }
+    assert!(told, "the client hears of the new title");
+    rt.shutdown().await;
     let _ = fs::remove_dir_all(&base);
 }

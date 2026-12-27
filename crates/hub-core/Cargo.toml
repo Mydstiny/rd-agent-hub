@@ -55,4 +55,5 @@ zstd = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 hub-adapters = { workspace = true, features = ["dev-echo"] }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }

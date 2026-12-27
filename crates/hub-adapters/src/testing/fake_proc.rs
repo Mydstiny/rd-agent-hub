@@ -14,6 +14,7 @@ use tokio::io::{AsyncWriteExt, duplex};
 #[serde(tag = "dir", rename_all = "snake_case")]
 pub enum FixtureStep {
     /// Wait for a client stdin JSON line whose fields match the subset object in `expect`.
+    /// `"$absent"` stands for a field that must not be there.
     /// Automatically captures top-level `id` or `request_id` into `$last_id` for substitution.
     In {
         #[serde(default)]
@@ -195,9 +196,10 @@ async fn run_fixture_script(
 fn json_matches_subset(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (_, Value::Null) => true,
-        (Value::Object(a), Value::Object(e)) => e
-            .iter()
-            .all(|(k, ev)| a.get(k).is_some_and(|av| json_matches_subset(av, ev))),
+        (Value::Object(a), Value::Object(e)) => e.iter().all(|(k, ev)| match a.get(k) {
+            Some(av) => json_matches_subset(av, ev),
+            None => ev == "$absent",
+        }),
         (a, e) => a == e,
     }
 }

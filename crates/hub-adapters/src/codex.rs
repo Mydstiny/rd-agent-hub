@@ -298,6 +298,8 @@ struct CodexDaemon {
     /// Set before the Hub stops this app-server on purpose (account switch, one-shot quota read, failed handshake):
     /// its exit is then not a crash — no notices, no backoff, and the shared slot is left alone.
     retired: AtomicBool,
+    /// The threads it lists; a new app-server lists them in full first.
+    listing: Arc<crate::codex_listing::CodexListing>,
 }
 
 impl CodexDaemon {
@@ -533,6 +535,7 @@ impl CodexAdapter {
             auth_stamp,
             auth_file: self.codex_home().map(|h| h.join("auth.json")),
             retired: AtomicBool::new(false),
+            listing: Arc::default(),
         });
 
         if shared {
@@ -746,9 +749,20 @@ impl HarnessAdapter for CodexAdapter {
         // Start app-server daemon on demand when Codex is installed (P1-16); fall back to rollout scan if unavailable.
         let daemon_cwd = q.cwd.as_deref().unwrap_or(Path::new("."));
         if let Ok(daemon) = self.ensure_daemon(daemon_cwd).await {
+            // Everything at once, as the Hub asks every minute: kept and brought up to date cheaply. Other queries
+            // are always answered in full: Codex's index would pick by the old folder.
+            if q.cwd.is_none()
+                && !q.archived
+                && q.cursor.is_none()
+                && q.limit >= crate::codex_listing::PAGE
+                && let Some(rows) = daemon.listing.rows(&daemon.rpc).await
+            {
+                let items = codex_listed_metas(&rows, codex_home, &defaults, &names).await;
+                return Ok(Page { items, next: None });
+            }
             let mut params = json!({
                 "archived": q.archived,
-                "limit": q.limit.clamp(1, 200),
+                "limit": q.limit.clamp(1, crate::codex_listing::PAGE),
                 "sourceKinds": ["cli", "vscode", "appServer"],
             });
             if let Some(ref cwd) = q.cwd {
@@ -758,33 +772,13 @@ impl HarnessAdapter for CodexAdapter {
                 params["cursor"] = Value::String(cur.clone());
             }
             if let Ok(res) = daemon.rpc.request("thread/list", params).await {
-                let mut items = Vec::new();
-                if let Some(arr) = res
+                let rows = res
                     .get("data")
                     .or_else(|| res.get("threads"))
                     .and_then(Value::as_array)
-                {
-                    for entry in arr {
-                        if let Some(meta) = parse_codex_thread_meta(entry, &defaults, &names) {
-                            items.push(meta);
-                        }
-                    }
-                }
-                // `thread/list` entries may not say what spawned a thread: check the rest
-                // against Codex's thread index so subagents never reach the session list.
-                if let Some(home) = codex_home.clone()
-                    && !items.is_empty()
-                {
-                    let ids: Vec<String> = items.iter().map(|m| m.native_id.clone()).collect();
-                    let hidden: HashSet<String> = tokio::task::spawn_blocking(move || {
-                        codex_hidden_session_ids(&home, &ids, false)
-                    })
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                    items.retain(|m| !hidden.contains(&m.native_id));
-                }
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let items = codex_listed_metas(rows, codex_home, &defaults, &names).await;
                 let next = res
                     .get("nextCursor")
                     .and_then(Value::as_str)
@@ -3315,6 +3309,34 @@ fn apply_codex_thread_settings(cfg: &mut SessionConfig, ts: &Value) {
 
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `thread/list` entries as session metadata, without subagents.
+async fn codex_listed_metas(
+    rows: &[Value],
+    codex_home: Option<PathBuf>,
+    defaults: &CodexUserDefaults,
+    names: &HashMap<String, String>,
+) -> Vec<NativeSessionMeta> {
+    let mut items: Vec<NativeSessionMeta> = rows
+        .iter()
+        .filter_map(|entry| parse_codex_thread_meta(entry, defaults, names))
+        .collect();
+    // The entries may not say what spawned a thread: check the rest against Codex's thread index
+    // so subagents never reach the session list.
+    if let Some(home) = codex_home
+        && !items.is_empty()
+    {
+        let ids: Vec<String> = items.iter().map(|m| m.native_id.clone()).collect();
+        let hidden: HashSet<String> =
+            tokio::task::spawn_blocking(move || codex_hidden_session_ids(&home, &ids, false))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+        items.retain(|m| !hidden.contains(&m.native_id));
+    }
+    items
 }
 
 /// One `thread/list` entry as session metadata; `None` for subagent threads, which are not
