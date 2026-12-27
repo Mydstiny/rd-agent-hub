@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use ulid::Ulid;
@@ -588,6 +589,28 @@ async fn emit_streaming_assistant(
     turn_id: &str,
     chunks: &[&str],
 ) -> bool {
+    emit_paced_assistant(
+        sink,
+        seq_counter,
+        interrupted,
+        turn_id,
+        chunks,
+        Duration::ZERO,
+    )
+    .await
+}
+
+/// `/long` takes about a second: without a pause it is over before a fast machine sends the next message.
+const LONG_CHUNK_PACE: Duration = Duration::from_millis(25);
+
+async fn emit_paced_assistant(
+    sink: &EventSink,
+    seq_counter: &AtomicU64,
+    interrupted: &AtomicBool,
+    turn_id: &str,
+    chunks: &[&str],
+    pace: Duration,
+) -> bool {
     let id = format!("it_{}", Ulid::new());
     let seq = EchoSession::next_seq(seq_counter);
     let ts = now_ms();
@@ -629,7 +652,11 @@ async fn emit_streaming_assistant(
         });
         full.push_str(chunk);
         off += chunk.chars().count();
-        tokio::task::yield_now().await;
+        if pace.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(pace).await;
+        }
     }
 
     let _ = sink.send(AdapterEvent::ItemCompleted {
@@ -954,7 +981,15 @@ async fn run_echo_script(
             let chunks: Vec<&str> = (0..40)
                 .map(|_| "Streaming paragraph chunk for smooth scrolling and interrupt testing. ")
                 .collect();
-            emit_streaming_assistant(&sink, &seq_counter, &interrupted, &turn_id, &chunks).await
+            emit_paced_assistant(
+                &sink,
+                &seq_counter,
+                &interrupted,
+                &turn_id,
+                &chunks,
+                LONG_CHUNK_PACE,
+            )
+            .await
         }
         _ => {
             let reasoning = Item {

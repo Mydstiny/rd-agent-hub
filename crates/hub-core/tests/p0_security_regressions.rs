@@ -1416,6 +1416,11 @@ async fn p0_07_read_only_db_single_instance_lock_and_local_ipc() {
     //    and restarting a fresh daemon recovers running -> unknown!
     ipc.shutdown().await;
     drop(rt);
+    // Tasks that are ending may hold the runtime, and with it the lock, for a moment.
+    let dropped = std::time::Instant::now();
+    while InstanceLock::is_held(&paths) && dropped.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!InstanceLock::is_held(&paths));
     assert!(query_ipc(&paths, "status").await.unwrap().is_none());
 

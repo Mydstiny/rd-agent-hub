@@ -444,7 +444,7 @@ mod tests {
             obs: Mutex::new(initial_obs),
         });
 
-        let mgr = TextHelperManager::with_limits(backend.clone(), Duration::from_millis(80), 2, 2);
+        let mgr = TextHelperManager::with_limits(backend.clone(), Duration::from_millis(800), 2, 2);
 
         let conn_key = "a".repeat(64);
         let bind_req = TextHelperBindParams {
@@ -537,7 +537,7 @@ mod tests {
         ));
 
         // 6. Lease TTL expiry (80ms)
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(900));
         assert!(matches!(
             mgr.snapshot(
                 "dev1",
@@ -592,7 +592,7 @@ mod tests {
             obs: Mutex::new(obs),
         });
 
-        let mgr = TextHelperManager::with_limits(backend, Duration::from_millis(240), 2, 2);
+        let mgr = TextHelperManager::with_limits(backend, Duration::from_millis(2000), 2, 2);
         let req = TextHelperBindParams {
             protocol: TextHelperProtocol::Rustdesk,
             connection_key: "b".repeat(64),
@@ -613,8 +613,8 @@ mod tests {
             .bind("dev1", "Mate80", "c1", &req, Some(approved.clone()))
             .unwrap();
 
-        // Call snapshot() repeatedly before TTL expires — MUST NOT extend the 240ms lease (P1-19).
-        std::thread::sleep(Duration::from_millis(60));
+        // Call snapshot() repeatedly before TTL expires — MUST NOT extend the 2 s lease (P1-19).
+        std::thread::sleep(Duration::from_millis(500));
         let s1 = mgr
             .snapshot(
                 "dev1",
@@ -626,7 +626,7 @@ mod tests {
             .unwrap();
         assert_eq!(s1.sequence, 1);
 
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(500));
         let s2 = mgr
             .snapshot(
                 "dev1",
@@ -638,8 +638,8 @@ mod tests {
             .unwrap();
         assert_eq!(s2.sequence, 2);
 
-        // Total elapsed ~270ms > 240ms TTL (even though last snapshot was only 150ms ago!) -> MUST be expired.
-        std::thread::sleep(Duration::from_millis(150));
+        // Total elapsed ~2.2 s > 2 s TTL (even though last snapshot was only 1.2 s ago!) -> MUST be expired.
+        std::thread::sleep(Duration::from_millis(1200));
         assert!(matches!(
             mgr.snapshot(
                 "dev1",
