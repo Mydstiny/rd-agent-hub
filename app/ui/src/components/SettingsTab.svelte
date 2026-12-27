@@ -522,7 +522,7 @@
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.storageTitle}</span>
-      <span class="mono subtle version-tag">v{snapshot.version}</span>
+      <span class="mono subtle version-tag">v{snapshot.version} Beta</span>
     </div>
     <div class="card stack-sm">
       {#if storage}

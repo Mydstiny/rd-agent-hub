@@ -9,6 +9,7 @@ set -euo pipefail
 # Env:
 #   SKIP_BUILD=1        reuse target/release/rd-agent-hub-app (see package-macos-app.sh)
 #   SKIP_FINDER=1       skip the Finder AppleScript layout (CI / sandboxes without Automation)
+#   REUSE_APP=1         package the .app that is there (built and signed already)
 #   OUT_DIR=...         output directory (default target/release/bundle/dmg)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +29,11 @@ VOL_NAME="RD Agent Hub ${VERSION}"
 GUIDE_NAME="安装指南 · Install Guide.txt"
 
 echo "==> [1/5] Building macOS .app bundle"
-bash "$ROOT_DIR/tools/package-macos-app.sh" "$APP_BUNDLE"
+if [[ "${REUSE_APP:-0}" == "1" ]]; then
+  codesign --verify --deep "$APP_BUNDLE"
+else
+  bash "$ROOT_DIR/tools/package-macos-app.sh" "$APP_BUNDLE"
+fi
 
 mkdir -p "$OUT_DIR"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdhub-dmg.XXXXXX")"
@@ -49,6 +54,9 @@ ln -s /Applications "$STAGE_DIR/Applications"
 cat > "$STAGE_DIR/$GUIDE_NAME" <<GUIDE
 RD Agent Hub ${VERSION} — macOS 安装指南
 ========================================
+
+【Beta】目前只有 Mac 版（Apple 芯片）。远程 AI 还在 Beta 阶段，可能不稳定，
+功能和界面也会调整。遇到问题请到 github.com/Mydstiny/rd-agent-hub/issues 反馈。
 
 RD Agent Hub 是免费、开源（MIT）的菜单栏应用，让鸿蒙设备上的 RemoteDesktop
 通过局域网或虚拟组网驱动这台 Mac 上已安装的编程 AI（Codex、Claude Code、pi、
@@ -87,6 +95,9 @@ DSH、Antigravity）。它不读取、不保存任何 AI 工具的登录凭据�
 ----------------------------------------
 RD Agent Hub ${VERSION} — macOS Install Guide
 ----------------------------------------
+
+BETA: Mac only for now (Apple silicon). Remote AI is in beta: it may be unstable, and
+features and screens may change. Report problems at github.com/Mydstiny/rd-agent-hub/issues
 
 RD Agent Hub is a free, open-source (MIT) menu-bar app that lets RemoteDesktop on
 HarmonyOS drive the coding AIs already installed on this Mac over LAN or a virtual

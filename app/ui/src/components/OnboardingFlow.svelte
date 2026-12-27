@@ -165,6 +165,7 @@
           <img class="hero-emblem" src={hubLogo} alt="" draggable="false" />
           <h1 class="onb-title">{dict.onb1Title}</h1>
           <p class="onb-desc">{dict.onb1Body}</p>
+          <p class="onb-beta"><span class="beta-chip">Beta</span>{dict.onbBeta}</p>
           <div class="info-card" in:rise|global={{ delay: 160 }}>
             <div class="info-head">
               <span class="info-icon ok"><Icon name="check" size={13} /></span>
@@ -519,6 +520,27 @@
     text-align: center;
     line-height: 1.3;
     text-wrap: balance;
+  }
+
+  .onb-beta {
+    font-size: var(--fs-caption, 11px);
+    color: var(--text-3);
+    text-align: center;
+    line-height: 1.5;
+    max-width: 320px;
+    text-wrap: pretty;
+  }
+
+  .beta-chip {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
   }
 
   .onb-desc {

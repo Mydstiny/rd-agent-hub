@@ -1,9 +1,9 @@
 name: Release
 
+# By hand only. While the Hub is in beta, releases are Mac only and are packaged on the maintainer's Mac: the lasting
+# self-signed identity lives there, and with it users keep the Accessibility permission across updates. A build made
+# here is signed ad hoc, and its Windows and Linux programs are untested.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
