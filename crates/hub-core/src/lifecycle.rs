@@ -320,7 +320,7 @@ impl HubRuntime {
             let _ = self.publish_unmanaged_queue_state(sid, &managed.native_id, summary);
         } else {
             let _ = self.db.upsert_session(&managed.native_id, &summary, false);
-            let _ = self.publish_session_upserted(&summary);
+            let _ = self.publish_session_let_go(&summary);
         }
     }
 

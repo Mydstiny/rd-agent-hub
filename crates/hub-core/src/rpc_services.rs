@@ -20,8 +20,8 @@ use hub_proto::{
     CheckpointRestoredDetail, DiffScope, ErrorCode, EventKind, FsListParams, FsListResult,
     FsReadParams, FsReadResult, FsSearchParams, FsSearchResult, GitCommitParams, GitCommitResult,
     GitDiffParams, GitDiffResult, GitDraftResult, GitPrParams, GitPrResult, GitStateResult,
-    GitUpdatedEvent, NoticeCode, NoticeLevel, RewindCap, SessionControl, SessionPending,
-    SessionStatus, SessionTakeParams, SidParams, WorktreeRemoveParams,
+    GitUpdatedEvent, NoticeCode, NoticeLevel, RewindCap, SessionControl, SessionOrigin,
+    SessionPending, SessionStatus, SessionTakeParams, SidParams, WorktreeRemoveParams,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -514,6 +514,7 @@ impl HubRuntime {
                         summary.updated_at = now;
                         summary.pending = SessionPending::default();
                         summary.live = None;
+                        summary.origin = SessionOrigin::Hub;
                         summary.queued = 0;
                         self.db.upsert_session(&new_native_id, &summary, false)?;
                         self.db.set_session_worktree_info(&new_sid, wt.as_ref())?;

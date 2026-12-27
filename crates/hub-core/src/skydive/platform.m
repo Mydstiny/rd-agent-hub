@@ -572,6 +572,7 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
         if (!field) {
             // Put away on the Mac: bring the composer back, as the button on the phone does.
             if (!check(ctx)) return "FORBIDDEN";
+            if (typing()) return "MAC_IN_USE";
             before = NSWorkspace.sharedWorkspace.frontmostApplication;
             field = bringUp(app, pid, &window);
         }
@@ -582,8 +583,9 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
             if (present < 0) return handBack("FOCUS_REQUIRED", before, pid);
             if (present > 0) return handBack("DRAFT_EXISTS", before, pid);
             if (!check(ctx)) return handBack("FORBIDDEN", before, pid);
+            // Also when Skydive holds the keyboard: it may just have been brought up under somebody's hands.
+            if (typing()) return handBack("MAC_IN_USE", before, pid);
             if (!holdsKeys(pid)) {
-                if (typing()) return handBack("MAC_IN_USE", before, pid);
                 NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
                 if (!before && front.processIdentifier != pid) before = front;
                 takeKeys(app, window, field, pid);
@@ -608,11 +610,20 @@ const char *rd_sky_command(const uint8_t *text, size_t len, CheckLease check, co
         if (!check(ctx) || rd_sky_available() != pid) return handBack("FILLED", before, pid);
         pressSubmit(pid);
         // Sent is what empties the composer (or replaces it); anything else is left filled for the user to see.
-        for (int i = 0; i < 12; i++) {
+        // A Skydive too busy to answer says nothing about it.
+        AXError read = kAXErrorSuccess;
+        for (int i = 0, away = 0; i < 12; i++) {
             usleep(100000);
-            if (lengthOf(field) == 0 || composer(app, pid) == nil) return handBack("SENT", before, pid);
+            CFTypeRef count = NULL;
+            read = AXUIElementCopyAttributeValue((__bridge AXUIElementRef)field, kAXNumberOfCharactersAttribute, &count);
+            id left = CFBridgingRelease(count);
+            if (read == kAXErrorInvalidUIElement) return handBack("SENT", before, pid);
+            if (read == kAXErrorCannotComplete) { away = 0; continue; }
+            if ([left isKindOfClass:NSNumber.class] && [left integerValue] == 0) return handBack("SENT", before, pid);
+            away = composer(app, pid) ? 0 : away + 1;
+            if (away == 3) return handBack("SENT", before, pid);
         }
-        return handBack("FILLED", before, pid);
+        return handBack(read == kAXErrorCannotComplete ? "OUTCOME_UNKNOWN" : "FILLED", before, pid);
     }
 }
 

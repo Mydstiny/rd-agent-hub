@@ -3290,7 +3290,8 @@ fn claude_session_tail_config(path: &Path, defaults: &ClaudeUserDefaults) -> Opt
         }
     }
 
-    if model.is_none()
+    // The mode is written with the user's messages: a long turn leaves none in the tail.
+    if (model.is_none() || mode_raw.is_none())
         && let Ok(head) = read_jsonl_or_zstd_head(path, 128)
     {
         for v in head.iter().rev() {
@@ -4294,6 +4295,26 @@ mod session_time_tests {
         let meta = parse_claude_session_meta(&p).unwrap();
         assert_eq!(meta.config.model.as_deref(), Some("claude-opus-5-6"));
         assert_eq!(meta.app, Some(hub_proto::HarnessApp::Desktop));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_turn_does_not_hide_the_mode_of_a_session() {
+        let dir = std::env::temp_dir().join(format!("rdhub-claude-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("31111111-2222-3333-4444-555555555555.jsonl");
+        let user = "{\"type\":\"user\",\"permissionMode\":\"plan\",\"cwd\":\"/tmp\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+        let filler = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}\n",
+            "x".repeat(300 * 1024)
+        );
+        std::fs::write(&p, format!("{user}{filler}{filler}")).unwrap();
+        let defaults = ClaudeUserDefaults {
+            mode: Some("bypassPermissions".into()),
+            ..Default::default()
+        };
+        let config = claude_session_tail_config(&p, &defaults).unwrap();
+        assert_eq!(config.norm, NormMode::Plan);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

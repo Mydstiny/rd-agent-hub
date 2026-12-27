@@ -897,6 +897,43 @@ async fn source_choice_filters_the_session_list() {
         assert_eq!(titles, want, "{source:?}");
     }
 
+    // One the Hub holds stays visible, and letting go of it is told to the devices that show it.
+    let sid = rt
+        .db
+        .find_session_by_native(HarnessId::Codex, "cli")
+        .unwrap()
+        .unwrap()
+        .sid;
+    for (op, method, params) in [
+        ("take", MethodName::SessionTake, json!({ "sid": sid })),
+        (
+            "hide",
+            MethodName::HarnessSetSource,
+            json!({ "harness": "codex", "source": "desktop" }),
+        ),
+    ] {
+        rt.dispatch_rpc(&ctx, method, params, Some(format!("op-let-go-{op}")))
+            .await
+            .unwrap();
+    }
+    let since = rt.db.current_event_seq().unwrap();
+    rt.dispatch_rpc(
+        &ctx,
+        MethodName::SessionRelease,
+        json!({ "sid": sid }),
+        Some("op-let-go-release".into()),
+    )
+    .await
+    .unwrap();
+    let told = rt.db.events_since(since).unwrap().unwrap();
+    assert!(
+        told.iter()
+            .any(|e| e.kind == hub_proto::EventKind::SessionUpserted
+                && e.body["session"]["sid"] == json!(sid)
+                && e.body["session"]["control"] == "resumable"),
+        "{told:?}"
+    );
+
     rt.close_all_sessions().await;
     let _ = fs::remove_dir_all(&base);
 }

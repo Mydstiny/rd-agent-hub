@@ -307,7 +307,7 @@ impl HubRuntime {
                 st.summary.clone()
             };
             let _ = self.db.upsert_session(&evicted.native_id, &summary, false);
-            let _ = self.publish_session_upserted(&summary);
+            let _ = self.publish_session_let_go(&summary);
         }
         count
     }
@@ -1424,7 +1424,7 @@ impl HubRuntime {
         summary.control = SessionControl::Resumable;
         self.db
             .upsert_session(&managed.native_id, &summary, false)?;
-        self.publish_session_upserted(&summary)?;
+        self.publish_session_let_go(&summary)?;
         Ok(json!({}))
     }
 
@@ -4327,7 +4327,7 @@ impl HubRuntime {
                 summary.control = SessionControl::Resumable;
                 summary.live = None;
                 let _ = self.db.upsert_session(&evicted.native_id, &summary, false);
-                let _ = self.publish_session_upserted(&summary);
+                let _ = self.publish_session_let_go(&summary);
             }
         }
 
@@ -4377,7 +4377,7 @@ impl HubRuntime {
             summary.control = SessionControl::Resumable;
             summary.live = None;
             let _ = self.db.upsert_session(&evicted.native_id, &summary, false);
-            let _ = self.publish_session_upserted(&summary);
+            let _ = self.publish_session_let_go(&summary);
         }
         Ok(())
     }

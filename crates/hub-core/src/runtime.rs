@@ -805,11 +805,16 @@ impl HubRuntime {
         // An app update moves the engine it carries.
         apply_preferred_paths(&cfg, &self.manual_paths);
         let env = self.login_env.read().unwrap().clone();
-        let (infos, reports) = probe_all_harnesses(&cfg, &self.compat, &env, &self.adapters).await;
+        let (mut infos, reports) =
+            probe_all_harnesses(&cfg, &self.compat, &env, &self.adapters).await;
 
         // Devices that connected while this ran got an empty list: tell them now, before the quotas,
         // which take seconds more.
         let changed: Vec<HarnessInfo> = {
+            // The user may have chosen another source while the probe ran.
+            for info in &mut infos {
+                info.source = self.config.read().unwrap().harness_source(info.id);
+            }
             let mut cache = self.harness_cache.write().unwrap();
             let changed = infos
                 .iter()
@@ -866,7 +871,9 @@ impl HubRuntime {
         self.auth_recheck_wake.notify_one();
     }
 
-    fn store_harness_info(&self, fresh: HarnessInfo) {
+    fn store_harness_info(&self, mut fresh: HarnessInfo) {
+        // The user may have chosen another source while the probe ran.
+        fresh.source = self.config.read().unwrap().harness_source(fresh.id);
         {
             let mut cache = self.harness_cache.write().unwrap();
             let Some(slot) = cache.iter_mut().find(|h| h.id == fresh.id) else {
@@ -876,6 +883,7 @@ impl HubRuntime {
                 && slot.error.as_ref().map(|e| e.code) == fresh.error.as_ref().map(|e| e.code)
                 && slot.version == fresh.version
                 && slot.apps == fresh.apps
+                && slot.source == fresh.source
             {
                 return;
             }
@@ -1096,7 +1104,7 @@ impl HubRuntime {
                     };
                     self.settle_detached(&sess);
                     let _ = self.db.upsert_session(&sess.native_id, &summary, false);
-                    let _ = self.publish_session_upserted(&summary);
+                    let _ = self.publish_session_let_go(&summary);
                 }
                 let _ = self.spectate.stop(sid).await;
             }
@@ -1885,6 +1893,12 @@ impl HubRuntime {
         if self.is_hidden_by_source(summary) {
             return Ok(());
         }
+        self.publish_session_let_go(summary)
+    }
+
+    /// The Hub no longer holds this conversation. Devices saw it until now, so they are told even if its
+    /// source is one the user chose not to see: it leaves their list with the next listing.
+    pub(crate) fn publish_session_let_go(&self, summary: &SessionSummary) -> HubResult<()> {
         let val = serde_json::to_value(SessionUpsertedEvent {
             session: summary.clone(),
         })?;
