@@ -15,7 +15,10 @@ ICON_PNG="$ROOT_DIR/app/src-tauri/icons/icon.png"
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "Building rd-agent-hub-app (release, custom-protocol)..."
   (cd "$ROOT_DIR/app/ui" && npm run build)
-  (cd "$ROOT_DIR" && cargo build -p rd-agent-hub-app --release --features custom-protocol)
+  # Panic messages carry source paths: without this the program would hold the builder's home folder, user name included.
+  REMAP="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$ROOT_DIR=/src --remap-path-prefix=$HOME=/home"
+  (cd "$ROOT_DIR" && RUSTFLAGS="${RUSTFLAGS:-} $REMAP" CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=/home" \
+    cargo build -p rd-agent-hub-app --release --features custom-protocol)
 fi
 
 rm -rf "$APP_BUNDLE"
