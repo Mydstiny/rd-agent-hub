@@ -4,16 +4,16 @@
 
   /**
    * Refresh as one shape that never cuts: the arrow's ring draws in to a short arc and turns while the work runs,
-   * closes when it is done, a tick is drawn in its place, and the arrow draws itself again. The label shimmers
-   * meanwhile. A failed run goes straight back to the arrow; the caller shows the error.
+   * closes when it is done, a tick is drawn in its place, and the arrow draws itself again. A light runs round the
+   * capsule's rim with the arc, at the same pace, and closes with it. A failed run goes straight back to the arrow; the caller shows the error.
    */
   let {
     label,
     doneLabel,
     action,
     busy = false,
-    className = 'link-action',
-    size = 13,
+    className = 'capsule',
+    size = 13.5,
     onbusychange,
   }: {
     label: string;
@@ -111,6 +111,7 @@
   aria-label={label}
   onclick={run}
 >
+  <span class="rim" aria-hidden="true"><span class="light"></span></span>
   <svg
     width={size}
     height={size}
@@ -134,14 +135,91 @@
     {#if phase === 'done'}
       <span class="label" in:fadeQuick={{ delay: 90 }} out:fadeQuick>{doneLabel}</span>
     {:else}
-      <span class="label" class:shimmer={phase === 'busy'} in:fadeQuick={{ delay: 90 }} out:fadeQuick>{label}</span>
+      <span class="label" in:fadeQuick={{ delay: 90 }} out:fadeQuick>{label}</span>
     {/if}
   </span>
 </button>
 
 <style>
   .refresh {
-    gap: 5px;
+    position: relative;
+    gap: 6px;
+  }
+
+  /* A small glass capsule: it reads as a button at rest, lit from above like the other controls. */
+  .capsule {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    padding: 0 12px 0 9px;
+    border-radius: var(--radius-full);
+    font-size: var(--fs-footnote);
+    font-weight: var(--fw-medium);
+    white-space: nowrap;
+    color: var(--text-1);
+    background: var(--capsule-bg);
+    box-shadow: var(--capsule-shadow);
+    transition:
+      background var(--dur-quick) var(--ease-std),
+      box-shadow var(--dur-std) var(--ease-std),
+      transform var(--dur-std) var(--ease-spring);
+  }
+  .capsule:hover:not(.busy) {
+    background: var(--capsule-bg-hover);
+    box-shadow: var(--capsule-shadow-hover);
+  }
+
+  /* 1.5px ring cut out of a turning light. */
+  .rim {
+    position: absolute;
+    inset: 0;
+    padding: 1.5px;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--dur-slow) var(--ease-std);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+  .light {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 160%;
+    aspect-ratio: 1;
+    translate: -50% -50%;
+    background: conic-gradient(
+      transparent 0turn,
+      transparent 0.5turn,
+      color-mix(in srgb, var(--accent) 45%, transparent) 0.78turn,
+      var(--accent) 0.98turn,
+      transparent 1turn
+    );
+  }
+  .busy .rim {
+    opacity: 1;
+  }
+  .busy .light {
+    animation: turn 1500ms linear infinite;
+  }
+  .done .rim {
+    opacity: 0;
+    transition: opacity 700ms var(--ease-std) 260ms;
+  }
+  .done .light {
+    background: var(--accent);
+  }
+
+  /* The arrow leans into the turn it is about to make. */
+  .refresh.idle:hover .rotor {
+    transform: rotate(35deg);
   }
   .refresh:active:not(.busy) {
     transform: scale(0.96);
@@ -161,6 +239,9 @@
   }
   .rotor {
     transform-origin: 12px 12px;
+  }
+  .idle .rotor {
+    transition: transform 420ms var(--ease-spring);
   }
   .arc {
     stroke-dasharray: 83 100;
@@ -187,6 +268,14 @@
   .busy .track {
     opacity: 0.16;
   }
+  .busy .arc,
+  .done .arc,
+  .done .tick {
+    stroke: var(--accent);
+  }
+  .busy .label {
+    color: var(--text-2);
+  }
   .busy .arc {
     stroke-dasharray: 28 100;
     stroke-dashoffset: -55;
@@ -200,7 +289,7 @@
   }
   .busy .rotor,
   .done .rotor {
-    animation: turn 1050ms linear infinite;
+    animation: turn 1000ms linear infinite;
   }
 
   /* Done: the ring closes and gives way to the tick. */
@@ -219,10 +308,6 @@
       stroke-dashoffset 380ms var(--ease-spring) 220ms,
       opacity 1ms linear 220ms;
   }
-  .done {
-    color: var(--text-1);
-  }
-
   .reset .arc {
     stroke-dasharray: 0 100;
     opacity: 0;
@@ -242,12 +327,20 @@
   }
   .label {
     grid-area: 1 / 1;
+    transition: color var(--dur-std) var(--ease-std);
   }
 
   @media (prefers-reduced-motion: reduce) {
     .busy .rotor,
-    .done .rotor {
+    .done .rotor,
+    .busy .light {
       animation: none;
+    }
+    .busy .light {
+      background: color-mix(in srgb, var(--accent) 50%, transparent);
+    }
+    .refresh.idle:hover .rotor {
+      transform: none;
     }
     .arc,
     .done .arc,
