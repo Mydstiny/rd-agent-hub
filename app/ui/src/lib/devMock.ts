@@ -55,7 +55,7 @@ function engine(
 }
 
 const snapshot: HubSnapshotDto = {
-  version: '0.1.0',
+  version: '0.1.1',
   protocol: 2,
   instanceId: '01JDEVMOCK0000000000000000',
   hostName: 'Studio-Mac',
@@ -121,7 +121,12 @@ const snapshot: HubSnapshotDto = {
       },
     }),
     engine('pi', 'pi', true, { version: '0.9.1' }),
-    engine('dsh', 'DSH', scenario !== 'empty'),
+    engine('dsh', 'DSH', scenario !== 'empty', {
+      apps: ['cli', 'desktop'],
+      version: '0.2.2-rc.5',
+      cliVersion: '0.2.2-rc.5',
+      desktopVersion: '0.2.2-rc.5',
+    }),
     scenario === 'empty'
       ? engine('agy', 'Antigravity', false, { apps: ['desktop'] })
       : engine('agy', 'Antigravity', true, {
@@ -336,7 +341,7 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return { listening: true, port: 9450, firewallState: 'open', detail: 'macOS Firewall disabled' };
     case 'check_for_updates':
       return {
-        currentVersion: '0.1.0',
+        currentVersion: '0.1.1',
         updateAvailable: false,
         checkedAt: Date.now(),
         activeSessionsWarning: false,
@@ -345,6 +350,13 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
       return { removedBlobs: 12, removedCheckpoints: 0, storage };
     case 'export_diagnostics':
       return { path: '~/Desktop/rd-agent-hub-diagnostics.zip', logCount: 4 };
+    case 'refresh_engines': {
+      await new Promise((r) => setTimeout(r, 1800));
+      if (params.get('rescan') === 'fail') throw new Error('mock');
+      const dsh = snapshot.engines.find((e) => e.id === 'dsh');
+      if (dsh) dsh.version = dsh.desktopVersion = '0.4.0-rc.1';
+      return null;
+    }
     case 'refresh_usage_stats': {
       const codex = snapshot.engines[0];
       if (codex.quota?.usage) codex.quota.usage.tokensToday += 18_000 + Math.floor(Math.random() * 40_000);

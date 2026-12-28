@@ -3,6 +3,7 @@
   import { DUR, fadeQuick, qrReveal } from '../lib/motion';
   import type { HubSnapshotDto, PairAddress, QrPairDto } from '../lib/types';
   import Icon from './Icons.svelte';
+  import RefreshButton from './RefreshButton.svelte';
 
   let {
     dict,
@@ -19,7 +20,7 @@
     qrPair?: QrPairDto | null;
     nowMs: number;
     busyAction: string | null;
-    onRefreshQr: () => void;
+    onRefreshQr: () => Promise<boolean>;
     onCopyLink: () => void;
     copiedLink: boolean;
   } = $props();
@@ -128,16 +129,15 @@
       </div>
 
       {#if !expired}
-        <button
-          type="button"
-          class="btn ghost sm"
-          disabled={generating}
-          onclick={onRefreshQr}
-          transition:fadeQuick
-        >
-          <Icon name="refresh" size={12} className={generating ? 'spin' : ''} />
-          {dict.qrRefresh}
-        </button>
+        <div class="qr-refresh" transition:fadeQuick>
+          <RefreshButton
+            label={dict.qrRefresh}
+            doneLabel={dict.qrRefreshDone}
+            className="btn ghost sm"
+            action={onRefreshQr}
+            busy={generating}
+          />
+        </div>
       {/if}
     </div>
 

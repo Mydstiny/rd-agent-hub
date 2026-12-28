@@ -746,8 +746,29 @@ input[type="search"] {
   }
 }
 
-.spin {
-  animation: spin var(--dur-spin) linear infinite;
+/* Work in progress on a text: a soft light passes over it (the house signature, 1.7 s). */
+.shimmer {
+  color: transparent;
+  background: linear-gradient(
+      100deg,
+      var(--text-3) 0%,
+      var(--text-3) 38%,
+      var(--text-1) 50%,
+      var(--text-3) 62%,
+      var(--text-3) 100%
+    )
+    0 0 / 300% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: shimmer 1700ms linear infinite;
+}
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
 }
 
 /* "Needs you / running" breathing dot. */
@@ -770,7 +791,7 @@ input[type="search"] {
     --press-btn: 1;
     --press-sm: 1;
   }
-  .spin,
+  .shimmer,
   .skeleton,
   .pulse-loop,
   .btn-spinner {

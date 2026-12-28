@@ -9,6 +9,7 @@
   } from '../lib/types';
   import { expand, fadeQuick } from '../lib/motion';
   import Icon from './Icons.svelte';
+  import RefreshButton from './RefreshButton.svelte';
   import SegmentedControl from './SegmentedControl.svelte';
   import Toggle from './Toggle.svelte';
 
@@ -63,7 +64,7 @@
     onSetLogLevel: (level: string) => void;
     onClearCache: () => void;
     onCheckFirewall: () => void;
-    onCheckUpdates: () => void;
+    onCheckUpdates: () => Promise<boolean>;
     onExportDiag: () => void;
     onToggleLocale: () => void;
     onTogglePause: () => void;
@@ -561,15 +562,12 @@
           <span class="btn-label"><Icon name="trash" size={12} /> {dict.clearCache}</span>
           {#if busyAction === 'cache'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
         </button>
-        <button
-          type="button"
-          class="btn ghost sm full"
-          class:busy={busyAction === 'upd'}
-          onclick={onCheckUpdates}
-        >
-          <span class="btn-label"><Icon name="refresh" size={12} /> {dict.checkUpdates}</span>
-          {#if busyAction === 'upd'}<span class="btn-spinner" aria-hidden="true"></span>{/if}
-        </button>
+        <RefreshButton
+          label={dict.checkUpdates}
+          doneLabel={dict.checkUpdatesDone}
+          className="btn ghost sm full"
+          action={onCheckUpdates}
+        />
       </div>
 
       <button

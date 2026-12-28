@@ -43,6 +43,9 @@ pub struct EngineRowDto {
     pub source: HarnessSource,
     pub enabled: bool,
     pub version: Option<String>,
+    /// Both set when the command line and a desktop app with its own engine are here.
+    pub cli_version: Option<String>,
+    pub desktop_version: Option<String>,
     pub untested: bool,
     pub state: HarnessState,
     /// Installed, but its CLI has no sign-in.
@@ -424,7 +427,10 @@ pub async fn build_snapshot(state: &AppHubState) -> Result<HubSnapshotDto, Strin
                 .count();
             let quota = quotas.iter().find(|q| q.harness == rep.id).cloned();
             let manual_path = cfg.manual_harness_path(rep.id).unwrap_or("").to_string();
+            let versions = rt.engine_versions(rep.id);
             EngineRowDto {
+                cli_version: versions.cli,
+                desktop_version: versions.desktop,
                 id: engine_id_str(rep.id).to_string(),
                 display_name: engine_display_name(rep.id).to_string(),
                 installed: rep.installed,
@@ -1117,8 +1123,11 @@ pub async fn set_harness_path(
 
 #[tauri::command]
 pub async fn refresh_engines(app: AppHandle, state: State<'_, AppHubState>) -> Result<(), String> {
-    state.runtime.refresh_probes().await;
+    state.runtime.detect_engines().await;
     emit_state_changed(&app);
+    // Quotas and usage take seconds more and update the panel when they are there.
+    let runtime = Arc::clone(&state.runtime);
+    tauri::async_runtime::spawn(async move { runtime.refresh_quotas_and_usage().await });
     Ok(())
 }
 

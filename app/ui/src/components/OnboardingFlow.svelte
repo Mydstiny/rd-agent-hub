@@ -6,6 +6,7 @@
   import type { EngineRowDto, FirewallStatusDto, HubSnapshotDto, QrPairDto } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
+  import RefreshButton from './RefreshButton.svelte';
   import Toggle from './Toggle.svelte';
 
   let {
@@ -38,7 +39,7 @@
     onRefreshQr: () => void;
     onCopyLink: () => void;
     onToggleAutostart?: (enabled: boolean) => void;
-    onCheckFirewall?: () => void;
+    onCheckFirewall?: () => Promise<boolean>;
     onToggleTextHelper?: (enabled: boolean) => void;
     onOpenAxSettings?: (skydive?: boolean) => void;
     onComplete: () => void;
@@ -297,15 +298,7 @@
                 })}
               </span>
               {#if onCheckFirewall}
-                <button
-                  type="button"
-                  class="link-action"
-                  disabled={busyAction === 'fw'}
-                  onclick={onCheckFirewall}
-                >
-                  <Icon name="refresh" size={11} className={busyAction === 'fw' ? 'spin' : ''} />
-                  {dict.firewallCheck}
-                </button>
+                <RefreshButton label={dict.firewallCheck} doneLabel={dict.firewallCheckDone} action={onCheckFirewall} />
               {/if}
             </div>
             {#if fwLabel}

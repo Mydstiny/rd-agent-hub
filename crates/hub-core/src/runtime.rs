@@ -10,7 +10,7 @@ use crate::paths::{
     resolve_within_roots,
 };
 use crate::pki::{PkiManager, cert_is_time_valid, sha256_hex};
-use crate::probe::{DoctorHarnessReport, has_gh_cli, probe_all_harnesses};
+use crate::probe::{DoctorHarnessReport, EngineVersions, has_gh_cli, probe_all_harnesses};
 use crate::sessions::SessionManager;
 use crate::spectate::SpectateManager;
 use crate::storage::{
@@ -299,6 +299,9 @@ pub struct HubRuntime {
     pub adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>>,
     pub(crate) harness_cache: RwLock<Vec<HarnessInfo>>,
     pub(crate) doctor_cache: RwLock<Vec<DoctorHarnessReport>>,
+    engine_versions: RwLock<HashMap<HarnessId, EngineVersions>>,
+    /// What was installed when each engine was last probed.
+    engine_stamps: Mutex<HashMap<HarnessId, InstallStamp>>,
     /// Sign-ins in progress, each with the sender that cancels it (taken once used).
     sign_ins: Mutex<HashMap<HarnessId, Option<oneshot::Sender<()>>>>,
     pub(crate) connections: RwLock<HashMap<ConnKey, Arc<ConnectionHandle>>>,
@@ -337,6 +340,8 @@ impl Drop for HubRuntime {
     }
 }
 
+/// How often the engines' files are looked at for an install or update. Reads file metadata only.
+const ENGINE_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 /// How often the advertised network addresses are re-read to detect interface changes.
 const NETWORK_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 const SIGNED_OUT_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
@@ -361,6 +366,8 @@ impl Drop for SignInGuard {
         self.0.notify_ui_changed();
     }
 }
+
+type InstallStamp = Vec<Option<hub_adapters::common::ProgramStamp>>;
 
 fn apply_preferred_paths(config: &HubConfig, paths: &hub_adapters::SharedManualPaths) {
     let mut map = paths.write().unwrap();
@@ -501,6 +508,8 @@ impl HubRuntime {
             adapters,
             harness_cache: RwLock::new(Vec::new()),
             doctor_cache: RwLock::new(Vec::new()),
+            engine_versions: RwLock::new(HashMap::new()),
+            engine_stamps: Mutex::new(HashMap::new()),
             sign_ins: Mutex::new(HashMap::new()),
             connections: RwLock::new(HashMap::new()),
             device_revocations: Mutex::new(HashMap::new()),
@@ -604,6 +613,10 @@ impl HubRuntime {
 
             // Watch the advertised address list (Tailscale / EasyTier / Wi-Fi coming and going) and
             // push hub.updated so connected clients learn new endpoints without re-pairing.
+            let mut engine_tick = tokio::time::interval(ENGINE_WATCH_INTERVAL);
+            engine_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            engine_tick.tick().await;
+            let mut engines_pending = HashMap::new();
             let mut net_tick = tokio::time::interval(NETWORK_WATCH_INTERVAL);
             net_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             net_tick.tick().await;
@@ -738,6 +751,31 @@ impl HubRuntime {
                             }
                         }
                     }
+                    _ = engine_tick.tick() => {
+                        let Some(rt) = rt_weak.upgrade() else { break; };
+                        let look = {
+                            let rt = Arc::clone(&rt);
+                            let mut pending = std::mem::take(&mut engines_pending);
+                            tokio::task::spawn_blocking(move || {
+                                let changed = rt.changed_engines(&mut pending);
+                                (changed, pending)
+                            })
+                        };
+                        let Ok((changed, pending)) = look.await else { continue; };
+                        engines_pending = pending;
+                        for id in changed {
+                            tracing::info!(harness = ?id, "engine installed, updated or removed; probing again");
+                            tokio::select! {
+                                biased;
+                                res = shutdown_rx.changed() => {
+                                    if res.is_err() || *shutdown_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                                _ = rt.reprobe_harness(id) => {}
+                            }
+                        }
+                    }
                     _ = net_tick.tick() => {
                         let Some(rt) = rt_weak.upgrade() else { break; };
                         let Ok(addrs) = tokio::task::spawn_blocking(discover_local_addresses).await
@@ -838,15 +876,24 @@ impl HubRuntime {
         self.notify_ui_changed();
     }
 
+    /// Finds the engines again, then reads their quotas and usage, which takes seconds more.
     pub async fn refresh_probes(&self) {
+        self.detect_engines().await;
+        self.refresh_quotas_and_usage().await;
+    }
+
+    /// Finds the engines again: where they are, which version, whether they can be used.
+    pub async fn detect_engines(&self) {
         if !self.tuning.skip_login_env_capture {
             let fresh_env = capture_login_env().await;
             *self.login_env.write().unwrap() = fresh_env;
         }
         let cfg = self.config.read().unwrap().clone();
-        // An app update moves the engine it carries.
-        apply_preferred_paths(&cfg, &self.manual_paths);
         let env = self.login_env.read().unwrap().clone();
+        futures_util::future::join_all(
+            crate::probe::REAL_HARNESSES.map(|id| self.update_engine_choice(id, &cfg, &env)),
+        )
+        .await;
         let (mut infos, reports) =
             probe_all_harnesses(&cfg, &self.compat, &env, &self.adapters).await;
 
@@ -873,7 +920,9 @@ impl HubRuntime {
             }
         }
         self.notify_ui_changed();
+    }
 
+    pub async fn refresh_quotas_and_usage(&self) {
         for adapter in self.adapters.values() {
             if let Ok(snap) = adapter.quota().await {
                 let _ = self.record_quota_snapshot(snap.quota).await;
@@ -884,6 +933,62 @@ impl HubRuntime {
         self.notify_ui_changed();
     }
 
+    /// Decides which program the engine's adapter runs, and notes what is installed now.
+    async fn update_engine_choice(&self, id: HarnessId, cfg: &HubConfig, env: &LoginEnv) {
+        let stamp = crate::probe::install_stamp(id, cfg, env);
+        let choice = crate::probe::choose_engine(id, cfg, env).await;
+        {
+            // The user may have chosen something else while the programs answered; that choice probes again itself.
+            let now = self.config.read().unwrap();
+            if now.harness_source(id) != cfg.harness_source(id)
+                || now.manual_harness_path(id) != cfg.manual_harness_path(id)
+            {
+                return;
+            }
+            let mut paths = self.manual_paths.write().unwrap();
+            match choice.path {
+                Some(p) => paths.insert(id, p),
+                None => paths.remove(&id),
+            };
+        }
+        self.engine_versions
+            .write()
+            .unwrap()
+            .insert(id, choice.versions);
+        self.engine_stamps.lock().unwrap().insert(id, stamp);
+    }
+
+    /// The versions of the engine's command line and desktop app, when both are here.
+    pub fn engine_versions(&self, id: HarnessId) -> EngineVersions {
+        self.engine_versions
+            .read()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Engines installed, updated or removed since they were last probed. `pending` holds what the last look saw:
+    /// one counts only once it has stopped changing, as an installer takes a while.
+    fn changed_engines(&self, pending: &mut HashMap<HarnessId, InstallStamp>) -> Vec<HarnessId> {
+        let cfg = self.config.read().unwrap().clone();
+        let env = self.login_env.read().unwrap().clone();
+        let known = self.engine_stamps.lock().unwrap().clone();
+        let mut changed = Vec::new();
+        for (id, old) in known {
+            let now = crate::probe::install_stamp(id, &cfg, &env);
+            if now == old {
+                pending.remove(&id);
+            } else if pending.get(&id) == Some(&now) {
+                pending.remove(&id);
+                changed.push(id);
+            } else {
+                pending.insert(id, now);
+            }
+        }
+        changed
+    }
+
     /// Probes one harness again and tells everyone when its state changed.
     pub async fn reprobe_harness(&self, id: HarnessId) {
         let Ok(adapter) = self.get_adapter(id) else {
@@ -891,8 +996,20 @@ impl HubRuntime {
         };
         let cfg = self.config.read().unwrap().clone();
         let env = self.login_env.read().unwrap().clone();
-        let (mut fresh, _) =
+        self.update_engine_choice(id, &cfg, &env).await;
+        let (mut fresh, report) =
             crate::probe::probe_one_harness(&cfg, &self.compat, &env, adapter.as_ref()).await;
+        // The path and version shown on this computer.
+        if let Some(slot) = self
+            .doctor_cache
+            .write()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == id)
+        {
+            let enabled = slot.enabled;
+            *slot = DoctorHarnessReport { enabled, ..report };
+        }
         let known_models = self
             .harness_cache
             .read()
@@ -1545,7 +1662,6 @@ impl HubRuntime {
         if current.source == source {
             return Ok(current);
         }
-        apply_preferred_paths(&cfg, &self.manual_paths);
         let harness = {
             let mut cache = self.harness_cache.write().unwrap();
             let slot = cache.iter_mut().find(|h| h.id == id);

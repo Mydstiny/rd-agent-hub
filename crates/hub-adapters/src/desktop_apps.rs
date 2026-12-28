@@ -40,6 +40,21 @@ fn dsh_engine_in(app: &Path) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+/// Files that are replaced when the engine's desktop app is installed or updated.
+pub fn install_marks(id: HarnessId) -> Vec<PathBuf> {
+    app_paths(id)
+        .into_iter()
+        .map(|app| {
+            if cfg!(target_os = "macos") {
+                app.join("Contents/Info.plist")
+            } else {
+                app
+            }
+        })
+        .chain(bundled_engine(id))
+        .collect()
+}
+
 fn app_paths(id: HarnessId) -> Vec<PathBuf> {
     let names: &[&str] = match id {
         HarnessId::Codex => &["ChatGPT", "Codex"],
