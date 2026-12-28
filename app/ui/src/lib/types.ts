@@ -68,6 +68,9 @@ export interface EngineRowDto {
   source: EngineSource;
   enabled: boolean;
   version?: string | null;
+  /** Both set when the command line and a desktop app with its own engine are here. */
+  cliVersion?: string | null;
+  desktopVersion?: string | null;
   untested: boolean;
   state: EngineState;
   /** Installed, but its CLI has no sign-in. */

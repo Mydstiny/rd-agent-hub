@@ -1153,6 +1153,16 @@ pub fn file_signature(path: &Path) -> Option<FileSignature> {
     Some((meta.len(), mtime_nanos, file_inode(path)))
 }
 
+/// Which copy of a program is installed: where it really is, and which file that is. An update changes it even
+/// when the path (or a link to it) stays the same.
+pub type ProgramStamp = (PathBuf, FileSignature);
+
+pub fn program_stamp(path: &Path) -> Option<ProgramStamp> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let signature = file_signature(&real)?;
+    Some((real, signature))
+}
+
 /// Returns `true` if `path`'s `(len, mtime, inode)` changed relative to `prev`, updating `prev`.
 pub fn file_signature_changed(path: &Path, prev: &mut Option<FileSignature>) -> bool {
     let cur = file_signature(path);

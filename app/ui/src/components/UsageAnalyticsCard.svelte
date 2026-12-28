@@ -1,5 +1,6 @@
 <script lang="ts">
   import AnimatedNumber from './AnimatedNumber.svelte';
+  import RefreshButton from './RefreshButton.svelte';
   import { fmt, type Dict } from '../lib/i18n';
   import type { EngineRowDto, QuotaModelUsage, QuotaWindow } from '../lib/types';
   import Icon from './Icons.svelte';
@@ -7,13 +8,11 @@
   let {
     dict,
     engines,
-    busyRefresh = false,
     onRefresh,
   }: {
     dict: Dict;
     engines: EngineRowDto[];
-    busyRefresh?: boolean;
-    onRefresh?: () => void;
+    onRefresh?: () => Promise<boolean>;
   } = $props();
 
   let scope = $state<string>('all');
@@ -201,15 +200,7 @@
   <div class="section-head">
     <span class="section-title">{dict.usageAnalyticsTitle}</span>
     {#if onRefresh}
-      <button
-        type="button"
-        class="link-action"
-        disabled={busyRefresh}
-        onclick={onRefresh}
-      >
-        <Icon name="refresh" size={11.5} className={busyRefresh ? 'spin' : ''} />
-        {dict.usageRefresh}
-      </button>
+      <RefreshButton label={dict.usageRefresh} doneLabel={dict.usageRefreshDone} action={onRefresh} />
     {/if}
   </div>
 

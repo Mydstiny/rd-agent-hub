@@ -2,7 +2,7 @@
   import AnimatedNumber from './AnimatedNumber.svelte';
   import { flip } from 'svelte/animate';
   import { fmt, type Dict, type Locale } from '../lib/i18n';
-  import { DUR, EASE, expand, pop, reducedMotion } from '../lib/motion';
+  import { DUR, EASE, expand, fadeQuick, pop, reducedMotion } from '../lib/motion';
   import type {
     ActiveSessionDto,
     EngineRowDto,
@@ -13,6 +13,7 @@
   } from '../lib/types';
   import EngineBadge from './EngineBadge.svelte';
   import Icon from './Icons.svelte';
+  import RefreshButton from './RefreshButton.svelte';
   import SegmentedControl from './SegmentedControl.svelte';
   import Toggle from './Toggle.svelte';
   import UsageAnalyticsCard from './UsageAnalyticsCard.svelte';
@@ -36,8 +37,8 @@
     locale: Locale;
     snapshot: HubSnapshotDto;
     busyAction: string | null;
-    onRescanEngines: () => void;
-    onRefreshUsage?: () => void;
+    onRescanEngines: () => Promise<boolean>;
+    onRefreshUsage?: () => Promise<boolean>;
     onToggleEngine: (engine: EngineRowDto, enabled: boolean) => void;
     onSetEngineSource: (engineId: string, source: string) => void;
     onSaveEnginePath: (engineId: string, path: string) => void;
@@ -47,6 +48,7 @@
     onError: (err: unknown) => void;
   } = $props();
 
+  let rescanning = $state(false);
   let expandedEngine = $state<string | null>(null);
   let pathDrafts = $state<Record<string, string>>({});
   let copiedEndpoint = $state<string | null>(null);
@@ -163,6 +165,21 @@
 
   function desktopOnly(eng: EngineRowDto): boolean {
     return !eng.installed && eng.apps.includes('desktop');
+  }
+
+  /** With a command line and a desktop app of different versions: which one runs. */
+  function engineInUse(eng: EngineRowDto): string | null {
+    const { cliVersion: cli, desktopVersion: desktop } = eng;
+    if ((!cli && !desktop) || eng.manualPath) return null;
+    const usesDesktop = eng.version === desktop && desktop !== cli;
+    const name = (d: boolean) => (d ? dict.engineSourceDesktop : dict.engineSourceCli);
+    const other = usesDesktop ? cli : desktop;
+    return fmt(other ? dict.engineInUse : dict.engineInUseOnly, {
+      app: name(usesDesktop),
+      version: (usesDesktop ? desktop : cli) ?? '',
+      other: name(!usesDesktop),
+      otherVersion: other ?? '',
+    });
   }
 
   function windowTitle(w: QuotaWindow): string {
@@ -290,7 +307,6 @@
   <UsageAnalyticsCard
     {dict}
     engines={snapshot.engines}
-    busyRefresh={busyAction === 'usage'}
     onRefresh={onRefreshUsage}
   />
 
@@ -298,15 +314,12 @@
   <section class="section">
     <div class="section-head">
       <span class="section-title">{dict.enginesTitle}</span>
-      <button
-        type="button"
-        class="link-action"
-        disabled={busyAction === 'rescan'}
-        onclick={onRescanEngines}
-      >
-        <Icon name="refresh" size={11.5} className={busyAction === 'rescan' ? 'spin' : ''} />
-        {dict.rescan}
-      </button>
+      <RefreshButton
+        label={dict.rescan}
+        doneLabel={dict.rescanDone}
+        action={onRescanEngines}
+        onbusychange={(b) => (rescanning = b)}
+      />
     </div>
 
     <div class="group-card">
@@ -356,7 +369,12 @@
                   <span class="meta-ok">{dict.engineReady}</span>
                 {/if}
                 {#if eng.version}
-                  <span class="meta-ver tnum truncate">· {eng.version}</span>
+                  <span class="meta-ver tnum truncate">
+                    ·
+                    {#key eng.version}
+                      <span class="ver-text" class:shimmer={rescanning} in:fadeQuick>{eng.version}</span>
+                    {/key}
+                  </span>
                 {/if}
               </div>
             </div>
@@ -450,6 +468,9 @@
                       keyboardSelects={false}
                       onchange={(v) => onSetEngineSource(eng.id, v)}
                     />
+                    {#if engineInUse(eng)}
+                      <span class="engine-in-use tnum">{engineInUse(eng)}</span>
+                    {/if}
                   </div>
                 {/if}
                 <div class="drawer-row">
@@ -919,6 +940,11 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .engine-in-use {
+    font-size: var(--fs-caption);
+    color: var(--text-2);
   }
 
   .path-label {

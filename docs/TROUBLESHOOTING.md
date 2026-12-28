@@ -56,20 +56,21 @@ Open **Settings → Network** inside the tray popover and run the firewall self-
 
 ## 3. Harness Not Detected, Wrong `PATH`, or `HARNESS_NOT_LOGGED_IN`
 
-RD Agent Hub captures your interactive login shell `PATH` once at startup (macOS/Linux) so binaries installed via Homebrew, nvm, volta, fnm, mise, or `~/.local/bin` are discovered automatically.
+RD Agent Hub captures your interactive login shell `PATH` at startup and on **Rescan** (macOS/Linux) so binaries installed via Homebrew, nvm, volta, fnm, mise, or `~/.local/bin` are discovered automatically.
 
 ### Harness shows "Not installed"
 1. Verify the CLI works in your regular terminal:
    ```sh
    which codex claude pi agy dsh
    ```
+   Codex, Claude Code and DSH can also use the engine inside their desktop app: with both installed, the newer one runs unless you pick one under **Conversations from**. Hub 0.1.0 does not do this for DSH; there, enter `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh` as the path.
 2. In the RD Agent Hub tray popover, expand that harness row:
    - Enter the full executable path manually (for example `/opt/homebrew/bin/codex` or `~/.local/bin/agy`), **or**
-   - Click **Re-detect** to recapture your login shell environment and re-probe all harnesses.
+   - Click **Rescan** to recapture your login shell environment and re-probe all harnesses.
 3. Run `hub-cli doctor` from a terminal to inspect detected executable paths, versions, and capabilities.
 
 ### Harness shows `HARNESS_NOT_LOGGED_IN`
-RD Agent Hub **never** reads, stores, or refreshes agent credentials. Sign in directly in the harness's own CLI on your computer, then click **Re-detect** in RD Agent Hub:
+RD Agent Hub **never** reads, stores, or refreshes agent credentials. Sign in directly in the harness's own CLI on your computer, then click **Rescan** in RD Agent Hub:
 - **Codex**: run `codex` (or `codex login`) in Terminal.
 - **Claude Code**: expand its row in the popover, click **Sign in** and finish in the browser within 5 minutes (the Hub runs `claude auth login`; a paired device cannot start this). Or run `claude` in Terminal and complete its login flow. With an API key or another provider set for the CLI there is nothing to sign in to. A provider set only in a project's `.claude/settings.json` is not visible to `claude auth status`: the row may say **Not signed in** until the first answered turn, and messages can be sent all the same.
 - **pi**: configure your provider inside `pi` locally.

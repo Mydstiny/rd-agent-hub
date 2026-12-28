@@ -2,10 +2,10 @@ use crate::agy_local;
 use crate::classify::classify_tool;
 use crate::common::{
     IncomingJsonRpc, IncrementalJsonlCursor, InlineSupport, JsonRpcClient, ProcessSpawner,
-    ReadyAttachment, RealProcessSpawner, RpcFailure, SpawnRequest, VERSION_PROBE_TIMEOUT,
-    edit_line_counts, exit_notice_data, exit_reason, file_uri, global_downgrade_cache,
-    locate_binary, make_id, now_ms, probe_binary_version, read_attachments, run_cli_oneshot,
-    text_with_file_paths, turn_failure_data,
+    ProgramStamp, ReadyAttachment, RealProcessSpawner, RpcFailure, SpawnRequest,
+    VERSION_PROBE_TIMEOUT, edit_line_counts, exit_notice_data, exit_reason, file_uri,
+    global_downgrade_cache, locate_binary, make_id, now_ms, probe_binary_version, program_stamp,
+    read_attachments, run_cli_oneshot, text_with_file_paths, turn_failure_data,
 };
 use crate::watch::spawn_watch;
 use crate::{
@@ -1315,6 +1315,8 @@ fn extract_acp_content_text(val: Option<&Value>) -> Option<String> {
 struct AgyDaemon {
     rpc: Arc<JsonRpcClient>,
     routes: Arc<Mutex<HashMap<String, Arc<AcpSessionRoute>>>>,
+    /// The program it runs: another one is there after an update.
+    program: Option<ProgramStamp>,
 }
 
 /// Antigravity CLI (`agy`) adapter using ACP JSON-RPC 2.0 (`agy acp --stdio`, 04-adapters.md section 5).
@@ -1434,12 +1436,20 @@ impl AgyAdapter {
 
     async fn ensure_daemon(&self, cwd: &Path) -> AdapterResult<Arc<AgyDaemon>> {
         let mut guard = self.daemon.lock().await;
-        if let Some(ref d) = *guard {
-            return Ok(Arc::clone(d));
-        }
-
         let env = self.last_env.lock().unwrap().clone();
-        let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        let exe = self.resolve_exe(&env);
+        let program = exe.as_deref().and_then(program_stamp);
+        if let Some(ref d) = *guard {
+            let updated = program.is_some() && program != d.program;
+            if !(updated && d.routes.lock().unwrap().is_empty()) {
+                return Ok(Arc::clone(d));
+            }
+            // Updated, and nothing runs on the old one.
+            if let Some(old) = guard.take() {
+                old.rpc.shutdown().await;
+            }
+        }
+        let exe = exe.ok_or(AdapterError::Missing)?;
         let io = self
             .spawner
             .spawn(SpawnRequest {
@@ -1455,6 +1465,7 @@ impl AgyAdapter {
         let daemon = Arc::new(AgyDaemon {
             rpc: Arc::clone(&rpc),
             routes: Arc::new(Mutex::new(HashMap::new())),
+            program,
         });
 
         let daemon_loop = Arc::clone(&daemon);

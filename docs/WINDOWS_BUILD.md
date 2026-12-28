@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-windows.ps1
 
 # Install for the current user, enable silent start at login, add the private-network
 # firewall rule for TCP 9450 (asks for UAC once), then launch into the tray
-powershell -ExecutionPolicy Bypass -File target\release\bundle\windows-dist\RD-Agent-Hub_0.1.0_x64\install-windows.ps1 -Autostart -AllowFirewall
+powershell -ExecutionPolicy Bypass -File target\release\bundle\windows-dist\RD-Agent-Hub_0.1.1_x64\install-windows.ps1 -Autostart -AllowFirewall
 ```
 
 Outputs in `target\release\bundle\windows-dist\`:

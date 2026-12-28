@@ -1,12 +1,13 @@
 use crate::classify::classify_tool;
 use crate::common::{
     EXTERNAL_ACTIVITY_WINDOW, IncomingJsonRpc, IncrementalJsonlCursor, InlineSupport,
-    JsonRpcClient, ProcessSpawner, ReadyAttachment, RealProcessSpawner, RecentlyClosedTracker,
-    SpawnRequest, count_diff_lines, env_dir, exit_notice_data, exit_reason, file_mtime_ms,
-    file_signature, file_signature_changed, global_downgrade_cache, is_file_recently_modified,
-    is_method_unsupported_error, locate_binary, make_id, now_ms, probe_binary_version,
-    read_attachments, read_jsonl_or_zstd, read_jsonl_or_zstd_head, rpc_id_key, run_cli_oneshot,
-    stable_id, text_with_file_paths, turn_failure_data,
+    JsonRpcClient, ProcessSpawner, ProgramStamp, ReadyAttachment, RealProcessSpawner,
+    RecentlyClosedTracker, SpawnRequest, count_diff_lines, env_dir, exit_notice_data, exit_reason,
+    file_mtime_ms, file_signature, file_signature_changed, global_downgrade_cache,
+    is_file_recently_modified, is_method_unsupported_error, locate_binary, make_id, now_ms,
+    probe_binary_version, program_stamp, read_attachments, read_jsonl_or_zstd,
+    read_jsonl_or_zstd_head, rpc_id_key, run_cli_oneshot, stable_id, text_with_file_paths,
+    turn_failure_data,
 };
 use crate::history_cache::HistoryCache;
 use crate::tool_results::{SplitToolResult, bounded_tool_output, split_tool_result};
@@ -293,6 +294,8 @@ struct CodexDaemon {
     /// `auth.json`'s mtime when this app-server started. It reads the account once at startup, so after the user
     /// switches accounts it keeps answering (or failing) for the old one.
     auth_stamp: Option<SystemTime>,
+    /// The program it runs: another one is there after an update or a change of source.
+    program: Option<ProgramStamp>,
     /// The `auth.json` it was started with, to tell whether the account has changed since.
     auth_file: Option<PathBuf>,
     /// Set before the Hub stops this app-server on purpose (account switch, one-shot quota read, failed handshake):
@@ -448,6 +451,14 @@ impl CodexAdapter {
             .or_else(|| crate::desktop_apps::bundled_engine(HarnessId::Codex))
     }
 
+    /// Whether a new process would run another program than `running`. One that is gone for the moment (an update
+    /// in progress) does not count.
+    fn program_changed(&self, running: &Option<ProgramStamp>) -> bool {
+        let env = self.last_env.lock().unwrap().clone();
+        let now = self.resolve_exe(&env).and_then(|exe| program_stamp(&exe));
+        now.is_some() && now != *running
+    }
+
     /// Whether another Codex (terminal, editor, desktop app) runs a turn in this thread.
     async fn is_busy_elsewhere(&self, thread_id: &str) -> bool {
         if let Some(daemon) = self.daemon.lock().await.as_ref()
@@ -480,13 +491,13 @@ impl CodexAdapter {
     async fn ensure_daemon(&self, cwd: &Path) -> AdapterResult<Arc<CodexDaemon>> {
         let mut guard = self.daemon.lock().await;
         if let Some(ref d) = *guard {
-            let switched = d.auth_stamp != self.auth_stamp();
+            let switched = d.auth_stamp != self.auth_stamp() || self.program_changed(&d.program);
             let idle = d.routes.lock().unwrap().is_empty();
             if !(switched && idle) {
                 return Ok(Arc::clone(d));
             }
-            // The account changed and nothing runs on the old app-server: replace it, so models, new sessions and
-            // quota all follow the account the user switched to.
+            // The account or the program changed and nothing runs on the old app-server: replace it, so models, new
+            // sessions and quota all follow the account and version the user has now.
             if let Some(old) = guard.take() {
                 old.retired.store(true, Ordering::SeqCst);
                 old.rpc.shutdown().await;
@@ -515,6 +526,7 @@ impl CodexAdapter {
         let auth_stamp = self.auth_stamp();
         let env = self.last_env.lock().unwrap().clone();
         let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        let program = program_stamp(&exe);
         let io = self
             .spawner
             .spawn(SpawnRequest {
@@ -533,6 +545,7 @@ impl CodexAdapter {
             parents: Mutex::new(HashMap::new()),
             last_quota: Arc::clone(&self.last_quota),
             auth_stamp,
+            program,
             auth_file: self.codex_home().map(|h| h.join("auth.json")),
             retired: AtomicBool::new(false),
             listing: Arc::default(),

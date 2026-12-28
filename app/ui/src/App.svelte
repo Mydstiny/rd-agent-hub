@@ -214,12 +214,14 @@
     }
   }
 
-  async function generateQr() {
+  async function generateQr(): Promise<boolean> {
     busyAction = 'qr';
     try {
       qrPair = await ipc.startQrPair();
+      return true;
     } catch (e) {
       showError(e);
+      return false;
     } finally {
       busyAction = null;
     }
@@ -262,13 +264,16 @@
     }, DUR.paneOut);
   }
 
-  async function runAction(key: string, fn: () => Promise<void>) {
+  /** Resolves to whether it worked; an error has been shown by then. */
+  async function runAction(key: string, fn: () => Promise<void>): Promise<boolean> {
     busyAction = key;
     try {
       await fn();
       await refreshSnapshot();
+      return true;
     } catch (e) {
       showError(e);
+      return false;
     } finally {
       busyAction = null;
     }
@@ -604,7 +609,7 @@
               {qrPair}
               {nowMs}
               {busyAction}
-              onRefreshQr={() => void generateQr()}
+              onRefreshQr={generateQr}
               onCopyLink={() => void copyPairLink()}
               {copiedLink}
             />
@@ -689,11 +694,8 @@
               onCheckUpdates={() =>
                 runAction('upd', async () => {
                   const info = await ipc.checkForUpdates();
-                  if (!info.updateAvailable && !info.error) {
-                    showInfo(dict.upToDate);
-                  } else if (info.error) {
-                    showError(info.error);
-                  }
+                  if (info.error) throw info.error;
+                  if (!info.updateAvailable) showInfo(dict.upToDate);
                 })}
               onExportDiag={() =>
                 runAction('diag', async () => {

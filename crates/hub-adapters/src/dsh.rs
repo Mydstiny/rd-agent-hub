@@ -4,11 +4,12 @@ use crate::agy::{
 };
 use crate::classify::classify_tool;
 use crate::common::{
-    IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, RealProcessSpawner,
-    RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT, edit_line_counts,
-    encode_dash_cwd_dir, encode_dsh_project_key, env_dir, file_mtime_ms, file_signature,
-    file_signature_changed, global_downgrade_cache, locate_binary, now_ms, probe_binary_version,
-    read_jsonl_or_zstd, read_jsonl_or_zstd_head, run_cli_oneshot, stable_id,
+    IncomingJsonRpc, IncrementalJsonlCursor, JsonRpcClient, ProcessSpawner, ProgramStamp,
+    RealProcessSpawner, RecentlyClosedTracker, SpawnRequest, VERSION_PROBE_TIMEOUT,
+    edit_line_counts, encode_dash_cwd_dir, encode_dsh_project_key, env_dir, file_mtime_ms,
+    file_signature, file_signature_changed, global_downgrade_cache, locate_binary, now_ms,
+    probe_binary_version, program_stamp, read_jsonl_or_zstd, read_jsonl_or_zstd_head,
+    run_cli_oneshot, stable_id,
 };
 use crate::history_cache::HistoryCache;
 use crate::watch::{WatchEmitter, spawn_watch};
@@ -282,6 +283,8 @@ async fn probe_dsh_presets(exe: &Path, env: &LoginEnv) -> Vec<ModeInfo> {
 struct DshDaemon {
     rpc: Arc<JsonRpcClient>,
     routes: Arc<Mutex<HashMap<String, Arc<AcpSessionRoute>>>>,
+    /// The program it runs: another one is there after an update or a change of source.
+    program: Option<ProgramStamp>,
 }
 
 /// DeepSeek Harness (`dsh`) adapter — Scheme A ACP (`dsh --profile acp`, 04-adapters.md section 6).
@@ -368,6 +371,7 @@ impl DshAdapter {
             .get(&HarnessId::Dsh)
             .map(|p| p.to_string_lossy().into_owned());
         locate_binary("dsh", manual.as_deref(), env)
+            .or_else(|| crate::desktop_apps::bundled_engine(HarnessId::Dsh))
     }
 
     async fn ensure_preset_daemon(
@@ -376,12 +380,20 @@ impl DshAdapter {
         cwd: &Path,
     ) -> AdapterResult<Arc<DshDaemon>> {
         let mut pool = self.daemons.lock().await;
-        if let Some(existing) = pool.get(preset) {
-            return Ok(Arc::clone(existing));
-        }
-
         let env = self.last_env.lock().unwrap().clone();
-        let exe = self.resolve_exe(&env).ok_or(AdapterError::Missing)?;
+        let exe = self.resolve_exe(&env);
+        let program = exe.as_deref().and_then(program_stamp);
+        if let Some(existing) = pool.get(preset) {
+            let updated = program.is_some() && program != existing.program;
+            if !(updated && existing.routes.lock().unwrap().is_empty()) {
+                return Ok(Arc::clone(existing));
+            }
+            // Updated, and nothing runs on the old one.
+            if let Some(old) = pool.remove(preset) {
+                old.rpc.shutdown().await;
+            }
+        }
+        let exe = exe.ok_or(AdapterError::Missing)?;
         let io = self
             .spawner
             .spawn(SpawnRequest {
@@ -397,6 +409,7 @@ impl DshAdapter {
         let daemon = Arc::new(DshDaemon {
             rpc: Arc::clone(&rpc),
             routes: Arc::new(Mutex::new(HashMap::new())),
+            program,
         });
 
         let daemon_loop = Arc::clone(&daemon);

@@ -149,8 +149,8 @@ impl HubConfig {
             .unwrap_or_default()
     }
 
-    /// The program an adapter should try first: the user's own path, else the desktop app's engine
-    /// when the user chose the desktop app.
+    /// The program an adapter should try first as far as the settings alone say: the user's own path, else the
+    /// desktop app's engine when the user chose the desktop app. `probe::choose_engine` also compares versions.
     pub fn preferred_harness_path(&self, id: HarnessId) -> Option<PathBuf> {
         if let Some(p) = self.manual_harness_path(id) {
             return Some(crate::paths::expand_tilde(p));
@@ -213,7 +213,11 @@ impl CompatMatrix {
     pub fn is_untested(&self, id: HarnessId, version: &Version) -> bool {
         let key = HubConfig::harness_key(id);
         match self.ranges.get(key) {
-            Some(req) => !req.matches(version),
+            // A range never matches a pre-release of a version inside it, and DSH has only those.
+            Some(req) => {
+                let release = Version::new(version.major, version.minor, version.patch);
+                !req.matches(version) && !req.matches(&release)
+            }
             None => false,
         }
     }

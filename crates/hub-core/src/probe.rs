@@ -1,7 +1,10 @@
 use crate::config::{CompatMatrix, HubConfig};
 use crate::paths::HubPaths;
+use hub_adapters::common::{ProgramStamp, program_stamp};
 use hub_adapters::{HarnessAdapter, LoginEnv, ProbeResult};
-use hub_proto::{Capabilities, HarnessApp, HarnessError, HarnessId, HarnessInfo, HarnessState};
+use hub_proto::{
+    Capabilities, HarnessApp, HarnessError, HarnessId, HarnessInfo, HarnessSource, HarnessState,
+};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -200,6 +203,95 @@ pub fn parse_semver_from_output(text: &str) -> Option<Version> {
     None
 }
 
+/// The versions of an engine on this computer, by app.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineVersions {
+    pub cli: Option<String>,
+    pub desktop: Option<String>,
+}
+
+/// Which of an engine's programs to run.
+#[derive(Debug, Clone, Default)]
+pub struct EngineChoice {
+    /// For the adapter to try first; `None`: it looks for the command line itself.
+    pub path: Option<PathBuf>,
+    /// Set when both the command line and a desktop app with its own engine are here.
+    pub versions: EngineVersions,
+}
+
+/// Picks the program: the user's own path, else the app the user chose, else the newer of the command line (the one
+/// a terminal would run) and the desktop app's engine.
+pub async fn choose_engine(id: HarnessId, config: &HubConfig, env: &LoginEnv) -> EngineChoice {
+    let bundled = hub_adapters::desktop_apps::bundled_engine(id);
+    choose_engine_from(id, config, env, bundled).await
+}
+
+async fn choose_engine_from(
+    id: HarnessId,
+    config: &HubConfig,
+    env: &LoginEnv,
+    bundled: Option<PathBuf>,
+) -> EngineChoice {
+    let cli = harness_binary_name(id).and_then(|bin| locate_binary(bin, None, env));
+    let manual = config
+        .manual_harness_path(id)
+        .map(crate::paths::expand_tilde);
+    let (Some(cli), Some(bundled)) = (cli, bundled.clone()) else {
+        let chosen = bundled.filter(|_| config.harness_source(id) == HarnessSource::Desktop);
+        return EngineChoice {
+            path: manual.or(chosen),
+            versions: EngineVersions::default(),
+        };
+    };
+    if std::fs::canonicalize(&cli).ok() == std::fs::canonicalize(&bundled).ok() {
+        return EngineChoice {
+            path: manual,
+            versions: EngineVersions::default(),
+        };
+    }
+    let (cli, desktop) = tokio::join!(
+        probe_binary_version(&cli, env),
+        probe_binary_version(&bundled, env)
+    );
+    let use_desktop = match config.harness_source(id) {
+        HarnessSource::Cli => false,
+        HarnessSource::Desktop => true,
+        HarnessSource::Both => is_newer(desktop.as_deref(), cli.as_deref()),
+    };
+    EngineChoice {
+        path: manual.or(use_desktop.then_some(bundled)),
+        versions: EngineVersions { cli, desktop },
+    }
+}
+
+/// A program that does not say its version (broken, or its runtime is gone) loses to one that does.
+fn is_newer(a: Option<&str>, b: Option<&str>) -> bool {
+    match (
+        a.and_then(parse_semver_from_output),
+        b.and_then(parse_semver_from_output),
+    ) {
+        (Some(a), Some(b)) => a > b,
+        (a, b) => a.is_some() && b.is_none(),
+    }
+}
+
+/// Changes when any of the engine's programs or apps is installed, updated or removed.
+pub fn install_stamp(
+    id: HarnessId,
+    config: &HubConfig,
+    env: &LoginEnv,
+) -> Vec<Option<ProgramStamp>> {
+    let cli = harness_binary_name(id)
+        .and_then(|bin| locate_binary(bin, config.manual_harness_path(id), env));
+    std::iter::once(cli.as_deref().and_then(program_stamp))
+        .chain(
+            hub_adapters::desktop_apps::install_marks(id)
+                .iter()
+                .map(|p| program_stamp(p)),
+        )
+        .collect()
+}
+
 /// Passively probes one registered harness.
 pub async fn probe_one_harness(
     config: &HubConfig,
@@ -236,15 +328,11 @@ pub async fn probe_all_harnesses(
     env: &LoginEnv,
     adapters: &HashMap<HarnessId, Arc<dyn HarnessAdapter>>,
 ) -> (Vec<HarnessInfo>, Vec<DoctorHarnessReport>) {
-    let mut infos = Vec::new();
-    let mut reports = Vec::new();
-
-    for id in REAL_HARNESSES {
+    // All at once: each starts programs that take a while to answer.
+    let probed = futures_util::future::join_all(REAL_HARNESSES.map(|id| async move {
         let enabled = config.is_harness_enabled(id);
         if let Some(adapter) = adapters.get(&id) {
-            let (info, report) = probe_one_harness(config, compat, env, adapter.as_ref()).await;
-            reports.push(report);
-            infos.push(info);
+            probe_one_harness(config, compat, env, adapter.as_ref()).await
         } else {
             let bin_name = harness_binary_name(id).unwrap_or("");
             let manual = config.manual_harness_path(id);
@@ -260,7 +348,7 @@ pub async fn probe_all_harnesses(
                 (false, None, false)
             };
             let state = HarnessState::Missing;
-            reports.push(DoctorHarnessReport {
+            let report = DoctorHarnessReport {
                 id,
                 installed,
                 enabled,
@@ -269,8 +357,8 @@ pub async fn probe_all_harnesses(
                 version: version.clone(),
                 untested,
                 state,
-            });
-            infos.push(HarnessInfo {
+            };
+            let info = HarnessInfo {
                 id,
                 installed,
                 enabled,
@@ -282,9 +370,12 @@ pub async fn probe_all_harnesses(
                 models: None,
                 apps: Vec::new(),
                 source: config.harness_source(id),
-            });
+            };
+            (info, report)
         }
-    }
+    }))
+    .await;
+    let (mut infos, mut reports): (Vec<_>, Vec<_>) = probed.into_iter().unzip();
 
     // Include dev-echo adapter if registered (only present under `test` or `feature = "dev-echo"`).
     if let Some(echo_adapter) = adapters.get(&HarnessId::Echo) {
@@ -321,7 +412,9 @@ fn installed_apps(
                 .filter(|_| harness_binary_name(id).is_some())
                 .map(Path::to_path_buf)
         });
-    if on_path.is_some() && on_path != hub_adapters::desktop_apps::bundled_engine(id) {
+    let bundled = hub_adapters::desktop_apps::bundled_engine(id);
+    let real = |p: Option<PathBuf>| p.map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    if on_path.is_some() && real(on_path) != real(bundled) {
         apps.push(HarnessApp::Cli);
     }
     if hub_adapters::desktop_apps::is_installed(id) {
@@ -362,44 +455,43 @@ pub async fn probe_harnesses_read_only(
     env: &LoginEnv,
 ) -> Vec<DoctorHarnessReport> {
     let mut adapters: HashMap<HarnessId, Arc<dyn HarnessAdapter>> = HashMap::new();
+    let chosen: HashMap<HarnessId, String> =
+        futures_util::future::join_all(REAL_HARNESSES.map(|id| async move {
+            let path = choose_engine(id, config, env).await.path?;
+            Some((id, path.to_string_lossy().into_owned()))
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     adapters.insert(
         HarnessId::Codex,
         Arc::new(hub_adapters::codex::CodexAdapter::new(
-            config
-                .manual_harness_path(HarnessId::Codex)
-                .map(ToString::to_string),
+            chosen.get(&HarnessId::Codex).cloned(),
         )),
     );
     adapters.insert(
         HarnessId::Claude,
         Arc::new(hub_adapters::claude::ClaudeAdapter::new(
-            config
-                .manual_harness_path(HarnessId::Claude)
-                .map(ToString::to_string),
+            chosen.get(&HarnessId::Claude).cloned(),
         )),
     );
     adapters.insert(
         HarnessId::Pi,
         Arc::new(hub_adapters::pi::PiAdapter::new(
-            config
-                .manual_harness_path(HarnessId::Pi)
-                .map(ToString::to_string),
+            chosen.get(&HarnessId::Pi).cloned(),
         )),
     );
     adapters.insert(
         HarnessId::Agy,
         Arc::new(hub_adapters::agy::AgyAdapter::new(
-            config
-                .manual_harness_path(HarnessId::Agy)
-                .map(ToString::to_string),
+            chosen.get(&HarnessId::Agy).cloned(),
         )),
     );
     adapters.insert(
         HarnessId::Dsh,
         Arc::new(hub_adapters::dsh::DshAdapter::new(
-            config
-                .manual_harness_path(HarnessId::Dsh)
-                .map(ToString::to_string),
+            chosen.get(&HarnessId::Dsh).cloned(),
         )),
     );
     adapters.insert(
@@ -407,9 +499,7 @@ pub async fn probe_harnesses_read_only(
         Arc::new(hub_adapters::workbuddy::WorkBuddyAdapter::new(
             hub_adapters::shared_manual_path_single(
                 HarnessId::Workbuddy,
-                config
-                    .manual_harness_path(HarnessId::Workbuddy)
-                    .map(ToString::to_string),
+                chosen.get(&HarnessId::Workbuddy).cloned(),
             ),
             paths.workbuddy_auth_file(),
         )),
@@ -423,4 +513,73 @@ pub async fn probe_harnesses_read_only(
     }
     let (_, reports) = probe_all_harnesses(config, compat, env, &adapters).await;
     reports
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn program(path: &Path, version: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{version}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn newer_compares_versions_not_text() {
+        assert!(is_newer(Some("0.4.0-rc.1"), Some("0.2.2-rc.5")));
+        assert!(is_newer(Some("0.10.0"), Some("0.9.9")));
+        assert!(!is_newer(Some("1.0.0-rc.1"), Some("1.0.0")));
+        assert!(!is_newer(Some("1.0.0"), Some("1.0.0")));
+        assert!(is_newer(Some("1.0.0"), None));
+        assert!(!is_newer(None, None));
+    }
+
+    #[tokio::test]
+    async fn runs_the_newer_engine_unless_the_user_chose() {
+        let dir = std::env::temp_dir().join(format!("rd-engine-choice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cli = dir.join("bin/dsh");
+        let app = dir.join("app/dsh");
+        let env = LoginEnv::from_map(
+            [(
+                "PATH".to_string(),
+                format!("{}:/bin", dir.join("bin").display()),
+            )]
+            .into(),
+        );
+        let mut config = HubConfig::default();
+        let choose = |config: HubConfig| {
+            let (env, app) = (env.clone(), app.clone());
+            async move { choose_engine_from(HarnessId::Dsh, &config, &env, Some(app)).await }
+        };
+
+        program(&cli, "echo 0.2.2-rc.5");
+        program(&app, "echo 0.4.0-rc.1");
+        let choice = choose(config.clone()).await;
+        assert_eq!(choice.path.as_deref(), Some(app.as_path()));
+        assert_eq!(choice.versions.cli.as_deref(), Some("0.2.2-rc.5"));
+        assert_eq!(choice.versions.desktop.as_deref(), Some("0.4.0-rc.1"));
+
+        // The command line was updated past the app.
+        let before = install_stamp(HarnessId::Dsh, &config, &env);
+        std::fs::remove_file(&cli).unwrap();
+        program(&cli, "echo 0.5.0");
+        assert_ne!(install_stamp(HarnessId::Dsh, &config, &env), before);
+        assert_eq!(choose(config.clone()).await.path, None);
+
+        // It does not run at all any more.
+        program(&cli, "exit 127");
+        assert_eq!(choose(config.clone()).await.path, Some(app.clone()));
+
+        config.harness.entry("dsh".into()).or_default().source = HarnessSource::Cli;
+        assert_eq!(choose(config.clone()).await.path, None);
+        program(&cli, "echo 9.0.0");
+        config.harness.entry("dsh".into()).or_default().source = HarnessSource::Desktop;
+        assert_eq!(choose(config.clone()).await.path, Some(app.clone()));
+        config.harness.entry("dsh".into()).or_default().path = "/own/dsh".into();
+        assert_eq!(choose(config).await.path, Some(PathBuf::from("/own/dsh")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
