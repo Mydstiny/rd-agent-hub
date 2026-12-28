@@ -368,6 +368,7 @@ impl DshAdapter {
             .get(&HarnessId::Dsh)
             .map(|p| p.to_string_lossy().into_owned());
         locate_binary("dsh", manual.as_deref(), env)
+            .or_else(|| crate::desktop_apps::bundled_engine(HarnessId::Dsh))
     }
 
     async fn ensure_preset_daemon(

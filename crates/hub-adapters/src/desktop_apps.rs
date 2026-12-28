@@ -1,6 +1,6 @@
 //! The engines' desktop apps: whether one is on this computer, and the engine program it ships with.
 //!
-//! ChatGPT and Claude carry a full copy of their command line engine. It shares the command line's
+//! ChatGPT, Claude and DeepSeek Harness carry a full copy of their command line engine. It shares the command line's
 //! records and sign-in, so a computer with only the desktop app can be used without installing more.
 //! Nothing here opens a desktop app's own login.
 
@@ -28,8 +28,16 @@ pub fn bundled_engine(id: HarnessId) -> Option<PathBuf> {
         HarnessId::Claude => {
             newest_claude_engine(&dirs::data_dir()?.join("Claude").join("claude-code"))
         }
+        HarnessId::Dsh => app_paths(id).iter().find_map(|app| dsh_engine_in(app)),
         _ => None,
     }
+}
+
+/// DeepSeek Harness ships its `dsh` command as a script that runs the app's own program. Installing
+/// the app does not put it on PATH.
+fn dsh_engine_in(app: &Path) -> Option<PathBuf> {
+    let exe = app.join("Contents/Resources/runtime/cli/bin/dsh");
+    exe.is_file().then_some(exe)
 }
 
 fn app_paths(id: HarnessId) -> Vec<PathBuf> {
@@ -38,7 +46,8 @@ fn app_paths(id: HarnessId) -> Vec<PathBuf> {
         HarnessId::Claude => &["Claude"],
         HarnessId::Agy => &["Antigravity"],
         HarnessId::Workbuddy => &["WorkBuddy"],
-        HarnessId::Pi | HarnessId::Dsh | HarnessId::Echo => &[],
+        HarnessId::Dsh => &["DeepSeek Harness"],
+        HarnessId::Pi | HarnessId::Echo => &[],
     };
     let mut out = Vec::new();
     for name in names {
@@ -120,6 +129,24 @@ mod tests {
         assert!(found.starts_with(dir.join("2.1.358")), "{found:?}");
         assert_eq!(newest_claude_engine(&dir.join("none")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_dsh_command_inside_its_app() {
+        assert!(
+            app_paths(HarnessId::Dsh)
+                .iter()
+                .all(|p| p.to_string_lossy().contains("DeepSeek Harness"))
+        );
+        let app = std::env::temp_dir()
+            .join(format!("rd-dsh-app-{}", std::process::id()))
+            .join("DeepSeek Harness.app");
+        let bin = app.join("Contents/Resources/runtime/cli/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(dsh_engine_in(&app), None);
+        std::fs::write(bin.join("dsh"), b"").unwrap();
+        assert_eq!(dsh_engine_in(&app), Some(bin.join("dsh")));
+        std::fs::remove_dir_all(app.parent().unwrap()).unwrap();
     }
 
     #[test]

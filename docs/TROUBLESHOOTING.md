@@ -63,6 +63,7 @@ RD Agent Hub captures your interactive login shell `PATH` once at startup (macOS
    ```sh
    which codex claude pi agy dsh
    ```
+   With only the desktop app installed, Codex, Claude Code and DSH use the engine inside the app. Hub 0.1.0 does not do this for DSH; there, enter `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh` as the path.
 2. In the RD Agent Hub tray popover, expand that harness row:
    - Enter the full executable path manually (for example `/opt/homebrew/bin/codex` or `~/.local/bin/agy`), **or**
    - Click **Re-detect** to recapture your login shell environment and re-probe all harnesses.
